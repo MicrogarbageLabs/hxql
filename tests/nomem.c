@@ -1,7 +1,7 @@
 /*
  * nomem: allocation failure at every allocation hxql makes. One script uses
  * the whole API: open, puts that grow the storage and the index, overwrites,
- * deletes, get_alloc, iteration, compaction, close, and a reopen that
+ * deletes, transactions (committed and rolled back), get_alloc, iteration, compaction, close, and a reopen that
  * rebuilds. It runs
  * once per allocation, with that allocation failing, until a run makes no
  * failing call. Each storage (RAM, RAM with HXQ_OPEN_SYNC_WRITES, file, a
@@ -237,6 +237,35 @@ static void compact(run *r, hxq_db *db)
     agree(r, db);
 }
 
+/* A transaction of more writes than the first undo buffer holds, then a
+ * commit (RAM: its record may not fit; the transaction stays open, and a
+ * second try may work) or a rollback, which needs no memory. */
+static void transaction(run *r, hxq_db *db, int commit)
+{
+    static int saved_present[NK];
+    static char saved_val[NK][48];
+    char v[48];
+    int i;
+    HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+    memcpy(saved_present, r->present, sizeof saved_present);
+    memcpy(saved_val, r->val, sizeof saved_val);
+    for (i = 0; i < NK; i += 2) {
+        sprintf(v, "in a transaction %d", i);
+        put(r, db, i, v);
+    }
+    for (i = 3; i < NK; i += 6)
+        del(r, db, i);
+    if (commit && (ok_or_nomem(r, hxq_commit(db), HXQ_OK) ||
+                   ok_or_nomem(r, hxq_commit(db), HXQ_OK))) {
+        agree(r, db);
+        return;
+    }
+    HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
+    memcpy(r->present, saved_present, sizeof saved_present);
+    memcpy(r->val, saved_val, sizeof saved_val);
+    agree(r, db);
+}
+
 static void script(run *r)
 {
     hxq_db *db;
@@ -260,6 +289,8 @@ static void script(run *r)
     for (i = 1; i < NK; i += 4)
         del(r, db, i);
     del(r, db, 1); /* gone already */
+    transaction(r, db, 0);
+    transaction(r, db, 1);
     get_alloc_all(r, db);
     iterate(r, db, 0);
     compact(r, db);

@@ -1,4 +1,4 @@
-# hxql on-disk format, version 2.0
+# hxql on-disk format, version 3.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -6,9 +6,12 @@ reader that follows this document can read what hxql writes.
 
 Version 2.0 adds one record type to 1.0: the **sync marker**, written at
 every sync, so that a reader can tell writes that were never synced from
-damage to synced data. Everything else is unchanged. hxql writes new
-databases as 2.0, and still reads and writes 1.0 files (as 1.0, without
-markers). Where the two differ, this document says so.
+damage to synced data. Version 3.0 adds **transactions**: a transaction id
+on PUT and DELETE records, and a COMMIT record, so that several writes take
+effect together or not at all. Everything else is unchanged. hxql writes
+new databases as 3.0, and still reads and writes 1.0 and 2.0 files as what
+they are (1.0 without markers, neither with transactions). Where the
+versions differ, this document says so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
 `src/hxq_db.c` (the scan and the index). `tests/format.c` pins the example
@@ -43,7 +46,7 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 2 (1 for a 1.0 file) |
+| 8 | 2 | format major | 3 (1 or 2 for an older file) |
 | 10 | 2 | format minor | 0 |
 | 12 | 4 | flags | 0 |
 | 16 | 12 | reserved | 0 |
@@ -53,9 +56,10 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1 or 2, the format is unknown:
-   refuse it (hxql reports `HXQ_E_FORMAT`). A 1.0 reader refuses a 2.0
-   file this way.
+3. If the major is anything other than 1, 2 or 3, the format is unknown:
+   refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
+   newer major this way: a 2.0 reader would otherwise apply the writes of
+   transactions that never committed.
 4. Accept any minor, and ignore the flags and the reserved bytes. A later
    minor version may only add things that an x.0 reader of the same major
    can safely skip. Anything else needs a new major.
@@ -68,11 +72,11 @@ for writing.
 
 | offset | size | field |
 |---:|---:|---|
-| 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 only) |
+| 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0) |
 | 1 | 1 | record flags: 0 |
-| 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC) |
-| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE, 16 for a SYNC) |
-| 8 | 8 | transaction id: written 0; PUT and DELETE readers ignore it |
+| 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC or a COMMIT) |
+| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE, 16 for a SYNC, 8 for a COMMIT) |
+| 8 | 8 | transaction id: 0 for a single write; in 3.0, nonzero puts a PUT or DELETE in that transaction (1.0 and 2.0 readers ignore the field, and their writers write 0) |
 | 16 | 4 | CRC32C over header bytes 0..15, then the key, then the value |
 | 20 | `klen` | key |
 | 20 + `klen` | `vlen` | value |
@@ -84,12 +88,14 @@ The next record starts at `offset + 20 + klen + vlen`.
 A reader checks the following from the 20-byte header alone, before reading
 anything after it. Any one of them failing means the stream is corrupt:
 
-* op is not 1 or 2, or 3 in a 2.0 file. Ops 4 and above are reserved (for
-  example for transaction commits); adding one needs a new major version.
+* op is not 1 or 2, or 3 in a 2.0 or 3.0 file, or 4 in a 3.0 file. Ops 5
+  and above are reserved; adding one needs a new major version.
 * record flags are not 0
 * a PUT or DELETE with `klen` 0
 * a SYNC with `klen` other than 0, `vlen` other than 16, or a transaction
   id other than 0
+* a COMMIT with `klen` other than 0, `vlen` other than 8, or a transaction
+  id of 0
 * `vlen` is over 2^30
 * a DELETE with `vlen` other than 0
 * `20 + klen + vlen` runs past the end of the stream. A record that would be
@@ -99,8 +105,8 @@ anything after it. Any one of them failing means the stream is corrupt:
 Then the CRC is checked over the header's first 16 bytes, the key and the
 value. A mismatch means the stream is corrupt.
 
-A SYNC record is also checked against its offset (see below). The limits
-that follow do not apply to it.
+A SYNC record is also checked against its offset, and a COMMIT against
+its transaction (see below). The limits that follow apply to neither.
 
 A PUT or DELETE can pass every check and still exceed the limits a reader
 was opened with (`max_key_len`, `max_value_len`). hxql then refuses to open the
@@ -115,11 +121,13 @@ Records are read in stream order:
 * **DELETE** removes the key. A DELETE of a key that is not present is
   allowed and does nothing. hxql never writes one, but accepts it.
 * **SYNC** changes no key. It records that everything before it was synced.
+* **COMMIT** ends a transaction: its PUTs and DELETEs take effect here, in
+  their order, all at once (see Transactions).
 
 Keys are compared as raw bytes. The live set is whatever remains after
 applying every PUT and DELETE in order.
 
-## Sync markers (2.0)
+## Sync markers (2.0 and later)
 
 A SYNC record is always exactly 36 bytes, and its value is:
 
@@ -147,6 +155,32 @@ ones. A sync that returned success means every byte before it, marker
 included, survived. So damage before the last valid marker is damage to
 synced data; damage after it can only be lost, unsynced writes.
 
+## Transactions (3.0)
+
+A PUT or DELETE with a nonzero transaction id belongs to that transaction.
+A COMMIT record is always exactly 28 bytes; its transaction id is the
+transaction's, and its value is:
+
+| offset in the value | size | field |
+|---:|---:|---|
+| 0 | 8 | the offset of the transaction's first record |
+
+A transaction is one run of records: from its first record to its COMMIT
+there is nothing but PUTs and DELETEs with its id (no single write, no
+other transaction's record, no SYNC), and the COMMIT names that first
+record. A reader that meets a record with a nonzero id reads on to the
+COMMIT and only then applies the transaction's records, in order. Anything
+else is an **unfinished transaction**: the stream ends first, or holds
+damage, or a record that does not belong, or a COMMIT with another id or
+first record. An unfinished transaction counts as damage at its first
+record (see Recovery).
+
+A writer gives each transaction a larger id than the one before, never
+writes a marker inside a transaction, and writes nothing after an
+unfinished one: it either commits, or cuts the transaction off the end of
+the stream (a rollback). A compaction writes the live records with
+transaction id 0: the copy holds only committed data, as single writes.
+
 ## Recovery (reader policy)
 
 How hxql reads a stream that a crash may have damaged. This is policy, not
@@ -160,11 +194,13 @@ header); a read-only open refuses it, as it does an empty stream. Anything
 else that is not a valid header is corrupt.
 
 **The records.** Records are read in order up to the first damaged one, at
-offset X: a malformed or cut-short header, a CRC mismatch, or a bad marker.
+offset X: a malformed or cut-short header, a CRC mismatch, a bad marker, a
+COMMIT outside a transaction, or the first record of an unfinished
+transaction (3.0).
 A record over the reader's limits counts as damaged only if its CRC fails;
 otherwise it is too large (`HXQ_E_TOO_LARGE`) for this reader.
 
-* **2.0:** search [X, end) byte by byte for a valid sync marker. If one is
+* **2.0 and 3.0:** search [X, end) byte by byte for a valid sync marker. If one is
   found, synced data was damaged: the stream is corrupt (`HXQ_E_CORRUPT`)
   and left as it is. If none is, [X, end) was never synced: it is dropped.
 * **1.x** (no markers): [X, end) is dropped only if it is plainly a write
@@ -178,6 +214,11 @@ records before X are kept, even those after the last marker: they reached
 the medium, though no sync covered them. hxql reports the dropped bytes
 (`hxq_get_stats`, `recovered_bytes`).
 
+Since no marker is ever written inside a transaction, a crash before a
+transaction's COMMIT and the sync after it reached the medium leaves an
+unfinished transaction with no marker after it: it is dropped, all of it.
+A transaction is all or nothing.
+
 What this cannot see: a crash that loses the last marker together with
 everything after the previous synced point looks like an unsynced tail, so
 a stream truncated by damage exactly there is accepted, shorter.
@@ -187,11 +228,12 @@ a stream truncated by damage exactly there is accepted, shorter.
 The file header that hxql writes:
 
 ```
-00: 48 58 51 4c 44 42 00 01  02 00 00 00 00 00 00 00   HXQLDB.. major 2, minor 0, flags 0
-10: 00 00 00 00 00 00 00 00  00 00 00 00 2a 34 e1 97   reserved, CRC32C 0x97E1342A
+00: 48 58 51 4c 44 42 00 01  03 00 00 00 00 00 00 00   HXQLDB.. major 3, minor 0, flags 0
+10: 00 00 00 00 00 00 00 00  00 00 00 00 97 c3 a2 a0   reserved, CRC32C 0xA0A2C397
 ```
 
-(A 1.0 header has `01` at offset 8, and its CRC32C is `0xCE252CED`.)
+(A 1.0 header has `01` at offset 8, and its CRC32C is `0xCE252CED`; a 2.0
+header has `02` there and the CRC32C `0x97E1342A`.)
 
 `PUT "key" = "value"`, 28 bytes:
 
@@ -217,6 +259,19 @@ A sync marker right after the header, at offset 32 (`0x20`), 36 bytes:
 03 00 00 00 10 00 00 00  00 00 00 00 00 00 00 00   op 3, flags 0, klen 0, vlen 16, txn 0
 56 d4 27 eb                                        CRC32C 0xEB27D456
 48 58 51 4c 53 59 4e 43  20 00 00 00 00 00 00 00   "HXQLSYNC", offset 32
+```
+
+`PUT "key" = "value"` as the only write of transaction 1, right after the
+header (offset 32), and its COMMIT at offset 60:
+
+```
+01 00 03 00 05 00 00 00  01 00 00 00 00 00 00 00   op 1, flags 0, klen 3, vlen 5, txn 1
+c5 02 e2 a6                                        CRC32C 0xA6E202C5
+6b 65 79 76 61 6c 75 65                            "key" "value"
+
+04 00 00 00 08 00 00 00  01 00 00 00 00 00 00 00   op 4, flags 0, klen 0, vlen 8, txn 1
+4a a8 e3 26                                        CRC32C 0x26E3A84A
+20 00 00 00 00 00 00 00                            first record at 32
 ```
 
 ## Documents (a convention over the records)
@@ -279,8 +334,8 @@ secondary indexes, built from the documents the first time a query wants
 one, and again after compaction.
 
 Compaction (`hxq_compact`) is not a format operation either: it writes a
-new 2.0 stream with only the live records, in their old order, ending in
-a sync marker, and replaces the old stream with it. A file database does
+new 3.0 stream with only the live records, in their old order, all with
+transaction id 0, ending in a sync marker, and replaces the old stream with it. A file database does
 that by writing `<path>.compact` and renaming it over `<path>`, so a crash
 leaves one stream or the other; a leftover `<path>.compact` is not part of
 the database, and hxql deletes it on a writable open.

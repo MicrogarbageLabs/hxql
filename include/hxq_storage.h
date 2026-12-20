@@ -36,7 +36,8 @@ typedef struct hxq_allocator
  * Every function returns 0 on success, or else an hxq_status: HXQ_E_NOMEM
  * when the adapter ran out of memory, HXQ_E_IO otherwise (any other
  * nonzero value is taken as HXQ_E_IO). read must fill all n bytes or fail; a read past size()
- * is a failure. close is called once, by hxq_close, and also frees whatever
+ * is a failure. append adds all n bytes at the end, or fails and adds
+ * none (the file adapter cuts a partial write off, and keeps its size). close is called once, by hxq_close, and also frees whatever
  * the adapter itself owns.
  */
 typedef struct hxq_storage

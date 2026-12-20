@@ -626,7 +626,7 @@ HXTEST(newer_format_and_smaller_limits)
     o.max_value_len = 2; /* "one" is 3 */
     HXCHECK_EQ_INT(hxq_open(p, &o, &db), HXQ_E_TOO_LARGE);
 
-    img[8] = 3; /* major 3 ... */
+    img[8] = 4; /* major 4 ... */
     {
         /* ... with a valid header CRC (CRC32C of bytes 0..27, computed bitwise) */
         uint32_t c = 0xFFFFFFFFu;
@@ -1027,7 +1027,7 @@ HXTEST(markers_follow_writes_before_a_sync)
 
     /* The file is 2.0, and the marker is the one for its offset. */
     HXREQUIRE_EQ_UINT(slurp(p, img, sizeof img), 64);
-    HXCHECK_EQ_UINT(img[8], 2);
+    HXCHECK_EQ_UINT(img[8], 3);
     {
         static uint8_t all[256];
         HXREQUIRE_EQ_UINT(slurp(p, all, sizeof all), 90);
@@ -1501,10 +1501,10 @@ HXTEST(compact_upgrades_format_1)
     HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
     HXCHECK_EQ_UINT(stats_of(db).format_major, 1);
     HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK);
-    HXCHECK_EQ_UINT(stats_of(db).format_major, 2);
+    HXCHECK_EQ_UINT(stats_of(db).format_major, 3);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
     HXREQUIRE(slurp(p, img, sizeof img) > 8);
-    HXCHECK_EQ_UINT(img[8], 2);
+    HXCHECK_EQ_UINT(img[8], 3);
     HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
     HXCHECK_EQ_STR(get_s(db, "old"), "one");
     hxq_close(db);

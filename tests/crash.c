@@ -5,7 +5,9 @@
  * while later ones survive, or both. Reopening the image must give the
  * state after some prefix of the writes, at least up to the last sync, and
  * never HXQ_E_CORRUPT; damage to synced bytes must be HXQ_E_CORRUPT. Some
- * trials compact (hxq_compact_to) onto a second medium along the way.
+ * trials compact (hxq_compact_to) onto a second medium along the way. Some
+ * writes are in transactions: a prefix never ends inside one, a rolled
+ * back one never happened, and one still open at the crash must vanish.
  *
  * Public domain (CC0). No warranty.
  */
@@ -205,9 +207,10 @@ static int db_matches(hxq_db *db, const slot *s)
 /* ---- one trial -------------------------------------------------------------- */
 
 static medium live_m, alt_m, crashed_m, hurt_m;
-static int compactions;
+static int compactions, txn_commits, txn_rollbacks, txn_open_at_crash;
 static uint8_t *hurt_buf;
 static write_op writes[MAXW];
+static char allowed[MAXW + 1]; /* a prefix of this many writes may be the state */
 
 /* Random writes and syncs; then a crash; then reopen and check that the
  * state is some prefix of the writes, at least up to the last sync. */
@@ -219,6 +222,7 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     static slot model[NK];
     char k[256];
     int nw = 0, synced = 0, steps, i, j, sync_writes, found = -1;
+    int in_txn = 0, txn_from = 0;
     medium *cur;
     int readonly;
 
@@ -233,10 +237,37 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     o.flags = sync_writes ? HXQ_OPEN_SYNC_WRITES : 0;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
 
+    allowed[0] = 1;
     steps = 1 + (int)(rnd() % 40);
     for (i = 0; i < steps && nw < MAXW; i++) {
-        uint32_t r = rnd() % 10;
+        uint32_t r = rnd() % 10, t = rnd() % 8;
         write_op *w = &writes[nw];
+        if (t == 0 && !in_txn) {
+            HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+            in_txn = 1;
+            txn_from = nw;
+            continue;
+        }
+        if (t == 0 && in_txn) {
+            HXREQUIRE_EQ_INT(hxq_commit(db), HXQ_OK);
+            in_txn = 0;
+            allowed[nw] = 1;
+            if (sync_writes)
+                synced = nw;
+            txn_commits++;
+            continue;
+        }
+        if (t == 1 && in_txn && rnd() % 2) {
+            HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
+            in_txn = 0;
+            nw = txn_from; /* they never happened */
+            txn_rollbacks++;
+            continue;
+        }
+        if (r < 2 && in_txn) { /* no syncs or compactions inside one */
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_E_BUSY);
+            continue;
+        }
         if (r == 0 && rnd() % 4 == 0) {
             /* compact onto the other medium, which the handle then uses */
             medium *next = cur == &live_m ? &alt_m : &live_m;
@@ -275,9 +306,12 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
             HXREQUIRE_EQ_INT(hxq_put(db, k, kl, w->v, w->len), HXQ_OK);
         }
         nw++;
-        if (sync_writes)
+        allowed[nw] = !in_txn;
+        if (sync_writes && !in_txn)
             synced = nw;
     }
+    if (in_txn && nw > txn_from)
+        txn_open_at_crash++;
 
     /* The power goes: the image as it stands, then free the handle (its
      * close writes to the live medium, which no longer matters). */
@@ -307,6 +341,8 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     o.flags = readonly ? HXQ_OPEN_READONLY : 0;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     for (j = nw; j >= synced; j--) {
+        if (!allowed[j])
+            continue;
         replay(writes, j, model);
         if (db_matches(db, model)) {
             found = j;
@@ -350,6 +386,9 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     hxtests_note("%d of 3000 crashes also damaged synced bytes", damaged);
     hxtests_note("%d compactions along the way", compactions);
     HXCHECK(compactions > 100);
+    hxtests_note("transactions: %d committed, %d rolled back, %d open at the crash",
+                 txn_commits, txn_rollbacks, txn_open_at_crash);
+    HXCHECK(txn_commits > 300 && txn_rollbacks > 100 && txn_open_at_crash > 100);
     free(live_m.data);
     free(alt_m.data);
     free(crashed_m.data);

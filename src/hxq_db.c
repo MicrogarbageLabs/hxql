@@ -14,6 +14,12 @@
  * reserves its index slot before it appends anything, so once its record
  * is in the log the index update cannot fail for memory.
  *
+ * Transactions (format 3): a transaction's records carry its id and run
+ * back to back up to its COMMIT record. Its writes change the index at
+ * once; each one notes what it replaced (an undo entry), so a rollback
+ * puts the index back and cuts the log back to the transaction's start.
+ * The scan at open applies a transaction only when it reaches its COMMIT.
+ *
  * Public domain (CC0). No warranty.
  */
 #include "hxq_internal.h"
@@ -24,6 +30,17 @@
 #define ALLOC_PREFIX 16      /* hxq_get_alloc's size header; keeps alignment */
 
 enum { ST_CUSTOM, ST_RAM, ST_FILE }; /* where the storage came from */
+
+#define NO_OFF UINT64_MAX /* an undo entry's old_off: the key was absent */
+
+/* What one write of a transaction replaced. */
+typedef struct undo_entry
+{
+    uint64_t rec;     /* the write's record (its key is read back from it) */
+    uint64_t old_off; /* the key's record before the write, or NO_OFF */
+    uint32_t old_vlen;
+    uint32_t klen;
+} undo_entry;
 
 struct hxq_db
 {
@@ -40,6 +57,12 @@ struct hxq_db
     uint16_t major;   /* the file's format major: 1 (no markers) or 2 */
     int dirty;        /* records appended since the last marker */
     uint64_t recovered; /* bytes of unsynced tail dropped at open */
+    uint64_t last_txn;  /* the largest transaction id written or seen */
+    uint64_t txn;       /* the open transaction's id, or 0 */
+    uint64_t txn_start; /* where it began: the log is cut back to here */
+    int txn_dirty;      /* db->dirty when it began */
+    undo_entry *undo;   /* its writes, in order */
+    size_t nundo, undo_cap;
     int readonly;
     int failed;       /* log and index may disagree: refuse everything */
 };
@@ -157,7 +180,8 @@ static hxq_status read_header(hxq_db *db, uint64_t off,
  * CRC fails is damage too (garbage can look like a huge record); with a
  * good CRC it is HXQ_E_TOO_LARGE.
  */
-static hxq_status scan_record(hxq_db *db, uint64_t off, uint64_t *next)
+static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
+                              uint64_t *next)
 {
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
@@ -177,6 +201,8 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, uint64_t *next)
     if (s != HXQ_OK)
         return s;
 
+    if (r.op == HXQ_OP_COMMIT)
+        return HXQ_E_CORRUPT; /* outside a transaction (scan_txn takes them) */
     if (r.op == HXQ_OP_SYNC) {
         uint8_t mark[HXQ_SYNC_SIZE];
         s = st_read(db, off, mark, sizeof mark);
@@ -197,6 +223,9 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, uint64_t *next)
         return s;
     if (crc != r.crc)
         return HXQ_E_CORRUPT;
+    *next = kat + r.klen + r.vlen;
+    if (!apply)
+        return HXQ_OK;
 
     if (r.op == HXQ_OP_PUT)
         s = hxq__index_put(db->ix, db->keybuf, r.klen, off, r.vlen);
@@ -208,7 +237,48 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, uint64_t *next)
     if (s != HXQ_OK)
         return s;
     db->dirty = 1;
-    *next = kat + r.klen + r.vlen;
+    return HXQ_OK;
+}
+
+/*
+ * A record with a transaction id starts the transaction at `first`: check
+ * its records up to its COMMIT, then apply them, and set *next past the
+ * COMMIT. HXQ_E_CORRUPT, the transaction is unfinished: the log ends or is
+ * damaged before its COMMIT, or something else comes first (a record of
+ * another transaction or none, a marker, a COMMIT that is not its own).
+ */
+static hxq_status scan_txn(hxq_db *db, uint64_t first, uint64_t txn,
+                           uint64_t *next)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    uint8_t commit[HXQ_COMMIT_SIZE];
+    hxq_record r;
+    uint64_t off = first, n;
+    hxq_status s;
+
+    for (;;) {
+        s = read_header(db, off, hdr, &r);
+        if (s == HXQ_OK && r.op == HXQ_OP_COMMIT)
+            break;
+        if (s == HXQ_OK && (r.txn != txn || r.op == HXQ_OP_SYNC))
+            return HXQ_E_CORRUPT;
+        s = scan_record(db, off, 0, &off); /* also tells damage from too large */
+        if (s != HXQ_OK)
+            return s;
+    }
+    s = st_read(db, off, commit, sizeof commit);
+    if (s == HXQ_OK)
+        s = hxq__commit_check(commit, txn, first);
+    if (s != HXQ_OK)
+        return s;
+    for (n = first; n < off;) {
+        s = scan_record(db, n, 1, &n);
+        if (s != HXQ_OK)
+            return s;
+    }
+    if (txn > db->last_txn)
+        db->last_txn = txn;
+    *next = off + HXQ_COMMIT_SIZE;
     return HXQ_OK;
 }
 
@@ -316,12 +386,26 @@ static hxq_status recover(hxq_db *db, uint64_t at)
     return HXQ_OK;
 }
 
+/* The transaction id of the record at off: 0 for a single write, a
+ * marker, a 1.x or 2.0 file (which ignore the field), or damage (which
+ * scan_record then finds). */
+static uint64_t txn_at(hxq_db *db, uint64_t off)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    if (db->major < 3 || read_header(db, off, hdr, &r) != HXQ_OK ||
+        (r.op != HXQ_OP_PUT && r.op != HXQ_OP_DELETE))
+        return 0;
+    return r.txn;
+}
+
 static hxq_status rebuild(hxq_db *db)
 {
     uint64_t off = HXQ_HEADER_SIZE;
     while (off < db->end) {
-        uint64_t next = off;
-        hxq_status s = scan_record(db, off, &next);
+        uint64_t next = off, txn = txn_at(db, off);
+        hxq_status s = txn ? scan_txn(db, off, txn, &next)
+                           : scan_record(db, off, 1, &next);
         if (s == HXQ_E_CORRUPT)
             return recover(db, off);
         if (s != HXQ_OK)
@@ -388,6 +472,7 @@ static void db_free(hxq_db *db)
     }
     hxq__free(&mem, db->keybuf, db->opt.max_key_len);
     hxq__free(&mem, db->scratch, SCRATCH);
+    hxq__free(&mem, db->undo, db->undo_cap * sizeof *db->undo);
     hxq__free(&mem, db, sizeof *db);
 }
 
@@ -547,6 +632,8 @@ hxq_status hxq_close(hxq_db *db)
         return HXQ_OK;
     if (db->iters || db->docs)
         return HXQ_E_BUSY; /* they hold pointers into the handle */
+    if (db->txn)
+        s = hxq_rollback(db);
     if (!db->readonly && !db->failed)
         s = sync_now(db);
     db->st.close(db->st.ctx);
@@ -582,7 +669,7 @@ static hxq_status append_record(hxq_db *db, uint8_t op, const void *key,
                                 uint64_t *off)
 {
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
-    hxq_status s = hxq__record_encode(hdr, op, key, klen, val, vlen);
+    hxq_status s = hxq__record_encode_txn(hdr, op, db->txn, key, klen, val, vlen);
     if (s != HXQ_OK)
         return s;
     *off = db->end;
@@ -607,8 +694,8 @@ static hxq_status commit_record(hxq_db *db, uint64_t off)
     hxq_status s;
     int was_dirty = db->dirty;
     db->dirty = 1;
-    if (!(db->opt.flags & HXQ_OPEN_SYNC_WRITES))
-        return HXQ_OK;
+    if (!(db->opt.flags & HXQ_OPEN_SYNC_WRITES) || db->txn)
+        return HXQ_OK; /* a transaction syncs at its commit */
     s = append_marker(db);
     if (s != HXQ_OK) {
         roll_back(db, off);
@@ -616,6 +703,152 @@ static hxq_status commit_record(hxq_db *db, uint64_t off)
         return s;
     }
     return storage_sync(db);
+}
+
+/* ---- transactions ------------------------------------------------------------ */
+
+/* Inside a transaction, before a write of key: make room for its undo
+ * entry and note what the key holds now (nothing changes on failure). */
+static hxq_status undo_prepare(hxq_db *db, const void *key, uint32_t klen,
+                               undo_entry *u)
+{
+    hxq_status s;
+    if (!db->txn)
+        return HXQ_OK;
+    if (db->nundo == db->undo_cap) {
+        size_t cap = db->undo_cap ? db->undo_cap * 2 : 16;
+        undo_entry *p;
+        if (cap > (size_t)-1 / sizeof *p)
+            return HXQ_E_NOMEM;
+        p = (undo_entry *)hxq__realloc(&db->mem, db->undo,
+                                       db->undo_cap * sizeof *p, cap * sizeof *p);
+        if (!p)
+            return HXQ_E_NOMEM;
+        db->undo = p;
+        db->undo_cap = cap;
+    }
+    u->klen = klen;
+    u->old_vlen = 0;
+    s = hxq__index_get(db->ix, key, klen, &u->old_off, &u->old_vlen);
+    if (s == HXQ_NOT_FOUND) {
+        u->old_off = NO_OFF;
+        s = HXQ_OK;
+    }
+    return s;
+}
+
+/* The write's record is at rec and the index has it: keep its entry. */
+static void undo_push(hxq_db *db, undo_entry *u, uint64_t rec)
+{
+    if (!db->txn)
+        return;
+    u->rec = rec;
+    db->undo[db->nundo++] = *u;
+}
+
+static void txn_end(hxq_db *db)
+{
+    hxq__free(&db->mem, db->undo, db->undo_cap * sizeof *db->undo);
+    db->undo = NULL;
+    db->nundo = db->undo_cap = 0;
+    db->txn = 0;
+}
+
+hxq_status hxq_begin(hxq_db *db)
+{
+    if (!db)
+        return HXQ_E_INVALID;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (db->readonly)
+        return HXQ_E_READONLY;
+    if (db->txn || db->docs)
+        return HXQ_E_BUSY;
+    if (db->major < 3)
+        return HXQ_E_FORMAT;
+    if (db->last_txn == UINT64_MAX)
+        return HXQ_E_TOO_LARGE; /* never in practice */
+    db->txn = ++db->last_txn;
+    db->txn_start = db->end;
+    db->txn_dirty = db->dirty;
+    return HXQ_OK;
+}
+
+static hxq_status txn_check(hxq_db *db)
+{
+    if (!db)
+        return HXQ_E_INVALID;
+    if (!db->txn)
+        return HXQ_E_INVALID;
+    if (db->iters)
+        return HXQ_E_BUSY;
+    return HXQ_OK;
+}
+
+hxq_status hxq_commit(hxq_db *db)
+{
+    uint8_t rec[HXQ_COMMIT_SIZE];
+    uint64_t at;
+    int was_dirty;
+    hxq_status s = txn_check(db);
+    if (s != HXQ_OK)
+        return s;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (db->end == db->txn_start) { /* nothing written */
+        txn_end(db);
+        return HXQ_OK;
+    }
+    at = db->end;
+    hxq__commit_encode(rec, db->txn, db->txn_start);
+    s = st_append(db, rec, sizeof rec);
+    if (s != HXQ_OK) {
+        roll_back(db, at);
+        return s;
+    }
+    was_dirty = db->dirty;
+    db->dirty = 1;
+    if (db->opt.flags & HXQ_OPEN_SYNC_WRITES) {
+        s = append_marker(db);
+        if (s != HXQ_OK) {
+            roll_back(db, at);
+            db->dirty = was_dirty;
+            return s;
+        }
+        txn_end(db);
+        return storage_sync(db);
+    }
+    txn_end(db);
+    return HXQ_OK;
+}
+
+hxq_status hxq_rollback(hxq_db *db)
+{
+    hxq_status s = txn_check(db);
+    size_t i;
+    if (s != HXQ_OK)
+        return s;
+    /* Newest first, so each key ends up as it was before its first write.
+     * The records are still in the log, for their keys and for the index's
+     * comparisons; every entry put back had a slot during the transaction
+     * and the index never shrinks, so no memory is needed. */
+    for (i = db->nundo; i-- > 0 && !db->failed;) {
+        const undo_entry *u = &db->undo[i];
+        s = key_read(db, u->rec, 0, db->keybuf, u->klen);
+        if (s == HXQ_OK)
+            s = u->old_off == NO_OFF
+                    ? hxq__index_delete(db->ix, db->keybuf, u->klen)
+                    : hxq__index_put(db->ix, db->keybuf, u->klen, u->old_off,
+                                     u->old_vlen);
+        if (s != HXQ_OK)
+            db->failed = 1;
+    }
+    if (!db->failed) {
+        roll_back(db, db->txn_start);
+        db->dirty = db->txn_dirty;
+    }
+    txn_end(db);
+    return db->failed ? HXQ_E_IO : HXQ_OK;
 }
 
 /* Keys that start with byte 00 are hxql's own (the documents layer's): the
@@ -643,6 +876,7 @@ hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
 hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
                         const void *val, uint32_t vlen)
 {
+    undo_entry u;
     uint64_t off;
     hxq_status s = check_key(db, key, klen);
     if (s != HXQ_OK)
@@ -659,6 +893,8 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
     /* Room first: after the append, the index update needs no memory. */
     s = hxq__index_reserve(db->ix, hxq__index_count(db->ix) + 1);
     if (s == HXQ_OK)
+        s = undo_prepare(db, key, klen, &u);
+    if (s == HXQ_OK)
         s = append_record(db, HXQ_OP_PUT, key, klen, val, vlen, &off);
     if (s == HXQ_OK)
         s = commit_record(db, off);
@@ -667,11 +903,14 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
     s = hxq__index_put(db->ix, key, klen, off, vlen);
     if (s != HXQ_OK)
         undo(db, off);
+    else
+        undo_push(db, &u, off);
     return s;
 }
 
 hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
 {
+    undo_entry u;
     uint64_t off;
     hxq_status s = check_key(db, key, klen);
     if (s != HXQ_OK)
@@ -684,7 +923,9 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
     if (s != HXQ_OK)
         return s; /* HXQ_NOT_FOUND: nothing to delete, nothing written */
 
-    s = append_record(db, HXQ_OP_DELETE, key, klen, NULL, 0, &off);
+    s = undo_prepare(db, key, klen, &u);
+    if (s == HXQ_OK)
+        s = append_record(db, HXQ_OP_DELETE, key, klen, NULL, 0, &off);
     if (s == HXQ_OK)
         s = commit_record(db, off);
     if (s != HXQ_OK)
@@ -692,6 +933,8 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
     s = hxq__index_delete(db->ix, key, klen);
     if (s != HXQ_OK)
         undo(db, off);
+    else
+        undo_push(db, &u, off);
     return s;
 }
 
@@ -801,6 +1044,8 @@ hxq_status hxq_sync(hxq_db *db)
         return HXQ_E_IO;
     if (db->readonly)
         return HXQ_OK;
+    if (db->txn)
+        return HXQ_E_BUSY;
     return sync_now(db);
 }
 
@@ -995,7 +1240,31 @@ static hxq_status copy_live(hxq_db *db, hxq_storage *dst, hxq_index *nix,
         if (s != HXQ_OK)
             break;
 
-        /* header and key as they are (the CRC does not cover offsets) */
+        /* Header and key as they are (the CRC does not cover offsets),
+         * but with transaction id 0: the copy holds committed data only.
+         * The CRC covers the id, so a record of a transaction is read
+         * twice: once for its new CRC (checking the old one), once to
+         * copy. */
+        if (r.txn) {
+            uint32_t old = hxq__crc32c(0, hdr, 16);
+            hxq__put_u64(hdr + 8, 0);
+            crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), db->keybuf, r.klen);
+            old = hxq__crc32c(old, db->keybuf, r.klen);
+            for (vat = kat + r.klen, left = r.vlen; s == HXQ_OK && left;) {
+                uint32_t k = left < SCRATCH ? left : SCRATCH;
+                s = st_read(db, vat, db->scratch, k);
+                old = hxq__crc32c(old, db->scratch, k);
+                crc = hxq__crc32c(crc, db->scratch, k);
+                vat += k;
+                left -= k;
+            }
+            if (s == HXQ_OK && old != r.crc)
+                s = HXQ_E_CORRUPT;
+            if (s != HXQ_OK)
+                break;
+            r.crc = crc;
+            hxq__put_u32(hdr + 16, crc);
+        }
         crc = hxq__crc32c(0, hdr, 16);
         crc = hxq__crc32c(crc, db->keybuf, r.klen);
         s = dst_append(dst, hdr, sizeof hdr, &at);
@@ -1075,7 +1344,7 @@ static hxq_status compact_check(hxq_db *db)
         return HXQ_E_IO;
     if (db->readonly)
         return HXQ_E_READONLY;
-    if (db->iters)
+    if (db->iters || db->txn)
         return HXQ_E_BUSY;
     return HXQ_OK;
 }
@@ -1196,7 +1465,7 @@ hxq_status hxq__db_attach(hxq_db *db, int delta)
     if (!db)
         return HXQ_E_INVALID;
     if (delta > 0) {
-        if (db->docs == (uint32_t)-1)
+        if (db->docs == (uint32_t)-1 || db->txn)
             return HXQ_E_BUSY;
         db->docs++;
     } else if (db->docs) {

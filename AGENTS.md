@@ -46,6 +46,9 @@ its milestones in order, one commit each.
   grammar and the errors, `tests/dindex.c` the indexes and the planner.
   A change to the rules changes QUERY.md, the model and the code
   together. An index must never change a query's results.
+- `tests/txn.c` covers transactions (format 3): a rollback must leave the
+  store, its stats and the log's size exactly as at `hxq_begin`, and an
+  unfinished transaction must vanish at the next open.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

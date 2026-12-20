@@ -232,8 +232,8 @@ static hxq_status ix_lookup(hxq_index *ix, const void *key, uint32_t klen,
     return ix->err;
 }
 
-hxq_status hxq__index_find(hxq_index *ix, const void *key, uint32_t klen,
-                           uint64_t *off)
+hxq_status hxq__index_get(hxq_index *ix, const void *key, uint32_t klen,
+                          uint64_t *off, uint32_t *vlen)
 {
     hxq_ientry e, *p;
     hxq_status st = ix_lookup(ix, key, klen, &e, &p);
@@ -243,7 +243,15 @@ hxq_status hxq__index_find(hxq_index *ix, const void *key, uint32_t klen,
         return HXQ_NOT_FOUND;
     if (off)
         *off = p->off;
+    if (vlen)
+        *vlen = p->vlen;
     return HXQ_OK;
+}
+
+hxq_status hxq__index_find(hxq_index *ix, const void *key, uint32_t klen,
+                           uint64_t *off)
+{
+    return hxq__index_get(ix, key, klen, off, NULL);
 }
 
 #define REC_SIZE(e) ((uint64_t)HXQ_RECORD_HEADER_SIZE + (e)->klen + (e)->vlen)

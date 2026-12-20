@@ -80,13 +80,22 @@ static const uint8_t golden_header[HXQ_HEADER_SIZE] = {
     0xED, 0x2C, 0x25, 0xCE,             /* CRC32C of 0..27 */
 };
 
-/* Format 2.0: what new files get. */
+/* Format 2.0: sync markers; still read and written. */
 static const uint8_t golden_header2[HXQ_HEADER_SIZE] = {
     'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, /* magic */
     2, 0, 0, 0,                         /* major 2, minor 0 */
     0, 0, 0, 0,                         /* flags */
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* reserved */
     0x2A, 0x34, 0xE1, 0x97,             /* CRC32C of 0..27 */
+};
+
+/* Format 3.0: transactions; what new files get. */
+static const uint8_t golden_header3[HXQ_HEADER_SIZE] = {
+    'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, /* magic */
+    3, 0, 0, 0,                         /* major 3, minor 0 */
+    0, 0, 0, 0,                         /* flags */
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* reserved */
+    0x97, 0xC3, 0xA2, 0xA0,             /* CRC32C of 0..27 */
 };
 
 HXTEST(header_golden)
@@ -100,10 +109,16 @@ HXTEST(header_golden)
     HXCHECK_EQ_UINT(h.minor, 0);
     HXCHECK_EQ_UINT(h.flags, 0);
 
-    hxq__header_encode(b, HXQ_FORMAT_MAJOR);
+    hxq__header_encode(b, 2);
     HXCHECK_EQ_MEM(b, golden_header2, HXQ_HEADER_SIZE);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
     HXCHECK_EQ_UINT(h.major, 2);
+
+    HXCHECK_EQ_UINT(HXQ_FORMAT_MAJOR, 3);
+    hxq__header_encode(b, HXQ_FORMAT_MAJOR);
+    HXCHECK_EQ_MEM(b, golden_header3, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_UINT(h.major, 3);
 }
 
 /* Rewrite a header's CRC after editing its fields. */
@@ -145,7 +160,12 @@ HXTEST(header_versions)
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
     HXCHECK_EQ_UINT(h.major, 2);
 
-    hxq__put_u16(b + 8, 3); /* a newer major is refused */
+    hxq__put_u16(b + 8, 3); /* and 3 */
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_UINT(h.major, 3);
+
+    hxq__put_u16(b + 8, 4); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -395,6 +415,92 @@ HXTEST(sync_marker_rules)
     memcpy(b, golden_sync32, sizeof b);
     b[0] = 4; /* no op 4 */
     HXCHECK_EQ_INT(hxq__record_decode(b, 2, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+}
+
+/* ---- transactions (format 3) -------------------------------------------- */
+
+/* docs/FORMAT.md's transaction example: PUT "key" = "value" in
+ * transaction 1, at offset 32, and its COMMIT. */
+static const uint8_t golden_txn_put[28] = {
+    0x01, 0x00, 0x03, 0x00, 0x05, 0x00, 0x00, 0x00, /* op 1, klen 3, vlen 5 */
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* txn 1 */
+    0xC5, 0x02, 0xE2, 0xA6,                         /* CRC32C */
+    'k', 'e', 'y', 'v', 'a', 'l', 'u', 'e',
+};
+static const uint8_t golden_commit[HXQ_COMMIT_SIZE] = {
+    0x04, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00, /* op 4, klen 0, vlen 8 */
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* txn 1 */
+    0x4A, 0xA8, 0xE3, 0x26,                         /* CRC32C */
+    0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* first record at 32 */
+};
+
+HXTEST(txn_golden)
+{
+    uint8_t b[HXQ_COMMIT_SIZE];
+    hxq_record r;
+    HXREQUIRE_EQ_INT(hxq__record_encode_txn(b, HXQ_OP_PUT, 1, "key", 3, "value", 5),
+                     HXQ_OK);
+    HXCHECK_EQ_MEM(b, golden_txn_put, 20);
+    HXREQUIRE_EQ_INT(hxq__record_decode(golden_txn_put, 3, 64, 64, BIG, &r), HXQ_OK);
+    HXCHECK_EQ_UINT(r.txn, 1);
+    HXCHECK_EQ_INT(hxq__record_verify(golden_txn_put, &r, golden_txn_put + 20,
+                                      golden_txn_put + 23),
+                   HXQ_OK);
+    /* A 2.0 reader ignores the field (hxql writes 0 there). */
+    HXCHECK_EQ_INT(hxq__record_decode(golden_txn_put, 2, 64, 64, BIG, &r), HXQ_OK);
+
+    hxq__commit_encode(b, 1, 32);
+    HXCHECK_EQ_MEM(b, golden_commit, HXQ_COMMIT_SIZE);
+    HXCHECK_EQ_INT(hxq__commit_check(golden_commit, 1, 32), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq__record_decode(golden_commit, 3, 1, 1, BIG, &r), HXQ_OK);
+    HXCHECK_EQ_UINT(r.op, HXQ_OP_COMMIT);
+    HXCHECK_EQ_UINT(r.klen, 0);
+    HXCHECK_EQ_UINT(r.vlen, 8);
+    HXCHECK_EQ_UINT(r.txn, 1);
+    HXCHECK_EQ_INT(hxq__record_verify(golden_commit, &r, NULL, golden_commit + 20),
+                   HXQ_OK);
+}
+
+HXTEST(commit_rules)
+{
+    uint8_t b[HXQ_COMMIT_SIZE];
+    hxq_record r;
+    int byte, bit;
+
+    /* Only in major 3, only for its transaction and first record, never
+     * cut short. */
+    HXCHECK_EQ_INT(hxq__record_decode(golden_commit, 2, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_commit, 1, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__commit_check(golden_commit, 2, 32), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__commit_check(golden_commit, 1, 60), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_commit, 3, 64, 64, HXQ_COMMIT_SIZE - 1, &r),
+                   HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_commit, 3, 64, 64, HXQ_COMMIT_SIZE, &r),
+                   HXQ_OK);
+
+    for (byte = 0; byte < HXQ_COMMIT_SIZE; byte++)
+        for (bit = 0; bit < 8; bit++) {
+            memcpy(b, golden_commit, sizeof b);
+            b[byte] ^= (uint8_t)(1u << bit);
+            HXCHECK_EQ_INT(hxq__commit_check(b, 1, 32), HXQ_E_CORRUPT);
+        }
+    memcpy(b, golden_commit, sizeof b);
+    b[2] = 1; /* klen 1 */
+    HXCHECK_EQ_INT(hxq__record_decode(b, 3, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    memcpy(b, golden_commit, sizeof b);
+    b[4] = 9; /* vlen 9 */
+    HXCHECK_EQ_INT(hxq__record_decode(b, 3, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    memcpy(b, golden_commit, sizeof b);
+    b[8] = 0; /* txn 0 */
+    HXCHECK_EQ_INT(hxq__record_decode(b, 3, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    memcpy(b, golden_commit, sizeof b);
+    b[1] = 1; /* flags */
+    HXCHECK_EQ_INT(hxq__record_decode(b, 3, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    memcpy(b, golden_commit, sizeof b);
+    b[0] = 5; /* no op 5 */
+    HXCHECK_EQ_INT(hxq__record_decode(b, 3, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    /* A marker is still a marker in 3.0. */
+    HXCHECK_EQ_INT(hxq__record_decode(golden_sync32, 3, 64, 64, BIG, &r), HXQ_OK);
 }
 
 HXTESTS_MAIN()

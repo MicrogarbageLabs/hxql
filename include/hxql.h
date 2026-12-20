@@ -181,12 +181,14 @@ void hxq_free(hxq_db *db, void *p);
 
 /*
  * Make every write so far durable: if anything was written since the last
- * sync, append a sync marker (format 2), then sync the storage (fsync /
+ * sync, append a sync marker (format 2 and later), then sync the storage (fsync /
  * FlushFileBuffers for files). After it returns HXQ_OK, a crash loses
  * nothing written before the call. If the storage's sync fails, the handle
  * turns failed (HXQ_E_IO from then on): what reached the medium is unknown,
  * and retrying a failed fsync can falsely succeed. Close and reopen.
  * HXQ_E_NOMEM if the marker did not fit (RAM storage); nothing changed.
+ * HXQ_E_BUSY while a transaction is open: it is made durable by its
+ * commit.
  */
 hxq_status hxq_sync(hxq_db *db);
 
@@ -202,7 +204,7 @@ typedef struct hxq_stats
                                  (it adds a 36-byte sync marker) */
     uint64_t recovered_bytes; /* unsynced tail dropped (or, read-only,
                                  skipped) when this handle opened */
-    uint32_t format_major;    /* the file's format: 1 or 2 */
+    uint32_t format_major;    /* the file's format: 1, 2 or 3 */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */
@@ -214,7 +216,7 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
  * Rewrite the log with only the live records (and a sync marker), and
  * switch to it: the log stops growing with overwrites and deletes. Nothing
  * happens unless you call it; hxq_get_stats' log_bytes against live_bytes
- * tells when it is worth it. The result is format 2.0 (a 1.x file is
+ * tells when it is worth it. The result is format 3.0 (an older file is
  * upgraded) and synced.
  *
  * File databases: the new log is written to <path>.compact, synced, and
@@ -228,8 +230,8 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
  * except: if the rename happened but the directory sync after it failed,
  * the handle uses the new log and turns failed (HXQ_E_IO), as after any
  * failed sync. Needs memory for a second index while it runs.
- * HXQ_E_BUSY while an iterator is open, HXQ_E_READONLY on a read-only
- * handle.
+ * HXQ_E_BUSY while an iterator or a transaction is open, HXQ_E_READONLY on
+ * a read-only handle.
  */
 hxq_status hxq_compact(hxq_db *db);
 
@@ -241,6 +243,46 @@ hxq_status hxq_compact(hxq_db *db);
  * bank of a two-bank flash.
  */
 hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
+
+/* ---- transactions ------------------------------------------------------------ */
+
+/*
+ * Several writes that take effect together, or not at all, also across a
+ * crash:
+ *
+ *     hxq_begin(db);
+ *     hxq_put(db, ...); hxq_delete(db, ...); ...
+ *     if (all went well) hxq_commit(db); else hxq_rollback(db);
+ *
+ * Between hxq_begin and hxq_commit, hxq_put and hxq_delete belong to the
+ * transaction, and every read (hxq_get, hxq_exists, iterators, hxq_count,
+ * hxq_get_stats) sees its writes. A write that fails inside it leaves it
+ * open and as it was without that write. One transaction at a time.
+ *
+ * hxq_begin: HXQ_E_BUSY if one is open already, or while a docs handle is
+ * attached (hxq_doc.h); HXQ_E_READONLY on a read-only handle; HXQ_E_FORMAT
+ * on a file of format 1 or 2 (hxq_compact upgrades it).
+ *
+ * hxq_commit appends the transaction's commit record. It is then durable
+ * at the next hxq_sync or hxq_close, all of it; with HXQ_OPEN_SYNC_WRITES
+ * the commit syncs (the writes inside do not sync one by one), and a
+ * failed sync turns the handle failed. If the record cannot be appended
+ * (HXQ_E_IO, HXQ_E_NOMEM), the transaction stays open: commit again or
+ * roll back. A transaction that wrote nothing commits without writing.
+ *
+ * hxq_rollback puts the store back exactly as it was at hxq_begin (the
+ * log is cut back too). It needs no memory; an I/O error turns the handle
+ * failed (HXQ_E_IO), and the next open drops the unfinished transaction.
+ * hxq_close rolls an open transaction back.
+ *
+ * While a transaction is open, hxq_sync, hxq_compact and hxq_compact_to
+ * are HXQ_E_BUSY; hxq_commit and hxq_rollback are HXQ_E_BUSY while an
+ * iterator is open. Both are HXQ_E_INVALID with no transaction open.
+ * Memory: 24 bytes for each write in the transaction, until it ends.
+ */
+hxq_status hxq_begin(hxq_db *db);
+hxq_status hxq_commit(hxq_db *db);
+hxq_status hxq_rollback(hxq_db *db);
 
 /* ---- iteration ---------------------------------------------------------------- */
 

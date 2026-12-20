@@ -1,16 +1,16 @@
 # hxql
 
 An embeddable key-value store in pure C99: an append-only log on a pluggable
-storage adapter, with an in-memory hash index. No dependencies beyond two
-source files of [hxds](../hxds) (its avlhash, compiled in), no global
+storage adapter, with an in-memory hash index. No dependencies beyond three
+source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
 **Status:** Phases 1 and 2 are complete: open (with a checked rebuild of
 the log), put, get, get_alloc, delete, exists, count, iteration, sync,
 stats, compaction and close, on the RAM or file storage adapters (POSIX
-and Win32) or your own; format 2.0 with sync markers, crash recovery, and
-file locking. Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
+and Win32) or your own; sync markers, crash recovery, and file locking.
+Phase 4 has begun with transactions on the key-value store (format 3.0). Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
 is done too: documents in named collections, CBOR or JSON in, canonical
 CBOR or JSON out, number ids; queries (comparisons, `in`, `exists`, and /
 or / not, parameters, order by, limit, offset) built in C or written in a
@@ -48,6 +48,9 @@ one.
 
 * **Writes are all or nothing.** A failed put or delete leaves the log and
   the index as they were.
+* **Transactions.** Between `hxq_begin` and `hxq_commit`, writes take
+  effect together or not at all, across a crash too; `hxq_rollback` puts
+  everything back. Reads see the open transaction's writes.
 * **Writes are durable after `hxq_sync`** (or `hxq_close`), or at once with
   `HXQ_OPEN_SYNC_WRITES`. Each sync after a write appends a small sync
   marker, so recovery can tell lost unsynced writes from damage. A failed
@@ -78,8 +81,8 @@ one.
 ## Using it
 
 Nothing in the Makefile is needed: add `include/` to your include path and
-compile `src/*.c`, plus `src/hxds_avlhash.c` and `src/hxds_avl_core.c` from
-hxds (a sibling checkout at `../hxds`, or `HXDS=path`) with
+compile `src/*.c`, plus `src/hxds_avlhash.c`, `src/hxds_avl_core.c` and
+`src/hxds_tree.c` from hxds (a sibling checkout at `../hxds`, or `HXDS=path`) with
 `-I../hxds/include -I../hxds/src`.
 
 ## Building and testing
