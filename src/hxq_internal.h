@@ -51,13 +51,17 @@ uint64_t hxq__get_u64(const uint8_t *p);
  * the concatenation. */
 uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 
-#define HXQ_FORMAT_MAJOR 1
+#define HXQ_FORMAT_MAJOR 2 /* what new files are written as; 1 and 2 are read */
 #define HXQ_FORMAT_MINOR 0
 #define HXQ_HEADER_SIZE 32
 #define HXQ_RECORD_HEADER_SIZE 20
 
 #define HXQ_OP_PUT 1
 #define HXQ_OP_DELETE 2 /* a tombstone: vlen 0 */
+#define HXQ_OP_SYNC 3   /* major 2: a sync marker, klen 0, vlen 16 */
+
+#define HXQ_SYNC_VALUE_SIZE 16 /* "HXQLSYNC" + the marker's own offset */
+#define HXQ_SYNC_SIZE (HXQ_RECORD_HEADER_SIZE + HXQ_SYNC_VALUE_SIZE)
 
 typedef struct hxq_header
 {
@@ -65,11 +69,12 @@ typedef struct hxq_header
     uint32_t flags;
 } hxq_header;
 
-/* The header of a new file: format 1.0, flags 0. */
-void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE]);
+/* The header of a new file: format major.0, flags 0 (major 1 only for
+ * tests that need an old file). */
+void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major);
 
-/* HXQ_E_CORRUPT: bad magic, bad CRC or major 0. HXQ_E_FORMAT: another
- * major. Any minor of major 1 is accepted; flags and reserved bytes are
+/* HXQ_E_CORRUPT: bad magic, bad CRC or major 0. HXQ_E_FORMAT: a major
+ * other than 1 or 2. Any minor is accepted; flags and reserved bytes are
  * ignored (a newer minor may use them only for what older readers can
  * safely skip). */
 hxq_status hxq__header_decode(const uint8_t in[HXQ_HEADER_SIZE], hxq_header *h);
@@ -90,16 +95,26 @@ hxq_status hxq__record_encode(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
                               const void *val, uint32_t vlen);
 
 /*
- * Parse and check a record header before anything is read past it.
- * `remaining` is the bytes from the record's start to the end of the file.
- * HXQ_E_CORRUPT: shorter than a header, unknown op, nonzero flags, klen 0,
- * vlen over the hard cap, a tombstone with a value, or a payload past the
- * end. HXQ_E_TOO_LARGE: well-formed, but over this handle's max_key /
- * max_value. Neither check reads the payload; record_verify does.
+ * Parse and check a record header of a file of format `major` before
+ * anything is read past it. `remaining` is the bytes from the record's
+ * start to the end of the file. HXQ_E_CORRUPT: shorter than a header, an
+ * op the major does not have, nonzero flags, klen 0 (a SYNC: not klen 0,
+ * vlen 16), vlen over the hard cap, a tombstone with a value, or a payload
+ * past the end. HXQ_E_TOO_LARGE: a PUT or DELETE that is well-formed, but
+ * over this handle's max_key / max_value. Neither check reads the payload;
+ * record_verify (and for a SYNC, sync_check) does.
  */
 hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
-                              uint32_t max_key, uint32_t max_value,
-                              uint64_t remaining, hxq_record *r);
+                              uint16_t major, uint32_t max_key,
+                              uint32_t max_value, uint64_t remaining,
+                              hxq_record *r);
+
+/* A whole sync marker for offset `at`: header, magic, `at`, CRC. */
+void hxq__sync_encode(uint8_t out[HXQ_SYNC_SIZE], uint64_t at);
+
+/* HXQ_OK if `in` is exactly the marker hxq__sync_encode(at) makes (so a
+ * byte search can recognise one), else HXQ_E_CORRUPT. */
+hxq_status hxq__sync_check(const uint8_t in[HXQ_SYNC_SIZE], uint64_t at);
 
 /* HXQ_E_CORRUPT unless r->crc matches the header bytes + key + value. */
 hxq_status hxq__record_verify(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
@@ -177,6 +192,10 @@ hxq_status hxq__index_find(hxq_index *ix, const void *key, uint32_t klen,
  * HXQ_E_IO until it is freed and rebuilt. */
 hxq_status hxq__index_put(hxq_index *ix, const void *key, uint32_t klen,
                           uint64_t off);
+
+/* Grow until `n` keys fit, so that the next puts up to n need no memory.
+ * HXQ_E_NOMEM or a read error leave the index as it was. */
+hxq_status hxq__index_reserve(hxq_index *ix, size_t n);
 
 /* HXQ_OK, HXQ_NOT_FOUND, or the read's error (nothing removed). */
 hxq_status hxq__index_delete(hxq_index *ix, const void *key, uint32_t klen);

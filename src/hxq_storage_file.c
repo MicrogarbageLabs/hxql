@@ -2,8 +2,9 @@
  * hxq_storage_file.c - the file storage adapter, POSIX and Win32. The only
  * source besides tests that includes OS headers.
  *
- * Appends go at the size this adapter tracks (single writer), written in a
- * loop until complete; if an append fails part-way the file is truncated
+ * A file the adapter creates has its directory synced too (POSIX), so its
+ * name survives a crash. Appends go at the size this adapter tracks (single
+ * writer), written in a loop until complete; if an append fails part-way the file is truncated
  * back to where it was, so a failed append adds nothing that a later
  * append could land behind.
  *
@@ -225,20 +226,71 @@ static void os_close(fd_t fd)
     close(fd);
 }
 
-static hxq_status os_open(hxq_mem *mem, const char *path, uint32_t flags,
-                          fd_t *out)
+static int os_open_raw(const char *path, int oflags)
 {
-    int oflags = (flags & HXQ_OPEN_READONLY) ? O_RDONLY : O_RDWR;
     int fd;
-    (void)mem;
-    if (flags & HXQ_OPEN_CREATE)
-        oflags |= O_CREAT;
 #ifdef O_CLOEXEC
     oflags |= O_CLOEXEC;
 #endif
     do
         fd = open(path, oflags, 0666);
     while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+/* fsync the directory `dir`, so a file just created in it keeps its name
+ * after a crash. A file system that cannot sync directories (EINVAL) is
+ * let be. */
+static int os_sync_dir(char *dir)
+{
+    int fd = os_open_raw(dir, O_RDONLY), r;
+    if (fd < 0)
+        return -1;
+    do
+        r = fsync(fd);
+    while (r != 0 && errno == EINTR);
+    if (r != 0 && errno == EINVAL)
+        r = 0;
+    close(fd);
+    return r;
+}
+
+static hxq_status os_open(hxq_mem *mem, const char *path, uint32_t flags,
+                          fd_t *out)
+{
+    int oflags = (flags & HXQ_OPEN_READONLY) ? O_RDONLY : O_RDWR;
+    const char *slash;
+    char *dir;
+    size_t dlen;
+    int fd;
+
+    fd = os_open_raw(path, oflags);
+    if (fd >= 0 || errno != ENOENT || !(flags & HXQ_OPEN_CREATE)) {
+        if (fd < 0)
+            return errno == ENOENT ? HXQ_NOT_FOUND : HXQ_E_IO;
+        *out = fd;
+        return HXQ_OK;
+    }
+
+    /* Create it. The directory's name, before anything exists that a
+     * failure would leave behind: "." for a bare name, "/" at the root. */
+    slash = strrchr(path, '/');
+    dlen = !slash ? 1 : slash == path ? 1 : (size_t)(slash - path);
+    dir = (char *)hxq__alloc(mem, dlen + 1);
+    if (!dir)
+        return HXQ_E_NOMEM;
+    memcpy(dir, slash ? path : ".", dlen);
+    dir[dlen] = 0;
+
+    fd = os_open_raw(path, oflags | O_CREAT | O_EXCL);
+    if (fd < 0 && errno == EEXIST)
+        fd = os_open_raw(path, oflags); /* created meanwhile: not ours */
+    else if (fd >= 0 && os_sync_dir(dir) != 0) {
+        close(fd);
+        fd = -1;
+        errno = EIO;
+    }
+    hxq__free(mem, dir, dlen + 1);
     if (fd < 0)
         return errno == ENOENT ? HXQ_NOT_FOUND : HXQ_E_IO;
     *out = fd;

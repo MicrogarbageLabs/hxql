@@ -10,6 +10,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "hxq_internal.h" /* the format, to build old files */
 #include "test_alloc.h"
 
 #include <stdio.h>
@@ -88,8 +89,8 @@ static void spit(const char *path, const uint8_t *buf, size_t n)
 typedef struct
 {
     hxq_storage inner;
-    long appends, reads, truncates; /* calls so far */
-    long fail_append, fail_read, fail_truncate; /* fail the call with this index; -1 never */
+    long appends, reads, truncates, syncs; /* calls so far */
+    long fail_append, fail_read, fail_truncate, fail_sync; /* fail the call with this index; -1 never */
     long flip_at; /* >= 0: reads see this byte inverted, as if it rotted */
     int closed;
 } faulty;
@@ -124,6 +125,8 @@ static int f_size(void *ctx, uint64_t *size)
 static int f_sync(void *ctx)
 {
     faulty *f = (faulty *)ctx;
+    if (f->syncs++ == f->fail_sync)
+        return -1;
     return f->inner.sync(f->inner.ctx);
 }
 
@@ -145,7 +148,8 @@ static hxq_storage faulty_storage(faulty *f)
 {
     hxq_storage st;
     memset(f, 0, sizeof *f);
-    f->fail_append = f->fail_read = f->fail_truncate = f->flip_at = -1;
+    f->fail_append = f->fail_read = f->fail_truncate = f->fail_sync = -1;
+    f->flip_at = -1;
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &f->inner), HXQ_OK);
     st.read = f_read;
     st.append = f_append;
@@ -401,8 +405,8 @@ HXTEST(corruption_is_refused)
     size_t n = three_records(p, img, sizeof img), i;
     hxq_db *db = NULL;
 
-    /* records: 32 + (20+5+3) + (20+4+3) + (20+5) */
-    HXREQUIRE_EQ_UINT(n, 32 + 28 + 27 + 25);
+    /* records: 32 + (20+5+3) + (20+4+3) + (20+5) + the close's marker 36 */
+    HXREQUIRE_EQ_UINT(n, 32 + 28 + 27 + 25 + 36);
 
     for (i = 0; i < n; i++) { /* any changed byte */
         memcpy(bad, img, n);
@@ -412,7 +416,7 @@ HXTEST(corruption_is_refused)
         HXCHECK(db == NULL);
     }
     for (i = 33; i < n; i++) { /* a torn tail: every shorter length */
-        if (i == 32 + 28 || i == 32 + 28 + 27)
+        if (i == 32 + 28 || i == 32 + 28 + 27 || i == 32 + 28 + 27 + 25)
             continue; /* ends on a record boundary: a valid, shorter log */
         spit(p, img, i);
         HXCHECK_EQ_INT(open_file(p, 0, &db), HXQ_E_CORRUPT);
@@ -439,7 +443,7 @@ HXTEST(newer_format_and_smaller_limits)
     o.max_value_len = 2; /* "one" is 3 */
     HXCHECK_EQ_INT(hxq_open(p, &o, &db), HXQ_E_TOO_LARGE);
 
-    img[8] = 2; /* major 2 ... */
+    img[8] = 3; /* major 3 ... */
     {
         /* ... with a valid header CRC (CRC32C of bytes 0..27, computed bitwise) */
         uint32_t c = 0xFFFFFFFFu;
@@ -469,7 +473,7 @@ HXTEST(custom_storage_is_taken_over)
     HXCHECK_EQ_INT(put_s(db, "k", "v"), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
     HXCHECK_EQ_INT(f.closed, 1);
-    HXCHECK_EQ_UINT(inner_size(&f), 32 + 20 + 2);
+    HXCHECK_EQ_UINT(inner_size(&f), 32 + 20 + 2 + 36); /* the record, then close's marker */
 
     /* a failed open leaves the storage to the caller */
     f.closed = 0;
@@ -814,6 +818,225 @@ HXTEST(iterator_checks_crcs_and_reports_read_errors)
         HXREQUIRE(r < 50);
     }
     HXCHECK(r > 3);
+}
+
+/* ---- durability: sync markers, sync-every-write, failed syncs ------------------ */
+
+static uint64_t file_size(const char *p)
+{
+    static uint8_t img[1 << 16];
+    return slurp(p, img, sizeof img);
+}
+
+HXTEST(markers_follow_writes_before_a_sync)
+{
+    const char *p = test_path("markers.db");
+    uint8_t img[64];
+    hxq_db *db = NULL;
+
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_CREATE, &db), HXQ_OK);
+    HXREQUIRE_EQ_UINT(file_size(p), 32);
+    HXCHECK_EQ_UINT(hxq_sync(db), HXQ_OK); /* nothing written: no marker */
+    HXCHECK_EQ_UINT(file_size(p), 32);
+    put_s(db, "k", "v"); /* 20 + 2 */
+    HXCHECK_EQ_UINT(file_size(p), 54);
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK);
+    HXCHECK_EQ_UINT(file_size(p), 54 + 36);
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK); /* nothing new */
+    HXCHECK_EQ_UINT(file_size(p), 54 + 36);
+    HXCHECK_EQ_INT(hxq_delete(db, "nope", 4), HXQ_NOT_FOUND); /* writes nothing */
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_UINT(file_size(p), 54 + 36);
+
+    /* The file is 2.0, and the marker is the one for its offset. */
+    HXREQUIRE_EQ_UINT(slurp(p, img, sizeof img), 64);
+    HXCHECK_EQ_UINT(img[8], 2);
+    {
+        static uint8_t all[256];
+        HXREQUIRE_EQ_UINT(slurp(p, all, sizeof all), 90);
+        HXCHECK_EQ_INT(hxq__sync_check(all + 54, 54), HXQ_OK);
+    }
+
+    /* Reopened clean: closing again adds nothing. */
+    HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
+    HXCHECK_EQ_STR(get_s(db, "k"), "v");
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_UINT(file_size(p), 90);
+}
+
+/* A log whose last records came after its last marker (as if the process
+ * died before syncing) still reads, and the next sync covers them. */
+HXTEST(an_unsynced_tail_is_read_and_then_covered)
+{
+    faulty f, g;
+    hxq_storage st = faulty_storage(&f), st2;
+    hxq_options o;
+    hxq_db *db = open_faulty(&f, &st);
+    static uint8_t img[4096];
+    uint64_t n;
+
+    HXREQUIRE(db != NULL);
+    put_s(db, "a", "1");
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK);
+    put_s(db, "b", "2");
+    n = inner_size(&f); /* the "crash": everything appended, no marker */
+    HXREQUIRE(n < sizeof img);
+    HXREQUIRE_EQ_INT(f.inner.read(f.inner.ctx, 0, img, (size_t)n), 0);
+    hxq_close(db);
+    f.inner.close(f.inner.ctx);
+
+    st2 = faulty_storage(&g);
+    HXREQUIRE_EQ_INT(g.inner.append(g.inner.ctx, img, (size_t)n, NULL), 0);
+    hxq_options_init(&o);
+    o.storage = &st2;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXCHECK_EQ_STR(get_s(db, "a"), "1");
+    HXCHECK_EQ_STR(get_s(db, "b"), "2");
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_UINT(inner_size(&g), n + 36); /* close marked them */
+    g.inner.close(g.inner.ctx);
+}
+
+HXTEST(sync_writes_syncs_every_write)
+{
+    faulty f;
+    hxq_storage st = faulty_storage(&f);
+    hxq_options o;
+    hxq_db *db = NULL;
+    uint64_t n;
+
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.flags = HXQ_OPEN_SYNC_WRITES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXCHECK_EQ_INT(f.syncs, 1); /* the new header */
+    n = inner_size(&f);
+    put_s(db, "k", "v");
+    HXCHECK_EQ_INT(f.syncs, 2);
+    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + 36);
+    HXCHECK_EQ_INT(hxq_delete(db, "k", 1), HXQ_OK);
+    HXCHECK_EQ_INT(f.syncs, 3);
+    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + 36 + 21 + 36);
+    HXCHECK_EQ_INT(hxq_delete(db, "k", 1), HXQ_NOT_FOUND); /* no write, no sync */
+    HXCHECK_EQ_INT(f.syncs, 3);
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK); /* all marked: a sync, no marker */
+    HXCHECK_EQ_INT(f.syncs, 4);
+    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + 36 + 21 + 36);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    f.inner.close(f.inner.ctx);
+
+    /* Without the flag, writes wait for hxq_sync. */
+    st = faulty_storage(&f);
+    db = open_faulty(&f, &st);
+    HXREQUIRE(db != NULL);
+    put_s(db, "k", "v");
+    put_s(db, "j", "w");
+    HXCHECK_EQ_INT(f.syncs, 1);
+    hxq_close(db);
+    HXCHECK_EQ_INT(f.syncs, 2);
+    f.inner.close(f.inner.ctx);
+}
+
+HXTEST(a_failed_sync_fails_the_handle)
+{
+    faulty f;
+    hxq_storage st = faulty_storage(&f);
+    hxq_options o;
+    hxq_db *db = open_faulty(&f, &st);
+    HXREQUIRE(db != NULL);
+    put_s(db, "k", "v");
+    f.fail_sync = f.syncs;
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_E_IO);
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_E_IO); /* no retry that could lie */
+    HXCHECK_EQ_INT(hxq_exists(db, "k", 1), HXQ_E_IO);
+    HXCHECK_EQ_INT(put_s(db, "j", "w"), HXQ_E_IO);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK); /* a failed handle is not synced */
+    f.inner.close(f.inner.ctx);
+
+    /* With sync-every-write, the write that failed to sync fails it too. */
+    st = faulty_storage(&f);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.flags = HXQ_OPEN_SYNC_WRITES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    f.fail_sync = f.syncs;
+    HXCHECK_EQ_INT(put_s(db, "k", "v"), HXQ_E_IO);
+    HXCHECK_EQ_INT(hxq_exists(db, "k", 1), HXQ_E_IO);
+    hxq_close(db);
+    f.inner.close(f.inner.ctx);
+}
+
+HXTEST(a_failed_marker_takes_its_record_along)
+{
+    faulty f;
+    hxq_storage st = faulty_storage(&f);
+    hxq_options o;
+    hxq_db *db = NULL;
+    uint64_t n;
+
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.flags = HXQ_OPEN_SYNC_WRITES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    put_s(db, "k", "v");
+    n = inner_size(&f);
+    f.fail_append = f.appends + 3; /* header, key, value, then the marker */
+    HXCHECK_EQ_INT(put_s(db, "k", "new"), HXQ_E_IO);
+    HXCHECK_EQ_UINT(inner_size(&f), n);
+    HXCHECK_EQ_STR(get_s(db, "k"), "v");
+    f.fail_append = f.appends + 2; /* a tombstone: header, key, marker */
+    HXCHECK_EQ_INT(hxq_delete(db, "k", 1), HXQ_E_IO);
+    HXCHECK_EQ_UINT(inner_size(&f), n);
+    HXCHECK_EQ_STR(get_s(db, "k"), "v");
+    HXCHECK_EQ_INT(put_s(db, "k", "w"), HXQ_OK); /* the handle is fine */
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    f.inner.close(f.inner.ctx);
+
+    /* Without the flag, a marker that fails at hxq_sync changes nothing. */
+    st = faulty_storage(&f);
+    db = open_faulty(&f, &st);
+    HXREQUIRE(db != NULL);
+    put_s(db, "k", "v");
+    n = inner_size(&f);
+    f.fail_append = f.appends;
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_E_IO);
+    HXCHECK_EQ_UINT(inner_size(&f), n);
+    HXCHECK_EQ_STR(get_s(db, "k"), "v");
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK); /* the sync itself never failed */
+    HXCHECK_EQ_UINT(inner_size(&f), n + 36);
+    hxq_close(db);
+    f.inner.close(f.inner.ctx);
+}
+
+/* A Phase 1 file (format 1.0) still opens, and stays 1.0: no markers. */
+HXTEST(format_1_files_are_read_and_written_as_1)
+{
+    const char *p = test_path("v1.db");
+    uint8_t img[256], rec[HXQ_RECORD_HEADER_SIZE];
+    size_t n = 0;
+    hxq_db *db = NULL;
+
+    hxq__header_encode(img, 1);
+    n = HXQ_HEADER_SIZE;
+    HXREQUIRE_EQ_INT(hxq__record_encode(rec, HXQ_OP_PUT, "old", 3, "one", 3), HXQ_OK);
+    memcpy(img + n, rec, sizeof rec);
+    memcpy(img + n + 20, "oldone", 6);
+    n += 26;
+    spit(p, img, n);
+
+    HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
+    HXCHECK_EQ_STR(get_s(db, "old"), "one");
+    HXCHECK_EQ_INT(put_s(db, "new", "two"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_UINT(file_size(p), n + 26); /* the put, no marker */
+
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &db), HXQ_OK);
+    HXCHECK_EQ_STR(get_s(db, "old"), "one");
+    HXCHECK_EQ_STR(get_s(db, "new"), "two");
+    hxq_close(db);
+    HXREQUIRE_EQ_UINT(slurp(p, img, sizeof img), n + 26);
+    HXCHECK_EQ_UINT(img[8], 1);
 }
 
 /* ---- a random run against a model ---------------------------------------------- */

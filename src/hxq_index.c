@@ -200,6 +200,19 @@ static hxq_status ix_grow(hxq_index *ix)
     return HXQ_OK;
 }
 
+hxq_status hxq__index_reserve(hxq_index *ix, size_t n)
+{
+    if (ix->broken)
+        return HXQ_E_IO;
+    while (hxds_avlhash_capacity(&ix->h) < n)
+    {
+        hxq_status st = ix_grow(ix);
+        if (st != HXQ_OK)
+            return st;
+    }
+    return HXQ_OK;
+}
+
 /* Find key's entry: *e is filled for a later insert, *found the stored one. */
 static hxq_status ix_lookup(hxq_index *ix, const void *key, uint32_t klen,
                             hxq_ientry *e, hxq_ientry **found)

@@ -3,7 +3,8 @@
  * the whole API: open, puts that grow the storage and the index, overwrites,
  * deletes, get_alloc, iteration, close, and a reopen that rebuilds. It runs
  * once per allocation, with that allocation failing, until a run makes no
- * failing call. Each storage (RAM, file, a caller's own) is swept twice:
+ * failing call. Each storage (RAM, RAM with HXQ_OPEN_SYNC_WRITES, file, a
+ * caller's own) is swept twice:
  * only that call fails (a NOMEM must leave the handle fully usable) and
  * every call from there on fails (cleanup must need no memory).
  *
@@ -26,7 +27,7 @@
 
 #define NK 40 /* keys */
 
-typedef enum { ON_RAM, ON_FILE, ON_CUSTOM } where;
+typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED } where;
 
 typedef struct
 {
@@ -110,8 +111,10 @@ static hxq_status open_db(run *r, uint32_t flags, hxq_db **db)
     o.alloc = &r->a;
     o.initial_buckets = 4; /* the index grows during the script */
     o.max_key_len = 512;
-    if (r->w == ON_RAM) {
-        o.flags = HXQ_OPEN_RAM;
+    if (r->w == ON_RAM || r->w == ON_RAM_SYNCED) {
+        /* synced: every write also appends a marker, which may not fit */
+        o.flags = HXQ_OPEN_RAM |
+                  (r->w == ON_RAM_SYNCED ? HXQ_OPEN_SYNC_WRITES : 0u);
         return hxq_open(NULL, &o, db);
     }
     if (r->w == ON_FILE) {
@@ -239,8 +242,9 @@ static void script(run *r)
     del(r, db, 1); /* gone already */
     get_alloc_all(r, db);
     iterate(r, db, 0);
-    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
-    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    ok_or_nomem(r, hxq_sync(db), HXQ_OK); /* a RAM marker may not fit */
+    agree(r, db);
+    ok_or_nomem(r, hxq_close(db), HXQ_OK); /* gone either way */
 
     if (r->w != ON_FILE)
         return; /* the RAM and custom storages went with the handle */
@@ -326,6 +330,7 @@ HXTEST(script_without_failures)
     run_once(ON_RAM, -1, 0);
     run_once(ON_FILE, -1, 0);
     run_once(ON_CUSTOM, -1, 0);
+    run_once(ON_RAM_SYNCED, -1, 0);
 }
 
 HXTEST(ram_each_allocation_fails_once, .timeout_ms = 60000)
@@ -336,6 +341,16 @@ HXTEST(ram_each_allocation_fails_once, .timeout_ms = 60000)
 HXTEST(ram_allocations_fail_from_each_point, .timeout_ms = 60000)
 {
     sweep(ON_RAM, 0);
+}
+
+HXTEST(ram_sync_writes_each_allocation_fails_once, .timeout_ms = 60000)
+{
+    sweep(ON_RAM_SYNCED, 1);
+}
+
+HXTEST(ram_sync_writes_allocations_fail_from_each_point, .timeout_ms = 60000)
+{
+    sweep(ON_RAM_SYNCED, 0);
 }
 
 HXTEST(file_each_allocation_fails_once, .timeout_ms = 60000)

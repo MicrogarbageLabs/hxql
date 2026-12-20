@@ -8,6 +8,12 @@
  * truncated away so the log and the index stay in step. If the truncate
  * fails too, the handle is marked failed and refuses everything after.
  *
+ * Format 2 files get a sync marker (a SYNC record naming its own offset)
+ * before every storage sync that follows a write; recovery uses them to
+ * tell writes that were never synced from damage to synced ones. A put
+ * reserves its index slot before it appends anything, so once its record
+ * is in the log the index update cannot fail for memory.
+ *
  * Public domain (CC0). No warranty.
  */
 #include "hxq_internal.h"
@@ -27,6 +33,8 @@ struct hxq_db
     uint8_t *keybuf;  /* max_key_len bytes, for the rebuild */
     uint8_t *scratch; /* SCRATCH bytes */
     uint32_t iters;   /* open iterators: writes and close are HXQ_E_BUSY */
+    uint16_t major;   /* the file's format major: 1 (no markers) or 2 */
+    int dirty;        /* records appended since the last marker */
     int readonly;
     int failed;       /* log and index may disagree: refuse everything */
 };
@@ -131,8 +139,8 @@ static hxq_status read_header(hxq_db *db, uint64_t off,
     s = st_read(db, off, hdr, HXQ_RECORD_HEADER_SIZE);
     if (s != HXQ_OK)
         return s;
-    return hxq__record_decode(hdr, db->opt.max_key_len, db->opt.max_value_len,
-                              remaining, r);
+    return hxq__record_decode(hdr, db->major, db->opt.max_key_len,
+                              db->opt.max_value_len, remaining, r);
 }
 
 /* ---- open: the rebuild scan ------------------------------------------------ */
@@ -148,6 +156,17 @@ static hxq_status rebuild(hxq_db *db)
         hxq_status s = read_header(db, off, hdr, &r);
         if (s != HXQ_OK)
             return s;
+        if (r.op == HXQ_OP_SYNC) {
+            uint8_t mark[HXQ_SYNC_SIZE];
+            s = st_read(db, off, mark, sizeof mark);
+            if (s == HXQ_OK)
+                s = hxq__sync_check(mark, off);
+            if (s != HXQ_OK)
+                return s;
+            db->dirty = 0;
+            off += HXQ_SYNC_SIZE;
+            continue;
+        }
         crc = hxq__crc32c(0, hdr, 16);
         s = crc_span(db, kat, r.klen, db->keybuf, &crc);
         if (s == HXQ_OK)
@@ -166,6 +185,7 @@ static hxq_status rebuild(hxq_db *db)
         }
         if (s != HXQ_OK)
             return s;
+        db->dirty = 1;
         off = kat + r.klen + r.vlen;
     }
     return HXQ_OK;
@@ -247,10 +267,11 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
 
     if (s == HXQ_OK && db->end == 0) {
         uint8_t hdr[HXQ_HEADER_SIZE];
+        db->major = HXQ_FORMAT_MAJOR;
         if (db->readonly)
             s = HXQ_E_CORRUPT;
         else {
-            hxq__header_encode(hdr);
+            hxq__header_encode(hdr, HXQ_FORMAT_MAJOR);
             s = st_append(db, hdr, sizeof hdr);
             if (s == HXQ_OK)
                 s = st_status(db->st.sync(db->st.ctx));
@@ -264,6 +285,7 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
             s = st_read(db, 0, hdr, sizeof hdr);
         if (s == HXQ_OK)
             s = hxq__header_decode(hdr, &h);
+        db->major = h.major;
     }
 
     if (s == HXQ_OK) {
@@ -283,6 +305,47 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
     return HXQ_OK;
 }
 
+/* ---- markers and syncs ------------------------------------------------------- */
+
+/* Append a sync marker (format 2 only), rolled back on failure. */
+static hxq_status append_marker(hxq_db *db)
+{
+    uint8_t mark[HXQ_SYNC_SIZE];
+    uint64_t at = db->end;
+    hxq_status s;
+    if (db->major < 2)
+        return HXQ_OK;
+    hxq__sync_encode(mark, at);
+    s = st_append(db, mark, sizeof mark);
+    if (s != HXQ_OK) {
+        roll_back(db, at);
+        return s;
+    }
+    db->dirty = 0;
+    return HXQ_OK;
+}
+
+/* The storage's sync. A failure fails the handle: after a failed fsync
+ * what reached the medium is unknown, and a retry can falsely succeed. */
+static hxq_status storage_sync(hxq_db *db)
+{
+    hxq_status s = st_status(db->st.sync(db->st.ctx));
+    if (s != HXQ_OK)
+        db->failed = 1;
+    return s;
+}
+
+/* A marker if anything was written since the last one, then a sync. */
+static hxq_status sync_now(hxq_db *db)
+{
+    if (db->dirty) {
+        hxq_status s = append_marker(db);
+        if (s != HXQ_OK)
+            return s;
+    }
+    return storage_sync(db);
+}
+
 hxq_status hxq_close(hxq_db *db)
 {
     hxq_status s = HXQ_OK;
@@ -291,7 +354,7 @@ hxq_status hxq_close(hxq_db *db)
     if (db->iters)
         return HXQ_E_BUSY; /* the iterators hold pointers into the handle */
     if (!db->readonly && !db->failed)
-        s = st_status(db->st.sync(db->st.ctx));
+        s = sync_now(db);
     db->st.close(db->st.ctx);
     db_free(db);
     return s;
@@ -339,6 +402,28 @@ static hxq_status append_record(hxq_db *db, uint8_t op, const void *key,
     return s;
 }
 
+/*
+ * A record was appended at `off`. With HXQ_OPEN_SYNC_WRITES, make it
+ * durable now: a marker and a sync. If the marker cannot be appended the
+ * record goes too; a failed sync fails the handle (the write may or may
+ * not survive). Without the flag, the record waits for the next sync.
+ */
+static hxq_status commit_record(hxq_db *db, uint64_t off)
+{
+    hxq_status s;
+    int was_dirty = db->dirty;
+    db->dirty = 1;
+    if (!(db->opt.flags & HXQ_OPEN_SYNC_WRITES))
+        return HXQ_OK;
+    s = append_marker(db);
+    if (s != HXQ_OK) {
+        roll_back(db, off);
+        db->dirty = was_dirty;
+        return s;
+    }
+    return storage_sync(db);
+}
+
 hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
                    const void *val, uint32_t vlen)
 {
@@ -355,7 +440,12 @@ hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
     if (db->iters)
         return HXQ_E_BUSY;
 
-    s = append_record(db, HXQ_OP_PUT, key, klen, val, vlen, &off);
+    /* Room first: after the append, the index update needs no memory. */
+    s = hxq__index_reserve(&db->ix, hxq__index_count(&db->ix) + 1);
+    if (s == HXQ_OK)
+        s = append_record(db, HXQ_OP_PUT, key, klen, val, vlen, &off);
+    if (s == HXQ_OK)
+        s = commit_record(db, off);
     if (s != HXQ_OK)
         return s;
     s = hxq__index_put(&db->ix, key, klen, off);
@@ -379,6 +469,8 @@ hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
         return s; /* HXQ_NOT_FOUND: nothing to delete, nothing written */
 
     s = append_record(db, HXQ_OP_DELETE, key, klen, NULL, 0, &off);
+    if (s == HXQ_OK)
+        s = commit_record(db, off);
     if (s != HXQ_OK)
         return s;
     s = hxq__index_delete(&db->ix, key, klen);
@@ -493,7 +585,7 @@ hxq_status hxq_sync(hxq_db *db)
         return HXQ_E_IO;
     if (db->readonly)
         return HXQ_OK;
-    return st_status(db->st.sync(db->st.ctx));
+    return sync_now(db);
 }
 
 uint64_t hxq_count(const hxq_db *db)

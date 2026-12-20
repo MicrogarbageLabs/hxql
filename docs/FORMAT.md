@@ -1,8 +1,14 @@
-# hxql on-disk format, version 1.0
+# hxql on-disk format, version 2.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
 reader that follows this document can read what hxql writes.
+
+Version 2.0 adds one record type to 1.0: the **sync marker**, written at
+every sync, so that a reader can tell writes that were never synced from
+damage to synced data. Everything else is unchanged. hxql writes new
+databases as 2.0, and still reads and writes 1.0 files (as 1.0, without
+markers). Where the two differ, this document says so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
 `src/hxq_db.c` (the scan and the index). `tests/format.c` pins the example
@@ -37,7 +43,7 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 1 |
+| 8 | 2 | format major | 2 (1 for a 1.0 file) |
 | 10 | 2 | format minor | 0 |
 | 12 | 4 | flags | 0 |
 | 16 | 12 | reserved | 0 |
@@ -47,11 +53,12 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1, the format is unknown: refuse it
-   (hxql reports `HXQ_E_FORMAT`).
-4. Accept any minor of major 1, and ignore the flags and the reserved bytes.
-   A later minor version may only add things that a 1.0 reader can safely
-   skip. Anything else needs a new major.
+3. If the major is anything other than 1 or 2, the format is unknown:
+   refuse it (hxql reports `HXQ_E_FORMAT`). A 1.0 reader refuses a 2.0
+   file this way.
+4. Accept any minor, and ignore the flags and the reserved bytes. A later
+   minor version may only add things that an x.0 reader of the same major
+   can safely skip. Anything else needs a new major.
 
 A stream shorter than 32 bytes is corrupt, except an empty one. hxql treats
 an empty stream as a new database and writes a header to it when it opens it
@@ -61,11 +68,11 @@ for writing.
 
 | offset | size | field |
 |---:|---:|---|
-| 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone) |
+| 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 only) |
 | 1 | 1 | record flags: 0 |
-| 2 | 2 | key length `klen`, 1..65535 |
-| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE) |
-| 8 | 8 | transaction id: written 0; readers ignore it in 1.0 |
+| 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC) |
+| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE, 16 for a SYNC) |
+| 8 | 8 | transaction id: written 0; PUT and DELETE readers ignore it |
 | 16 | 4 | CRC32C over header bytes 0..15, then the key, then the value |
 | 20 | `klen` | key |
 | 20 + `klen` | `vlen` | value |
@@ -77,10 +84,12 @@ The next record starts at `offset + 20 + klen + vlen`.
 A reader checks the following from the 20-byte header alone, before reading
 anything after it. Any one of them failing means the stream is corrupt:
 
-* op is not 1 or 2. Ops 3 and above are reserved, for example for commit
-  markers. Adding one needs a new major version.
+* op is not 1 or 2, or 3 in a 2.0 file. Ops 4 and above are reserved (for
+  example for transaction commits); adding one needs a new major version.
 * record flags are not 0
-* `klen` is 0
+* a PUT or DELETE with `klen` 0
+* a SYNC with `klen` other than 0, `vlen` other than 16, or a transaction
+  id other than 0
 * `vlen` is over 2^30
 * a DELETE with `vlen` other than 0
 * `20 + klen + vlen` runs past the end of the stream. A record that would be
@@ -90,8 +99,11 @@ anything after it. Any one of them failing means the stream is corrupt:
 Then the CRC is checked over the header's first 16 bytes, the key and the
 value. A mismatch means the stream is corrupt.
 
-A record can pass every check and still exceed the limits a reader was
-opened with (`max_key_len`, `max_value_len`). hxql then refuses to open the
+A SYNC record is also checked against its offset (see below). The limits
+that follow do not apply to it.
+
+A PUT or DELETE can pass every check and still exceed the limits a reader
+was opened with (`max_key_len`, `max_value_len`). hxql then refuses to open the
 stream with `HXQ_E_TOO_LARGE`, not `HXQ_E_CORRUPT`, so that a reader with
 larger limits can still open it.
 
@@ -102,25 +114,57 @@ Records are read in stream order:
 * **PUT** sets the key's value. A later PUT of the same key replaces it.
 * **DELETE** removes the key. A DELETE of a key that is not present is
   allowed and does nothing. hxql never writes one, but accepts it.
+* **SYNC** changes no key. It records that everything before it was synced.
 
 Keys are compared as raw bytes. The live set is whatever remains after
-applying every record in order.
+applying every PUT and DELETE in order.
 
-### Error policy (version 1.0 readers)
+## Sync markers (2.0)
 
-hxql 1.0 repairs nothing. Any corrupt header or record, including a torn
-record at the tail, refuses the open, and the stream is left exactly as it
-was. A later version may choose to cut a torn tail off. That is a reader
-policy and does not change this format.
+A SYNC record is always exactly 36 bytes, and its value is:
+
+| offset in the value | size | field |
+|---:|---:|---|
+| 0 | 8 | `48 58 51 4C 53 59 4E 43` (`"HXQLSYNC"`) |
+| 8 | 8 | the offset of this SYNC record in the stream |
+
+A SYNC whose stored offset is not its own offset is corrupt. The offset
+makes a marker recognisable where it stands, without knowing where any
+record before it begins: 36 bytes at offset `p` are a valid marker exactly
+when they equal the marker a writer would write at `p`. A reader can find
+markers by searching bytes, even past damage.
+
+A writer appends a marker before each storage sync that follows a write,
+and nowhere else. The 1.0 format has no markers.
+
+### Crash model and what markers promise
+
+Between syncs, a medium may keep appended bytes in any order, or lose
+them: after a crash, the part of the stream after the last sync can be cut
+short, have holes, be zero-filled, or hold later bytes without earlier
+ones. A sync that returned success means every byte before it, marker
+included, survived. So damage before the last valid marker is damage to
+synced data; damage after it can only be lost, unsynced writes.
+
+### Error policy (hxql 2.0, Phase 2 milestone 8)
+
+hxql still repairs nothing yet: any corrupt header or record, including a
+torn record at the tail, refuses the open (`HXQ_E_CORRUPT`), and the stream
+is left exactly as it was. Valid records after the last marker are read
+normally: they are writes that reached the medium before a sync covered
+them. Cutting off damage after the last marker is the next milestone. It
+is a reader policy and does not change this format.
 
 ## Worked example
 
 The file header that hxql writes:
 
 ```
-00: 48 58 51 4c 44 42 00 01  01 00 00 00 00 00 00 00   HXQLDB.. major 1, minor 0, flags 0
-10: 00 00 00 00 00 00 00 00  00 00 00 00 ed 2c 25 ce   reserved, CRC32C 0xCE252CED
+00: 48 58 51 4c 44 42 00 01  02 00 00 00 00 00 00 00   HXQLDB.. major 2, minor 0, flags 0
+10: 00 00 00 00 00 00 00 00  00 00 00 00 2a 34 e1 97   reserved, CRC32C 0x97E1342A
 ```
+
+(A 1.0 header has `01` at offset 8, and its CRC32C is `0xCE252CED`.)
 
 `PUT "key" = "value"`, 28 bytes:
 
@@ -140,8 +184,16 @@ The file header that hxql writes:
 
 Together these make an 83-byte stream in which `key` is no longer present.
 
+A sync marker right after the header, at offset 32 (`0x20`), 36 bytes:
+
+```
+03 00 00 00 10 00 00 00  00 00 00 00 00 00 00 00   op 3, flags 0, klen 0, vlen 16, txn 0
+56 d4 27 eb                                        CRC32C 0xEB27D456
+48 58 51 4c 53 59 4e 43  20 00 00 00 00 00 00 00   "HXQLSYNC", offset 32
+```
+
 ## Not in the format
 
 The index (key hash to record offset) lives only in memory. hxql rebuilds
-it on every open by scanning the records. Version 1.0 has no compaction, so
+it on every open by scanning the records. There is no compaction yet, so
 the stream grows with every write, including overwrites and deletes.

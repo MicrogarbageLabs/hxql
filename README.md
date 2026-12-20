@@ -8,10 +8,11 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 
 **Status:** Phase 1 is complete: open (with a checked rebuild of the log),
 put, get, get_alloc, delete, exists, count, iteration, sync and close, on
-the RAM or file storage adapters (POSIX and Win32) or your own. Every
-allocation is failed in turn by the tests, which check that nothing changes
-or leaks. Phase 2 (crash recovery policy, compaction) is next. The plan and
-API are in [docs/PLAN.md](docs/PLAN.md); the on-disk format is specified in
+the RAM or file storage adapters (POSIX and Win32) or your own, with every
+allocation failed in turn by the tests. Phase 2 is under way: milestone 8
+(format 2.0, with sync markers) is done; recovery of the unsynced tail,
+file locking and compaction come next. The plan and API are in
+[docs/PLAN.md](docs/PLAN.md); the on-disk format is specified in
 [docs/FORMAT.md](docs/FORMAT.md).
 
 ```c
@@ -42,6 +43,10 @@ one.
 
 * **Writes are all or nothing.** A failed put or delete leaves the log and
   the index as they were.
+* **Writes are durable after `hxq_sync`** (or `hxq_close`), or at once with
+  `HXQ_OPEN_SYNC_WRITES`. Each sync after a write appends a small sync
+  marker, so recovery can tell lost unsynced writes from damage. A failed
+  sync fails the handle: close and reopen.
 * **Out of memory is survivable.** Every call that allocates returns
   `HXQ_E_NOMEM` when the allocator returns NULL, with nothing changed and
   nothing leaked; the handle stays usable. Closing never allocates.

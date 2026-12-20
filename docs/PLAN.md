@@ -202,7 +202,7 @@ The file adapter locks the file: exclusive for a writable open, shared for read-
 
 ### Milestones (each a separate commit)
 
-8. Format 2.0 and sync markers: encode/decode, new databases as 2.0, 1.x still read and written; markers from `hxq_sync`/`hxq_close`; `HXQ_OPEN_SYNC_WRITES`; failed sync fails the handle; directory sync on create; FORMAT.md 2.0.
+8. Format 2.0 and sync markers: encode/decode, new databases as 2.0, 1.x still read and written; markers from `hxq_sync`/`hxq_close`; `HXQ_OPEN_SYNC_WRITES`; failed sync fails the handle; directory sync on create; FORMAT.md 2.0. Done. A put now reserves its index slot before appending (`hxq__index_reserve`), so after the append nothing can fail for memory; with `HXQ_OPEN_SYNC_WRITES` the record and its marker are synced before the index changes, and a marker that cannot be appended takes its record with it.
 9. Recovery: the marker search; truncate or ignore the unsynced tail; `hxq_stats` (first fields). Tested with a storage that simulates power cuts: the unsynced tail cut short, zeroed, or with pieces dropped, at every point of a script, checked against a model that allows exactly the prefixes from the last sync on.
 10. Locking: `HXQ_E_LOCKED`, `HXQ_OPEN_NOLOCK`, POSIX and Windows (under wine).
 11. Compaction: `hxq_compact`, `hxq_compact_to`, `hxq_stats` live bytes (the index entry keeps the value length); the atomic replace in the file adapter; failure injection at every step, and the `nomem` script extended.

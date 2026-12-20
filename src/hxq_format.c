@@ -1,7 +1,7 @@
 /*
  * hxq_format.c - the on-disk format v1: little-endian helpers, CRC32C, the
  * file header and the record header. Pure functions over byte buffers; no
- * I/O and no allocation. The layout is in docs/PLAN.md section 4.
+ * I/O and no allocation. The layout is specified in docs/FORMAT.md.
  *
  * Public domain (CC0). No warranty.
  */
@@ -107,12 +107,13 @@ uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n)
 /* ---- file header -------------------------------------------------------- */
 
 static const uint8_t magic[8] = { 'H', 'X', 'Q', 'L', 'D', 'B', 0, 1 };
+static const uint8_t sync_magic[8] = { 'H', 'X', 'Q', 'L', 'S', 'Y', 'N', 'C' };
 
-void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE])
+void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major)
 {
     memset(out, 0, HXQ_HEADER_SIZE);
     memcpy(out, magic, sizeof magic);
-    hxq__put_u16(out + 8, HXQ_FORMAT_MAJOR);
+    hxq__put_u16(out + 8, major);
     hxq__put_u16(out + 10, HXQ_FORMAT_MINOR);
     /* flags (12..15) and reserved (16..27) stay 0 */
     hxq__put_u32(out + 28, hxq__crc32c(0, out, 28));
@@ -129,7 +130,7 @@ hxq_status hxq__header_decode(const uint8_t in[HXQ_HEADER_SIZE], hxq_header *h)
     h->flags = hxq__get_u32(in + 12);
     if (h->major == 0)
         return HXQ_E_CORRUPT;
-    if (h->major != HXQ_FORMAT_MAJOR)
+    if (h->major > HXQ_FORMAT_MAJOR)
         return HXQ_E_FORMAT;
     return HXQ_OK;
 }
@@ -162,8 +163,9 @@ hxq_status hxq__record_encode(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
 }
 
 hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
-                              uint32_t max_key, uint32_t max_value,
-                              uint64_t remaining, hxq_record *r)
+                              uint16_t major, uint32_t max_key,
+                              uint32_t max_value, uint64_t remaining,
+                              hxq_record *r)
 {
     if (remaining < HXQ_RECORD_HEADER_SIZE)
         return HXQ_E_CORRUPT;
@@ -174,9 +176,17 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
     r->txn = hxq__get_u64(in + 8);
     r->crc = hxq__get_u32(in + 16);
 
+    if (r->flags != 0)
+        return HXQ_E_CORRUPT;
+    if (r->op == HXQ_OP_SYNC) {
+        if (major < 2 || r->klen != 0 || r->vlen != HXQ_SYNC_VALUE_SIZE ||
+            r->txn != 0 || remaining < HXQ_SYNC_SIZE)
+            return HXQ_E_CORRUPT;
+        return HXQ_OK; /* fixed size: the handle's limits do not apply */
+    }
     if (r->op != HXQ_OP_PUT && r->op != HXQ_OP_DELETE)
         return HXQ_E_CORRUPT;
-    if (r->flags != 0 || r->klen == 0 || r->vlen > HXQ_MAX_VALUE_CAP ||
+    if (r->klen == 0 || r->vlen > HXQ_MAX_VALUE_CAP ||
         (r->op == HXQ_OP_DELETE && r->vlen != 0))
         return HXQ_E_CORRUPT;
     /* 64-bit sums: klen + vlen + 20 is at most 2^30 + 2^16 + 20 */
@@ -194,4 +204,24 @@ hxq_status hxq__record_verify(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
     if (record_crc(in, key, r->klen, val, r->vlen) != r->crc)
         return HXQ_E_CORRUPT;
     return HXQ_OK;
+}
+
+/* ---- sync markers (format 2) --------------------------------------------- */
+
+void hxq__sync_encode(uint8_t out[HXQ_SYNC_SIZE], uint64_t at)
+{
+    uint8_t *val = out + HXQ_RECORD_HEADER_SIZE;
+    memset(out, 0, HXQ_SYNC_SIZE);
+    out[0] = HXQ_OP_SYNC;
+    hxq__put_u32(out + 4, HXQ_SYNC_VALUE_SIZE);
+    memcpy(val, sync_magic, sizeof sync_magic);
+    hxq__put_u64(val + 8, at);
+    hxq__put_u32(out + 16, record_crc(out, NULL, 0, val, HXQ_SYNC_VALUE_SIZE));
+}
+
+hxq_status hxq__sync_check(const uint8_t in[HXQ_SYNC_SIZE], uint64_t at)
+{
+    uint8_t want[HXQ_SYNC_SIZE];
+    hxq__sync_encode(want, at);
+    return memcmp(in, want, HXQ_SYNC_SIZE) == 0 ? HXQ_OK : HXQ_E_CORRUPT;
 }

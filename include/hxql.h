@@ -42,6 +42,8 @@ typedef enum hxq_status
 #define HXQ_OPEN_CREATE   0x1u /* create the database if it does not exist */
 #define HXQ_OPEN_READONLY 0x2u
 #define HXQ_OPEN_RAM      0x4u /* a growable RAM buffer; `path` is ignored */
+#define HXQ_OPEN_SYNC_WRITES 0x8u /* every put and delete is synced before it
+                                     returns (see hxq_sync) */
 
 /* Limits. The defaults apply when an option is 0; the caps are hard. */
 #define HXQ_DEFAULT_MAX_KEY   (1u << 10) /* 1 KiB */
@@ -110,8 +112,8 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
  */
 hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out);
 
-/* Sync (unless read-only), close the storage, free everything. Returns the
- * sync's status; the handle is gone either way. NULL is HXQ_OK. While an
+/* hxq_sync (unless read-only or failed), close the storage, free
+ * everything. Returns the sync's status; the handle is gone either way. NULL is HXQ_OK. While an
  * iterator is open it is HXQ_E_BUSY and nothing is closed: close the
  * iterators first. */
 hxq_status hxq_close(hxq_db *db);
@@ -124,6 +126,10 @@ hxq_status hxq_close(hxq_db *db);
  * turns failed and every later call returns HXQ_E_IO; close and reopen.
  * Read-only handles return HXQ_E_READONLY; while an iterator is open,
  * writes return HXQ_E_BUSY.
+ *
+ * A write is durable after the next hxq_sync (or hxq_close). With
+ * HXQ_OPEN_SYNC_WRITES, each write syncs before it returns; if that sync
+ * fails the handle turns failed, and whether the write survives is unknown.
  */
 hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
                    const void *val, uint32_t vlen);
@@ -148,7 +154,15 @@ hxq_status hxq_get_alloc(hxq_db *db, const void *key, uint32_t klen,
                          void **val, uint32_t *vlen);
 void hxq_free(hxq_db *db, void *p);
 
-/* Make written records durable: the storage's sync (fsync for files). */
+/*
+ * Make every write so far durable: if anything was written since the last
+ * sync, append a sync marker (format 2), then sync the storage (fsync /
+ * FlushFileBuffers for files). After it returns HXQ_OK, a crash loses
+ * nothing written before the call. If the storage's sync fails, the handle
+ * turns failed (HXQ_E_IO from then on): what reached the medium is unknown,
+ * and retrying a failed fsync can falsely succeed. Close and reopen.
+ * HXQ_E_NOMEM if the marker did not fit (RAM storage); nothing changed.
+ */
 hxq_status hxq_sync(hxq_db *db);
 
 /* Live keys. */
