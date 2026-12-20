@@ -11,7 +11,9 @@ the log), put, get, get_alloc, delete, exists, count, iteration, sync,
 stats, compaction and close, on the RAM or file storage adapters (POSIX
 and Win32) or your own; format 2.0 with sync markers, crash recovery, and
 file locking. Phase 3 (documents and queries, optional) is under way:
-milestone 12 (CBOR documents and JSON) is done, internally so far. The tests fail every allocation in turn, simulate thousands
+documents in named collections are in (`include/hxq_doc.h`): CBOR or JSON
+in, canonical CBOR or JSON out, number ids, collection scans. Queries come
+next. The tests fail every allocation in turn, simulate thousands
 of power cuts, and run on Linux and (cross-compiled) under wine. The plan
 and API are in [docs/PLAN.md](docs/PLAN.md); the on-disk format is
 specified in [docs/FORMAT.md](docs/FORMAT.md).

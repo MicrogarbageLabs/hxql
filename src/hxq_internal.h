@@ -228,4 +228,22 @@ hxq_status hxq__file_compact_commit(hxq_storage *st, hxq_storage *tmp,
 void hxq__file_compact_abort(const hxq_storage *st, hxq_storage *tmp);
 void hxq__file_remove_leftover(const hxq_storage *st);
 
+/* ---- the store, for the documents layer (hxq_db.c) ---------------------- */
+
+/* hxq_put / hxq_delete without the reserved-key check: keys starting with
+ * byte 00 are the documents layer's. */
+hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
+                        const void *val, uint32_t vlen);
+hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen);
+
+/* hxq_compact / hxq_compact_to without the attached-docs check. */
+hxq_status hxq__compact_raw(hxq_db *db);
+hxq_status hxq__compact_to_raw(hxq_db *db, const hxq_storage *dst);
+
+/* A docs handle attaches (+1) and detaches (-1): while one is attached,
+ * hxq_close and hxq_compact are HXQ_E_BUSY. */
+hxq_status hxq__db_attach(hxq_db *db, int delta);
+hxq_mem *hxq__db_mem(hxq_db *db);
+void hxq__db_limits(const hxq_db *db, uint32_t *max_key, uint32_t *max_value);
+
 #endif /* HXQ_INTERNAL_H */

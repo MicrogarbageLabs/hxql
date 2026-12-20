@@ -219,6 +219,47 @@ A sync marker right after the header, at offset 32 (`0x20`), 36 bytes:
 48 58 51 4c 53 59 4e 43  20 00 00 00 00 00 00 00   "HXQLSYNC", offset 32
 ```
 
+## Documents (a convention over the records)
+
+The documents layer (`hxq_doc.h`, built with `HXQ_ENABLE_DOCS`) adds no
+record type: it stores documents as ordinary PUT and DELETE records under
+keys that start with byte `00`. The key-value API refuses to write such
+keys, so they only ever hold what is described here. A reader without the
+documents layer sees them as plain keys.
+
+| key | value |
+|---|---|
+| `00 64` (`"d"`) *name* `00` *id* | the document: one CBOR map, deterministic, in the subset below |
+| `00 6D` (`"m"`) *name* | the collection's metadata: a CBOR map (empty so far) |
+
+* *name*: the collection's name, 1..255 bytes of UTF-8 without `00`. A
+  collection exists while it has a document key or a metadata key.
+* *id*: one or more bytes, any value. Ids that the layer hands out are
+  8 bytes, an unsigned integer big-endian, counting from 1; the next is
+  one past the largest 8-byte id in the collection.
+* Other keys starting with `00` are reserved; a reader must ignore them.
+
+**The CBOR subset.** A document is one CBOR data item (RFC 8949), a map at
+the top, made of: unsigned and negative integers (values from -2^63 to
+2^64-1), byte strings, UTF-8 text strings (strictly valid), arrays, maps
+whose keys are text strings with no two equal, `false`, `true`, `null`, and
+floats of 16, 32 or 64 bits. No tags, no `undefined` or other simple
+values, no indefinite lengths; at most 32 levels of arrays and maps.
+
+**Deterministic.** As RFC 8949 section 4.2.1 describes: every head
+(integer, length, count) in its shortest form; every float in the shortest
+of the three widths that holds its value exactly, and every NaN as
+`f9 7e00`; the entries of every map sorted by the bytes of their encoded
+keys. So two equal documents are equal bytes.
+
+Example: `{"name": "Ann", "age": 31}` in the collection `people` with the
+id `ann`:
+
+```
+key    00 64 70 65 6f 70 6c 65 00 61 6e 6e            00 "d" "people" 00 "ann"
+value  a2 63 61 67 65 18 1f 64 6e 61 6d 65 63 41 6e 6e  {"age": 31, "name": "Ann"}
+```
+
 ## Not in the format
 
 The index (key hash to record offset) lives only in memory. hxql rebuilds

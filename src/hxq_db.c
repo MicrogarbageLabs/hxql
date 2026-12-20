@@ -36,6 +36,7 @@ struct hxq_db
     uint8_t *keybuf;  /* max_key_len bytes, for the rebuild */
     uint8_t *scratch; /* SCRATCH bytes */
     uint32_t iters;   /* open iterators: writes and close are HXQ_E_BUSY */
+    uint32_t docs;    /* attached docs handles: close and compact are BUSY */
     uint16_t major;   /* the file's format major: 1 (no markers) or 2 */
     int dirty;        /* records appended since the last marker */
     uint64_t recovered; /* bytes of unsynced tail dropped at open */
@@ -544,8 +545,8 @@ hxq_status hxq_close(hxq_db *db)
     hxq_status s = HXQ_OK;
     if (!db)
         return HXQ_OK;
-    if (db->iters)
-        return HXQ_E_BUSY; /* the iterators hold pointers into the handle */
+    if (db->iters || db->docs)
+        return HXQ_E_BUSY; /* they hold pointers into the handle */
     if (!db->readonly && !db->failed)
         s = sync_now(db);
     db->st.close(db->st.ctx);
@@ -617,8 +618,30 @@ static hxq_status commit_record(hxq_db *db, uint64_t off)
     return storage_sync(db);
 }
 
+/* Keys that start with byte 00 are hxql's own (the documents layer's): the
+ * public writes refuse them; the layer writes them through hxq__*_raw. */
+static int reserved(const void *key, uint32_t klen)
+{
+    return key && klen > 0 && ((const uint8_t *)key)[0] == 0;
+}
+
 hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
                    const void *val, uint32_t vlen)
+{
+    if (reserved(key, klen))
+        return HXQ_E_INVALID;
+    return hxq__put_raw(db, key, klen, val, vlen);
+}
+
+hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
+{
+    if (reserved(key, klen))
+        return HXQ_E_INVALID;
+    return hxq__delete_raw(db, key, klen);
+}
+
+hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
+                        const void *val, uint32_t vlen)
 {
     uint64_t off;
     hxq_status s = check_key(db, key, klen);
@@ -647,7 +670,7 @@ hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
     return s;
 }
 
-hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
+hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
 {
     uint64_t off;
     hxq_status s = check_key(db, key, klen);
@@ -1080,7 +1103,7 @@ static hxq_status compact_swap(hxq_db *db, const hxq_storage *dst_in)
     return HXQ_OK;
 }
 
-hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst)
+hxq_status hxq__compact_to_raw(hxq_db *db, const hxq_storage *dst)
 {
     uint64_t size = 1;
     hxq_status s = compact_check(db);
@@ -1101,6 +1124,20 @@ hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst)
 }
 
 hxq_status hxq_compact(hxq_db *db)
+{
+    if (db && db->docs)
+        return HXQ_E_BUSY; /* hxq_docs_compact: the docs handle must know */
+    return hxq__compact_raw(db);
+}
+
+hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst)
+{
+    if (db && db->docs)
+        return HXQ_E_BUSY;
+    return hxq__compact_to_raw(db, dst);
+}
+
+hxq_status hxq__compact_raw(hxq_db *db)
 {
     hxq_storage tmp;
     hxq_index *nix;
@@ -1150,4 +1187,31 @@ hxq_status hxq_compact(hxq_db *db)
     if (s != HXQ_OK)
         db->failed = 1;
     return s;
+}
+
+/* ---- for the documents layer (hxq_internal.h) ------------------------------------ */
+
+hxq_status hxq__db_attach(hxq_db *db, int delta)
+{
+    if (!db)
+        return HXQ_E_INVALID;
+    if (delta > 0) {
+        if (db->docs == (uint32_t)-1)
+            return HXQ_E_BUSY;
+        db->docs++;
+    } else if (db->docs) {
+        db->docs--;
+    }
+    return HXQ_OK;
+}
+
+hxq_mem *hxq__db_mem(hxq_db *db)
+{
+    return &db->mem;
+}
+
+void hxq__db_limits(const hxq_db *db, uint32_t *max_key, uint32_t *max_value)
+{
+    *max_key = db->opt.max_key_len;
+    *max_value = db->opt.max_value_len;
 }

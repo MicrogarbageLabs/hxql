@@ -227,7 +227,7 @@ HXTEST(put_get_delete)
 HXTEST(empty_values_and_binary_keys)
 {
     hxq_db *db = open_ram();
-    static const uint8_t k1[3] = { 0, 1, 0 }, k2[3] = { 0, 1, 1 };
+    static const uint8_t k1[3] = { 1, 0, 0 }, k2[3] = { 1, 0, 1 };
     uint32_t n = 99;
     void *v = (void *)1;
     HXREQUIRE(db != NULL);
@@ -239,6 +239,24 @@ HXTEST(empty_values_and_binary_keys)
     HXCHECK(v == NULL);
     HXCHECK_EQ_UINT(n, 0);
     HXCHECK_EQ_INT(hxq_get(db, k1, 2, NULL, 0, &n), HXQ_NOT_FOUND); /* a prefix */
+    hxq_close(db);
+}
+
+/* Keys that start with byte 00 are hxql's (the documents layer's): the
+ * public writes refuse them; reads see them. */
+HXTEST(keys_starting_with_00_are_reserved)
+{
+    hxq_db *db = open_ram();
+    static const uint8_t k[3] = { 0, 'd', 'x' };
+    HXREQUIRE(db != NULL);
+    HXCHECK_EQ_INT(hxq_put(db, k, 3, "v", 1), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_put(db, k, 1, "v", 1), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_delete(db, k, 3), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__put_raw(db, k, 3, "v", 1), HXQ_OK); /* the layer's way */
+    HXCHECK_EQ_INT(hxq_exists(db, k, 3), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_delete(db, k, 3), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__delete_raw(db, k, 3), HXQ_OK);
+    HXCHECK_EQ_UINT(hxq_count(db), 0);
     hxq_close(db);
 }
 

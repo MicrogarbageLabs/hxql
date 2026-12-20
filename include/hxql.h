@@ -135,14 +135,16 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
 hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out);
 
 /* hxq_sync (unless read-only or failed), close the storage, free
- * everything. Returns the sync's status; the handle is gone either way. NULL is HXQ_OK. While an
- * iterator is open it is HXQ_E_BUSY and nothing is closed: close the
- * iterators first. */
+ * everything. Returns the sync's status; the handle is gone either way.
+ * NULL is HXQ_OK. While an iterator is open, or a docs handle attached, it
+ * is HXQ_E_BUSY and nothing is closed: close those first. */
 hxq_status hxq_close(hxq_db *db);
 
 /*
  * Writes. Keys are 1..max_key_len bytes, values 0..max_value_len (over:
- * HXQ_E_TOO_LARGE; an empty key: HXQ_E_INVALID). A write is all or nothing:
+ * HXQ_E_TOO_LARGE; an empty key: HXQ_E_INVALID). Keys that start with byte
+ * 00 are hxql's own (the documents layer's, hxq_doc.h): writes refuse them
+ * (HXQ_E_INVALID); reads and iterators see them. A write is all or nothing:
  * on any error the log and the index are as they were. If that cannot be
  * guaranteed (the storage failed to roll a partial append back), the handle
  * turns failed and every later call returns HXQ_E_IO; close and reopen.

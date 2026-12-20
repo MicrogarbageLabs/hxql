@@ -14,7 +14,11 @@
 
 #include "hxql.h"
 #include "hxq_internal.h"
+#ifdef HXQ_ENABLE_DOCS
+#include "hxq_doc.h"
+#endif
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -350,5 +354,155 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     free(crashed_m.data);
     free(hurt_buf);
 }
+
+#ifdef HXQ_ENABLE_DOCS
+/* ---- documents through power cuts ---------------------------------------------------- */
+
+#define DOC_IDS 8
+#define DOC_MAXW 48
+
+typedef struct
+{
+    int coll, id, del; /* id < DOC_IDS: "i<id>"; else number id id-DOC_IDS+1 */
+    char json[48];
+} doc_write;
+
+static doc_write dw[DOC_MAXW];
+static const char *const dcoll[2] = { "c", "cc" };
+
+/* The state after the first n writes: json[coll][id], "" if absent. */
+static void doc_replay(int n, char json[2][DOC_IDS + DOC_MAXW][48])
+{
+    int i;
+    memset(json, 0, sizeof(char[2][DOC_IDS + DOC_MAXW][48]));
+    for (i = 0; i < n; i++) {
+        if (dw[i].del)
+            json[dw[i].coll][dw[i].id][0] = 0;
+        else
+            memcpy(json[dw[i].coll][dw[i].id], dw[i].json, 48);
+    }
+}
+
+static void doc_id(int id, char *buf, uint32_t *len)
+{
+    if (id < DOC_IDS) {
+        buf[0] = 'i';
+        buf[1] = (char)('0' + id);
+        *len = 2;
+    } else {
+        hxq_doc_id((uint64_t)(id - DOC_IDS + 1), (uint8_t *)buf);
+        *len = 8;
+    }
+}
+
+static int docs_match(hxq_docs *d, char json[2][DOC_IDS + DOC_MAXW][48])
+{
+    int c, id;
+    for (c = 0; c < 2; c++)
+        for (id = 0; id < DOC_IDS + DOC_MAXW; id++) {
+            char key[8], *j = NULL;
+            uint32_t kl;
+            hxq_status s;
+            int same;
+            doc_id(id, key, &kl);
+            s = hxq_doc_get_json(d, dcoll[c], key, kl, &j, NULL);
+            same = json[c][id][0] ? s == HXQ_OK && strcmp(j, json[c][id]) == 0
+                                  : s == HXQ_NOT_FOUND;
+            hxq_doc_free(d, j);
+            if (!same)
+                return 0;
+        }
+    return 1;
+}
+
+static void doc_trial(uint32_t seed)
+{
+    static char model[2][DOC_IDS + DOC_MAXW][48];
+    hxq_storage st;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    int nw = 0, synced = 0, steps, i, j, found = -1;
+    uint64_t next[2] = { 1, 1 };
+
+    rng = seed;
+    live_m.size = live_m.durable = 0;
+    live_m.marker_at = -1;
+    st = storage_of(&live_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    steps = 1 + (int)(rnd() % 40);
+    for (i = 0; i < steps && nw < DOC_MAXW; i++) {
+        uint32_t r = rnd() % 10;
+        doc_write *w = &dw[nw];
+        char key[8];
+        uint32_t kl;
+        if (r < 2) {
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            synced = nw;
+            continue;
+        }
+        w->coll = (int)(rnd() % 2);
+        w->del = 0;
+        snprintf(w->json, sizeof w->json, "{\"n\":%u,\"pad\":\"%0*d\"}", rnd() % 1000,
+                 (int)(rnd() % 20), 0);
+        if (r < 4) { /* delete one that may or may not be there */
+            w->id = (int)(rnd() % DOC_IDS);
+            doc_id(w->id, key, &kl);
+            if (hxq_doc_delete(d, dcoll[w->coll], key, kl) != HXQ_OK)
+                continue;
+            w->del = 1;
+        } else if (r < 6) {
+            uint64_t got = 0;
+            HXREQUIRE_EQ_INT(hxq_doc_insert_json(d, dcoll[w->coll], w->json,
+                                                 strlen(w->json), &got, NULL), HXQ_OK);
+            HXREQUIRE_EQ_UINT(got, next[w->coll]);
+            w->id = DOC_IDS + (int)(next[w->coll]++ - 1);
+        } else {
+            w->id = (int)(rnd() % DOC_IDS);
+            doc_id(w->id, key, &kl);
+            HXREQUIRE_EQ_INT(hxq_doc_put_json(d, dcoll[w->coll], key, kl, w->json,
+                                              strlen(w->json), NULL), HXQ_OK);
+        }
+        nw++;
+    }
+    crash(&live_m, &crashed_m);
+    hxq_docs_close(d);
+    hxq_close(db);
+
+    st = storage_of(&crashed_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.flags = rnd() % 2 ? HXQ_OPEN_READONLY : 0;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    for (j = nw; j >= synced; j--) {
+        doc_replay(j, model);
+        if (docs_match(d, model)) {
+            found = j;
+            break;
+        }
+    }
+    if (found < 0)
+        hxtests_note("seed %u: no prefix in [%d, %d] matches", seed, synced, nw);
+    HXREQUIRE(found >= 0);
+    hxq_docs_close(d);
+    hxq_close(db);
+}
+
+HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    live_m.data = (uint8_t *)malloc(CAP);
+    crashed_m.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(live_m.data && crashed_m.data);
+    for (seed = 1; seed <= 1500; seed++)
+        doc_trial(seed * 2246822519u);
+    free(live_m.data);
+    free(crashed_m.data);
+}
+#endif /* HXQ_ENABLE_DOCS */
 
 HXTESTS_MAIN()
