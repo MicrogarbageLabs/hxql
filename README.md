@@ -5,8 +5,9 @@ storage adapter, with an in-memory hash index. No dependencies, no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** Phase 1, milestone 1 of 7 (skeleton). Status codes, options and
-the allocator hooks exist; the store itself does not yet. The plan, API and
+**Status:** Phase 1, milestone 2 of 7. Status codes, options, the allocator
+hooks and the on-disk format (encode/decode, CRC32C) exist; storage, the
+index and the store itself do not yet. The plan, API and
 on-disk format are in [docs/PLAN.md](docs/PLAN.md).
 
 ## Using it

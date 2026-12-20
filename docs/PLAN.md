@@ -119,6 +119,10 @@ Record, 20-byte header then payload:
 | 20 | klen + vlen | key, value |
 
 * CRC32C is in Phase 1 (a ~40-line table implementation, no dependency) because the format should not change shape in Phase 2. Phase 2 adds the recovery policy around it.
+* Reading rules (milestone 2, `src/hxq_format.c`, pinned by golden bytes in `tests/format.c`):
+  * Header: bad magic, bad CRC or major 0 is `HXQ_E_CORRUPT`; any other major than 1 is `HXQ_E_FORMAT`. Any minor of major 1 is accepted, and header flags and reserved bytes are ignored, so a later minor may only add what older readers can safely skip.
+  * Record: an op other than PUT/DELETE, nonzero record flags, key length 0, value length over 1 GiB, a tombstone with a value, or a payload past the end of the file is `HXQ_E_CORRUPT`, decided from the 20-byte header before anything after it is read. A well-formed record over this handle's `max_key_len` / `max_value_len` is `HXQ_E_TOO_LARGE`. The txn id is not checked in Phase 1. New ops (commit markers) therefore need a new major.
+  * Keys are 1..65535 bytes; an empty key is invalid.
 * Open/rebuild scans records, validates every length against the limits and the remaining file size before reading, checks the CRC, and inserts into the index. Phase 1 policy: a bad or short record at the tail is reported as `HXQ_E_CORRUPT` and the file is left untouched; Phase 2 decides tail truncation vs mid-file corruption.
 * Index entry: 64-bit key hash (FNV-1a 64 or a small seeded hash) + record offset + key length; collisions are resolved by comparing the actual key read from storage (decision 4).
 

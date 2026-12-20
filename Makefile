@@ -15,7 +15,7 @@ CFLAGS ?= -O2
 WARN   := -std=c99 -Wall -Wextra -Wshadow -Wpedantic
 INC    := -Iinclude
 B      := build
-CORE   := src/hxq_core.c
+CORE   := src/hxq_core.c src/hxq_format.c
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 HXCI   ?= ../hxci
 TINC   := $(INC) -Isrc -I$(HXCI)/include
@@ -42,9 +42,10 @@ lib: $(B)/libhxql.a
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow
-TEST_SUITES := core
+TEST_SUITES := core format
 
-SRC_core := tests/core.c $(CORE)
+SRC_core   := tests/core.c $(CORE)
+SRC_format := tests/format.c $(CORE)
 
 test_objs  = $(patsubst %.c,$(T)/obj/$1/%.o,$(SRC_$1))
 obj_suite  = $(firstword $(subst /, ,$(patsubst $(T)/obj/%,%,$1)))

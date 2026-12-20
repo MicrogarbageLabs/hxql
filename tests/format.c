@@ -1,0 +1,297 @@
+/*
+ * format: little-endian helpers, CRC32C, the file header and record header
+ * (on-disk format v1). The golden bytes here pin the format: if one of them
+ * has to change, the format changed.
+ *
+ * Public domain (CC0). No warranty.
+ */
+#define HXTESTS_IMPLEMENTATION
+#include "hxtests.h"
+
+#include "hxq_internal.h"
+
+#include <string.h>
+
+/* ---- little-endian ----------------------------------------------------- */
+
+HXTEST(le_layout)
+{
+    uint8_t b[8];
+    static const uint8_t want16[2] = { 0x34, 0x12 };
+    static const uint8_t want32[4] = { 0x78, 0x56, 0x34, 0x12 };
+    static const uint8_t want64[8] = { 0xEF, 0xCD, 0xAB, 0x89,
+                                       0x67, 0x45, 0x23, 0x01 };
+    hxq__put_u16(b, 0x1234);
+    HXCHECK_EQ_MEM(b, want16, 2);
+    hxq__put_u32(b, 0x12345678u);
+    HXCHECK_EQ_MEM(b, want32, 4);
+    hxq__put_u64(b, 0x0123456789ABCDEFull);
+    HXCHECK_EQ_MEM(b, want64, 8);
+}
+
+HXTEST(le_roundtrip_unaligned)
+{
+    uint8_t buf[16];
+    uint64_t v64[] = { 0, 1, 0x80, 0xFFFFFFFFull, 0x100000000ull,
+                       0x8000000000000000ull, 0xFFFFFFFFFFFFFFFFull };
+    size_t i, off;
+    for (off = 0; off < 8; off++)
+        for (i = 0; i < sizeof v64 / sizeof v64[0]; i++) {
+            hxq__put_u64(buf + off, v64[i]);
+            HXCHECK_EQ_UINT(hxq__get_u64(buf + off), v64[i]);
+            hxq__put_u32(buf + off, (uint32_t)v64[i]);
+            HXCHECK_EQ_UINT(hxq__get_u32(buf + off), (uint32_t)v64[i]);
+            hxq__put_u16(buf + off, (uint16_t)v64[i]);
+            HXCHECK_EQ_UINT(hxq__get_u16(buf + off), (uint16_t)v64[i]);
+        }
+}
+
+/* ---- CRC32C ------------------------------------------------------------ */
+
+HXTEST(crc32c_known_vectors)
+{
+    uint8_t zeros[32], ones[32];
+    memset(zeros, 0, sizeof zeros);
+    memset(ones, 0xFF, sizeof ones);
+    HXCHECK_EQ_UINT(hxq__crc32c(0, "123456789", 9), 0xE3069283u);
+    HXCHECK_EQ_UINT(hxq__crc32c(0, zeros, 32), 0x8A9136AAu); /* RFC 3720 */
+    HXCHECK_EQ_UINT(hxq__crc32c(0, ones, 32), 0x62A8AB43u);  /* RFC 3720 */
+    HXCHECK_EQ_UINT(hxq__crc32c(0, NULL, 0), 0);
+}
+
+HXTEST(crc32c_chains)
+{
+    const char *s = "the quick brown fox jumps over the lazy dog";
+    size_t n = strlen(s), cut;
+    uint32_t whole = hxq__crc32c(0, s, n);
+    for (cut = 0; cut <= n; cut++)
+        HXCHECK_EQ_UINT(hxq__crc32c(hxq__crc32c(0, s, cut), s + cut, n - cut),
+                        whole);
+}
+
+/* ---- file header -------------------------------------------------------- */
+
+static const uint8_t golden_header[HXQ_HEADER_SIZE] = {
+    'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, /* magic */
+    1, 0, 0, 0,                         /* major 1, minor 0 */
+    0, 0, 0, 0,                         /* flags */
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* reserved */
+    0xED, 0x2C, 0x25, 0xCE,             /* CRC32C of 0..27 */
+};
+
+HXTEST(header_golden)
+{
+    uint8_t b[HXQ_HEADER_SIZE];
+    hxq_header h;
+    hxq__header_encode(b);
+    HXCHECK_EQ_MEM(b, golden_header, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_UINT(h.major, 1);
+    HXCHECK_EQ_UINT(h.minor, 0);
+    HXCHECK_EQ_UINT(h.flags, 0);
+}
+
+/* Rewrite a header's CRC after editing its fields. */
+static void reseal(uint8_t *b)
+{
+    hxq__put_u32(b + 28, hxq__crc32c(0, b, 28));
+}
+
+HXTEST(header_every_bit_flip_is_caught)
+{
+    uint8_t b[HXQ_HEADER_SIZE];
+    hxq_header h;
+    int byte, bit;
+    for (byte = 0; byte < HXQ_HEADER_SIZE; byte++)
+        for (bit = 0; bit < 8; bit++) {
+            memcpy(b, golden_header, sizeof b);
+            b[byte] ^= (uint8_t)(1u << bit);
+            HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_CORRUPT);
+        }
+}
+
+HXTEST(header_versions)
+{
+    uint8_t b[HXQ_HEADER_SIZE];
+    hxq_header h;
+
+    memcpy(b, golden_header, sizeof b);
+    hxq__put_u16(b + 10, 7); /* a newer minor reads fine */
+    hxq__put_u32(b + 12, 0x5u);
+    b[20] = 0x99;
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_UINT(h.minor, 7);
+    HXCHECK_EQ_UINT(h.flags, 5);
+
+    memcpy(b, golden_header, sizeof b);
+    hxq__put_u16(b + 8, 2); /* a newer major is refused */
+    reseal(b);
+    HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
+
+    hxq__put_u16(b + 8, 0); /* major 0 never existed */
+    reseal(b);
+    HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_CORRUPT);
+
+    memcpy(b, golden_header, sizeof b);
+    b[7] = 2; /* magic is checked even with a good CRC */
+    reseal(b);
+    HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_CORRUPT);
+}
+
+/* ---- records ------------------------------------------------------------ */
+
+#define BIG 0xFFFFFFFFull /* plenty of file left */
+
+static const uint8_t golden_put[HXQ_RECORD_HEADER_SIZE + 8] = {
+    1, 0, 3, 0,             /* PUT, flags 0, klen 3 */
+    5, 0, 0, 0,             /* vlen 5 */
+    0, 0, 0, 0, 0, 0, 0, 0, /* txn 0 */
+    0x3B, 0x0F, 0xEE, 0x54, /* CRC32C of 0..15 + key + value */
+    'k', 'e', 'y', 'v', 'a', 'l', 'u', 'e',
+};
+
+HXTEST(record_golden)
+{
+    uint8_t b[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    HXREQUIRE_EQ_INT(hxq__record_encode(b, HXQ_OP_PUT, "key", 3, "value", 5),
+                     HXQ_OK);
+    HXCHECK_EQ_MEM(b, golden_put, HXQ_RECORD_HEADER_SIZE);
+
+    HXREQUIRE_EQ_INT(hxq__record_decode(golden_put, 16, 16, sizeof golden_put, &r),
+                     HXQ_OK);
+    HXCHECK_EQ_UINT(r.op, HXQ_OP_PUT);
+    HXCHECK_EQ_UINT(r.klen, 3);
+    HXCHECK_EQ_UINT(r.vlen, 5);
+    HXCHECK_EQ_UINT(r.txn, 0);
+    HXCHECK_EQ_INT(hxq__record_verify(golden_put, &r, golden_put + 20,
+                                      golden_put + 23), HXQ_OK);
+}
+
+HXTEST(record_roundtrip)
+{
+    uint8_t b[HXQ_RECORD_HEADER_SIZE], key[300], val[1000];
+    uint32_t klens[] = { 1, 2, 255, 256, 300 };
+    uint32_t vlens[] = { 0, 1, 999, 1000 };
+    hxq_record r;
+    size_t i, j;
+    for (i = 0; i < sizeof key; i++)
+        key[i] = (uint8_t)(i * 7 + 1);
+    for (i = 0; i < sizeof val; i++)
+        val[i] = (uint8_t)(i * 13 + 5);
+
+    for (i = 0; i < sizeof klens / sizeof klens[0]; i++)
+        for (j = 0; j < sizeof vlens / sizeof vlens[0]; j++) {
+            HXREQUIRE_EQ_INT(hxq__record_encode(b, HXQ_OP_PUT, key, klens[i],
+                                                val, vlens[j]), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq__record_decode(b, 1024, 1024, BIG, &r), HXQ_OK);
+            HXCHECK_EQ_UINT(r.klen, klens[i]);
+            HXCHECK_EQ_UINT(r.vlen, vlens[j]);
+            HXCHECK_EQ_INT(hxq__record_verify(b, &r, key, val), HXQ_OK);
+        }
+
+    HXREQUIRE_EQ_INT(hxq__record_encode(b, HXQ_OP_DELETE, key, 10, NULL, 0),
+                     HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq__record_decode(b, 1024, 1024, BIG, &r), HXQ_OK);
+    HXCHECK_EQ_UINT(r.op, HXQ_OP_DELETE);
+    HXCHECK_EQ_INT(hxq__record_verify(b, &r, key, NULL), HXQ_OK);
+}
+
+HXTEST(record_encode_rejects)
+{
+    uint8_t b[HXQ_RECORD_HEADER_SIZE];
+    HXCHECK_EQ_INT(hxq__record_encode(b, 0, "k", 1, "v", 1), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode(b, 3, "k", 1, "v", 1), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode(b, HXQ_OP_PUT, "k", 0, "v", 1), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode(b, HXQ_OP_PUT, NULL, 1, "v", 1), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode(b, HXQ_OP_PUT, "k", 1, NULL, 1), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode(b, HXQ_OP_PUT, "k", HXQ_MAX_KEY_CAP + 1, "v", 1),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode(b, HXQ_OP_PUT, "k", 1, "v", HXQ_MAX_VALUE_CAP + 1),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode(b, HXQ_OP_DELETE, "k", 1, "v", 1), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode(b, HXQ_OP_PUT, "k", 1, NULL, 0), HXQ_OK);
+}
+
+/* Patch one header field of golden_put; the CRC is left stale on purpose:
+ * decode must reject on structure alone, before any CRC is computed. */
+static hxq_status decode_patched(int at, uint32_t v, int width)
+{
+    uint8_t b[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    memcpy(b, golden_put, sizeof b);
+    if (width == 1)
+        b[at] = (uint8_t)v;
+    else if (width == 2)
+        hxq__put_u16(b + at, (uint16_t)v);
+    else
+        hxq__put_u32(b + at, v);
+    return hxq__record_decode(b, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP, BIG, &r);
+}
+
+HXTEST(record_decode_rejects_malformed)
+{
+    HXCHECK_EQ_INT(decode_patched(0, 0, 1), HXQ_E_CORRUPT);    /* op 0 */
+    HXCHECK_EQ_INT(decode_patched(0, 3, 1), HXQ_E_CORRUPT);    /* op reserved */
+    HXCHECK_EQ_INT(decode_patched(0, 0xFF, 1), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(decode_patched(1, 1, 1), HXQ_E_CORRUPT);    /* flags */
+    HXCHECK_EQ_INT(decode_patched(2, 0, 2), HXQ_E_CORRUPT);    /* klen 0 */
+    HXCHECK_EQ_INT(decode_patched(4, HXQ_MAX_VALUE_CAP + 1, 4), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(decode_patched(4, 0xFFFFFFFFu, 4), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(decode_patched(0, HXQ_OP_DELETE, 1), HXQ_E_CORRUPT); /* tombstone, vlen 5 */
+}
+
+HXTEST(record_decode_limits)
+{
+    hxq_record r;
+    /* golden_put is klen 3, vlen 5 */
+    HXCHECK_EQ_INT(hxq__record_decode(golden_put, 3, 5, BIG, &r), HXQ_OK);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_put, 2, 5, BIG, &r), HXQ_E_TOO_LARGE);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_put, 3, 4, BIG, &r), HXQ_E_TOO_LARGE);
+}
+
+HXTEST(record_decode_short_file)
+{
+    hxq_record r;
+    uint64_t need = sizeof golden_put, rem;
+    for (rem = 0; rem < need; rem++)
+        HXCHECK_EQ_INT(hxq__record_decode(golden_put, 16, 16, rem, &r),
+                       HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_put, 16, 16, need, &r), HXQ_OK);
+
+    /* the largest lengths the fields allow, against a file one byte short */
+    {
+        uint8_t b[HXQ_RECORD_HEADER_SIZE];
+        memcpy(b, golden_put, sizeof b);
+        hxq__put_u16(b + 2, 0xFFFF);
+        hxq__put_u32(b + 4, HXQ_MAX_VALUE_CAP);
+        rem = (uint64_t)HXQ_RECORD_HEADER_SIZE + 0xFFFF + HXQ_MAX_VALUE_CAP;
+        HXCHECK_EQ_INT(hxq__record_decode(b, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
+                                          rem - 1, &r), HXQ_E_CORRUPT);
+        HXCHECK_EQ_INT(hxq__record_decode(b, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
+                                          rem, &r), HXQ_OK);
+    }
+}
+
+HXTEST(record_every_bit_flip_is_caught)
+{
+    /* Each flip is caught by decode (structure) or verify (CRC). */
+    uint8_t b[sizeof golden_put];
+    hxq_record r;
+    size_t byte;
+    int bit;
+    for (byte = 0; byte < sizeof b; byte++)
+        for (bit = 0; bit < 8; bit++) {
+            hxq_status s;
+            memcpy(b, golden_put, sizeof b);
+            b[byte] ^= (uint8_t)(1u << bit);
+            s = hxq__record_decode(b, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
+                                   sizeof b, &r);
+            if (s == HXQ_OK)
+                s = hxq__record_verify(b, &r, b + 20, b + 20 + r.klen);
+            HXCHECK_EQ_INT(s, HXQ_E_CORRUPT);
+        }
+}
+
+HXTESTS_MAIN()
