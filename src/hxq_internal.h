@@ -106,4 +106,81 @@ hxq_status hxq__record_verify(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
                               const hxq_record *r, const void *key,
                               const void *val);
 
+/* ---- the key index (hxq_index.c), on hxds' avlhash --------------------- */
+
+#include "hxds_avlhash.h"
+
+/*
+ * Maps a key to the offset of its live record. An entry holds only the
+ * key's 64-bit hash, the record offset and the key length; the key bytes
+ * stay in storage and are read back through `read` when two entries share
+ * a hash and a length (a real collision), so keys are never held in RAM.
+ * Within a bucket, entries are ordered by (hash, klen, key bytes).
+ *
+ * The index grows by itself: when the pool is full, a put allocates
+ * buffers twice the size through the handle's allocator and rehashes into
+ * them. If that allocation fails, the put returns HXQ_E_NOMEM and the
+ * index is exactly as it was.
+ *
+ * The hxq_index must not move after init (its address is the callbacks'
+ * context).
+ */
+
+/* Read n bytes of the key of the record at `off`, starting `pos` bytes
+ * into the key, into buf (keys are compared in chunks of HXQ_INDEX_CHUNK). */
+typedef hxq_status (*hxq__key_read_fn)(void *ctx, uint64_t off, uint32_t pos,
+                                       void *buf, uint32_t n);
+
+/* The key hash; NULL at init means hxq__hash64. */
+typedef uint64_t (*hxq__key_hash_fn)(const void *key, uint32_t klen);
+
+/* FNV-1a, 64-bit. */
+uint64_t hxq__hash64(const void *key, uint32_t klen);
+
+typedef struct hxq_ientry
+{
+    uint64_t hash;
+    uint64_t off;
+    uint32_t klen;
+} hxq_ientry;
+
+#define HXQ_INDEX_CHUNK 256 /* key bytes compared per storage read */
+
+typedef struct hxq_index
+{
+    hxds_avlhash h;
+    hxq_mem *mem;
+    hxq__key_hash_fn hash;
+    hxq__key_read_fn read;
+    void *read_ctx;
+    const void *probe;  /* the call's key bytes; NULL during a rehash */
+    hxq_status err;     /* a read error inside a comparison */
+    int broken;         /* an insert met a read error: rebuild the index */
+    uint8_t chunk[2][HXQ_INDEX_CHUNK];
+} hxq_index;
+
+/* Room for `initial` keys before the first growth (0: 64). HXQ_E_NOMEM,
+ * or HXQ_E_INVALID for a NULL read or mem. */
+hxq_status hxq__index_init(hxq_index *ix, hxq_mem *mem, uint32_t initial,
+                           hxq__key_hash_fn hash, hxq__key_read_fn read,
+                           void *read_ctx);
+void hxq__index_free(hxq_index *ix);
+
+/* HXQ_OK with *off set, HXQ_NOT_FOUND, or the read's error. */
+hxq_status hxq__index_find(hxq_index *ix, const void *key, uint32_t klen,
+                           uint64_t *off);
+
+/* Insert key -> off, or point an existing key at off. HXQ_E_NOMEM (growth
+ * failed) and a read error before anything changed leave the index as it
+ * was. A read error during the insert itself (after the lookup read the
+ * same keys successfully) leaves it broken: every call then returns
+ * HXQ_E_IO until it is freed and rebuilt. */
+hxq_status hxq__index_put(hxq_index *ix, const void *key, uint32_t klen,
+                          uint64_t off);
+
+/* HXQ_OK, HXQ_NOT_FOUND, or the read's error (nothing removed). */
+hxq_status hxq__index_delete(hxq_index *ix, const void *key, uint32_t klen);
+
+size_t hxq__index_count(const hxq_index *ix);
+
 #endif /* HXQ_INTERNAL_H */

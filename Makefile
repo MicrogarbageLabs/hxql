@@ -8,14 +8,18 @@
 #   make test-alone the same test binaries without hxci: each runs its tests in one
 #                   process, in order. Any build/tests/run_tests_* also runs alone:
 #                   --list, or test names to run just those
-#   make lib        build/libhxql.a, -O2, no sanitizers
+#   make lib        build/libhxql.a, -O2, no sanitizers (hxds' avlhash included)
+#
+# The index is hxds' avlhash (HXDS=../hxds): its two sources are compiled in.
 
 CC     ?= cc
 CFLAGS ?= -O2
 WARN   := -std=c99 -Wall -Wextra -Wshadow -Wpedantic
-INC    := -Iinclude
+HXDS   ?= ../hxds
+INC    := -Iinclude -I$(HXDS)/include -I$(HXDS)/src
 B      := build
-CORE   := src/hxq_core.c src/hxq_format.c
+CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c
+HXDS_NAMES := hxds_avlhash hxds_avl_core
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 HXCI   ?= ../hxci
 TINC   := $(INC) -Isrc -I$(HXCI)/include
@@ -26,8 +30,11 @@ $(B):
 	mkdir -p $(B)
 
 # ---- the library ------------------------------------------------------------------------
-LIBOBJ := $(CORE:src/%.c=$(B)/lib/%.o)
+LIBOBJ := $(CORE:src/%.c=$(B)/lib/%.o) $(HXDS_NAMES:%=$(B)/lib/hxds/%.o)
 $(B)/lib/%.o: src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(WARN) $(CFLAGS) $(INC) -MD -MP -c $< -o $@
+$(B)/lib/hxds/%.o: $(HXDS)/src/%.c
 	@mkdir -p $(@D)
 	$(CC) $(WARN) $(CFLAGS) $(INC) -MD -MP -c $< -o $@
 $(B)/libhxql.a: $(LIBOBJ)
@@ -42,12 +49,16 @@ lib: $(B)/libhxql.a
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow
-TEST_SUITES := core format
+TEST_SUITES := core format index
 
 SRC_core   := tests/core.c $(CORE)
 SRC_format := tests/format.c $(CORE)
+SRC_index  := tests/index.c $(CORE)
 
-test_objs  = $(patsubst %.c,$(T)/obj/$1/%.o,$(SRC_$1))
+# hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
+# depfiles name every test binary)
+HXDS_TOBJ  := $(HXDS_NAMES:%=$(T)/obj/hxds/%.o)
+test_objs  = $(patsubst %.c,$(T)/obj/$1/%.o,$(SRC_$1)) $(HXDS_TOBJ)
 obj_suite  = $(firstword $(subst /, ,$(patsubst $(T)/obj/%,%,$1)))
 obj_source = $(patsubst $(T)/obj/$(call obj_suite,$1)/%.o,%.c,$1)
 
@@ -55,12 +66,16 @@ $(foreach t,$(TEST_SUITES),$(eval $(T)/run_tests_$(t): $(call test_objs,$(t))))
 $(T)/run_tests_%:
 	$(CC) $(SAN) $(filter %.o,$^) -o $@
 
+$(T)/obj/hxds/%.o: $(HXDS)/src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(TWARN) $(SAN) $(TINC) -MD -MP -MT $@ $(TEST_SUITES:%=-MT $(T)/run_tests_%) -c $< -o $@
+
 .SECONDEXPANSION:
 $(T)/obj/%.o: $$(call obj_source,$$@)
 	@mkdir -p $(@D)
 	$(CC) $(TWARN) $(SAN) $(TINC) -MD -MP -MT $@ -MT $(T)/run_tests_$(call obj_suite,$@) -c $< -o $@
 
--include $(foreach t,$(TEST_SUITES),$(patsubst %.o,%.d,$(call test_objs,$(t))))
+-include $(sort $(foreach t,$(TEST_SUITES),$(patsubst %.o,%.d,$(call test_objs,$(t)))))
 
 # hxci itself, from its sources (its own ./build.sh also runs its self-tests)
 HXCI_SRC := $(filter-out $(HXCI)/src/plat_win32.c,$(wildcard $(HXCI)/src/*.c))
