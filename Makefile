@@ -24,6 +24,15 @@ INC    := -Iinclude -I$(HXDS)/include -I$(HXDS)/src
 B      := build
 CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c \
           src/hxq_storage_ram.c src/hxq_storage_file.c src/hxq_db.c
+# The documents layer (Phase 3): DOCS=1 (the default here) builds it in with
+# -DHXQ_ENABLE_DOCS; DOCS=0 is the KV store alone. Its sources compile to
+# nothing without the define, so compiling src/*.c by hand works either way.
+DOCS   ?= 1
+DOCS_SRC := src/hxq_cbor.c src/hxq_json.c
+ifeq ($(DOCS),1)
+CORE   += $(DOCS_SRC)
+WARN   += -DHXQ_ENABLE_DOCS
+endif
 HXDS_NAMES := hxds_avlhash hxds_avl_core
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 HXCI   ?= ../hxci
@@ -60,8 +69,11 @@ examples: $(EXAMPLES)
 # binary, and make which objects to rebuild. The harness itself is C99 but not -Wpedantic
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
-TWARN       := -std=c99 -Wall -Wextra -Wshadow
+TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
 TEST_SUITES := core format index storage kv nomem crash lockfcntl
+ifeq ($(DOCS),1)
+TEST_SUITES += cbor json
+endif
 
 SRC_core   := tests/core.c $(CORE)
 SRC_format := tests/format.c $(CORE)
@@ -73,6 +85,8 @@ SRC_crash   := tests/crash.c $(CORE)
 # storage.c again, with the POSIX file lock forced onto fcntl record locks
 SRC_lockfcntl  := tests/storage.c $(CORE)
 DEFS_lockfcntl := -DHXQ_NO_OFD_LOCKS
+SRC_cbor    := tests/cbor.c $(CORE)
+SRC_json    := tests/json.c $(CORE)
 
 # hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
 # depfiles name every test binary)

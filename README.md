@@ -10,7 +10,8 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 the log), put, get, get_alloc, delete, exists, count, iteration, sync,
 stats, compaction and close, on the RAM or file storage adapters (POSIX
 and Win32) or your own; format 2.0 with sync markers, crash recovery, and
-file locking. The tests fail every allocation in turn, simulate thousands
+file locking. Phase 3 (documents and queries, optional) is under way:
+milestone 12 (CBOR documents and JSON) is done, internally so far. The tests fail every allocation in turn, simulate thousands
 of power cuts, and run on Linux and (cross-compiled) under wine. The plan
 and API are in [docs/PLAN.md](docs/PLAN.md); the on-disk format is
 specified in [docs/FORMAT.md](docs/FORMAT.md).
@@ -82,7 +83,7 @@ hxds (a sibling checkout at `../hxds`, or `HXDS=path`) with
 ```sh
 make test         # every suite, sanitized, through hxci (HXCI=../hxci)
 make test-alone   # the same binaries without hxci
-make lib          # build/libhxql.a
+make lib          # build/libhxql.a (DOCS=0: without the documents layer)
 make examples     # build/examples/kv_basic
 make test-win     # the suites for Windows (MinGW-w64), run under wine
 ```

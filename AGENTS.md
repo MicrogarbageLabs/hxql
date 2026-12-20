@@ -32,6 +32,10 @@ its milestones in order, one commit each.
   only call N (`fail_once`), and `paused` to inspect without moving N.
 - `tests/nomem.c` fails every allocation of a script that uses the whole
   API. A new allocation, or a new API call, belongs in that script.
+- The documents layer (Phase 3) is built with `-DHXQ_ENABLE_DOCS` (the
+  Makefile's `DOCS=1`, the default); its sources compile to nothing
+  without it, and `make test DOCS=0` must keep passing. `tests/doc_gen.h`
+  makes random documents, each in two encodings.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.
