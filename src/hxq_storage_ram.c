@@ -40,7 +40,7 @@ static int ram_append(void *ctx, const void *buf, size_t n, uint64_t *offset)
             cap = cap > (size_t)-1 / 2 ? r->size + n : cap * 2;
         nb = (uint8_t *)hxq__realloc(&r->mem, r->buf, r->cap, cap);
         if (!nb)
-            return -1;
+            return HXQ_E_NOMEM;
         r->buf = nb;
         r->cap = cap;
     }

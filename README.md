@@ -6,10 +6,10 @@ source files of [hxds](../hxds) (its avlhash, compiled in), no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** Phase 1, milestones 1-4 of 7. Status codes, options, the
-allocator hooks, the on-disk format (encode/decode, CRC32C), the RAM and file
-storage adapters (POSIX and Win32) and the key index (on hxds' avlhash)
-exist; the store itself (open/put/get/delete) does not yet. The plan, API and
+**Status:** Phase 1, milestones 1-5 of 7. The store works: open (with a
+checked rebuild of the log), put, get, get_alloc, delete, exists, sync and
+close, on the RAM or file storage adapters (POSIX and Win32) or your own.
+Iteration, the example and docs/FORMAT.md come next. The plan, API and
 on-disk format are in [docs/PLAN.md](docs/PLAN.md).
 
 ## Using it

@@ -33,8 +33,9 @@ typedef struct hxq_allocator
  * Bytes: positional reads, appends at the end, and truncation. Nothing ever
  * overwrites bytes in place, so the same interface fits flash later.
  *
- * Every function returns 0 on success and nonzero on an I/O error (hxql
- * reports HXQ_E_IO). read must fill all n bytes or fail; a read past size()
+ * Every function returns 0 on success, or else an hxq_status: HXQ_E_NOMEM
+ * when the adapter ran out of memory, HXQ_E_IO otherwise (any other
+ * nonzero value is taken as HXQ_E_IO). read must fill all n bytes or fail; a read past size()
  * is a failure. close is called once, by hxq_close, and also frees whatever
  * the adapter itself owns.
  */

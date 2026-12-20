@@ -21,7 +21,7 @@ HXDS   ?= ../hxds
 INC    := -Iinclude -I$(HXDS)/include -I$(HXDS)/src
 B      := build
 CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c \
-          src/hxq_storage_ram.c src/hxq_storage_file.c
+          src/hxq_storage_ram.c src/hxq_storage_file.c src/hxq_db.c
 HXDS_NAMES := hxds_avlhash hxds_avl_core
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 HXCI   ?= ../hxci
@@ -52,12 +52,13 @@ lib: $(B)/libhxql.a
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow
-TEST_SUITES := core format index storage
+TEST_SUITES := core format index storage kv
 
 SRC_core   := tests/core.c $(CORE)
 SRC_format := tests/format.c $(CORE)
 SRC_index  := tests/index.c $(CORE)
 SRC_storage := tests/storage.c $(CORE)
+SRC_kv      := tests/kv.c $(CORE)
 
 # hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
 # depfiles name every test binary)

@@ -28,7 +28,8 @@ hxql/
   README.md, AGENTS.md, CLAUDE.md
   include/hxql.h            public KV API, status codes, options
   include/hxq_storage.h     storage + allocator interfaces (for custom adapters)
-  src/hxq_core.c            options, status, allocator hooks; open/close/put/get/delete/iterate
+  src/hxq_core.c            options, status, allocator hooks
+  src/hxq_db.c              open (rebuild scan)/close/put/get/delete/exists/sync; iteration
   src/hxq_index.c           the key index (hash -> offset), on hxds' avlhash
   src/hxq_format.c          header + record encode/decode, little-endian helpers, CRC32C
   src/hxq_storage_ram.c     growable RAM buffer adapter
@@ -87,6 +88,8 @@ void        hxq_iter_close(hxq_iter*);
 hxq_status hxq_sync(hxq_db*);   /* Phase 1: flush to adapter; Phase 2 adds fsync semantics */
 const char* hxq_status_str(hxq_status);
 ```
+
+Changes made while building it: `hxq_count(db)` returns the number of live keys; the storage functions return 0 or an `hxq_status` (`HXQ_E_NOMEM` from an adapter that ran out of memory, anything else nonzero is `HXQ_E_IO`); `hxq_open` with `o->storage` takes the storage over only on success. Writes are all or nothing: a failed append or index update is truncated away, and if that truncate fails the handle refuses everything with `HXQ_E_IO`. Every `hxq_get` checks the record's CRC.
 
 Ownership rules: the library never keeps pointers to caller buffers after a call returns; everything the library allocates is freed by `hxq_free`, `hxq_iter_close` or `hxq_close`.
 

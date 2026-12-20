@@ -93,4 +93,62 @@ hxq_status hxq_storage_ram(const hxq_allocator *alloc, hxq_storage *out);
 hxq_status hxq_storage_file(const char *path, uint32_t flags,
                             const hxq_allocator *alloc, hxq_storage *out);
 
+/* ---- the store ----------------------------------------------------------- */
+
+/*
+ * Open a database. `o` NULL = the defaults (a file at `path`, which must
+ * exist). Storage, in order: o->storage if set (the handle takes it over on
+ * success and closes it at hxq_close; on failure it is left to you), a RAM
+ * buffer for HXQ_OPEN_RAM (`path` ignored), else the file at `path` with
+ * o->flags' HXQ_OPEN_CREATE / HXQ_OPEN_READONLY.
+ *
+ * An empty storage becomes a new database (its header is written), except
+ * read-only, where it is HXQ_E_CORRUPT. Otherwise every record is checked
+ * (lengths, CRC) and indexed. Phase 1 repairs nothing: any bad or short
+ * record is HXQ_E_CORRUPT and the storage is left as it was. A record over
+ * this handle's limits is HXQ_E_TOO_LARGE; a newer format is HXQ_E_FORMAT.
+ */
+hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out);
+
+/* Sync (unless read-only), close the storage, free everything. Returns the
+ * sync's status; the handle is gone either way. NULL is HXQ_OK. */
+hxq_status hxq_close(hxq_db *db);
+
+/*
+ * Writes. Keys are 1..max_key_len bytes, values 0..max_value_len (over:
+ * HXQ_E_TOO_LARGE; an empty key: HXQ_E_INVALID). A write is all or nothing:
+ * on any error the log and the index are as they were. If that cannot be
+ * guaranteed (the storage failed to roll a partial append back), the handle
+ * turns failed and every later call returns HXQ_E_IO; close and reopen.
+ * Read-only handles return HXQ_E_READONLY.
+ */
+hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
+                   const void *val, uint32_t vlen);
+/* HXQ_NOT_FOUND if the key is absent (and nothing is written). */
+hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen);
+/* HXQ_OK if present, HXQ_NOT_FOUND if not. */
+hxq_status hxq_exists(hxq_db *db, const void *key, uint32_t klen);
+
+/*
+ * Copy-out read into buf[0..cap). *vlen (if not NULL) is set to the value's
+ * length whenever the key is found; if cap is smaller, the result is
+ * HXQ_E_TOO_LARGE and buf is untouched, so buf NULL, cap 0 asks for the
+ * length. The record's CRC is checked on every read: HXQ_E_CORRUPT if it
+ * fails, and buf's contents are then unspecified.
+ */
+hxq_status hxq_get(hxq_db *db, const void *key, uint32_t klen, void *buf,
+                   uint32_t cap, uint32_t *vlen);
+
+/* Allocating read: *val is allocated through the handle's allocator and
+ * released with hxq_free(db, *val). A 0-byte value gives *val NULL. */
+hxq_status hxq_get_alloc(hxq_db *db, const void *key, uint32_t klen,
+                         void **val, uint32_t *vlen);
+void hxq_free(hxq_db *db, void *p);
+
+/* Make written records durable: the storage's sync (fsync for files). */
+hxq_status hxq_sync(hxq_db *db);
+
+/* Live keys. */
+uint64_t hxq_count(const hxq_db *db);
+
 #endif /* HXQL_H */
