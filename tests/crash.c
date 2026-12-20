@@ -4,7 +4,8 @@
  * mangles the rest as a medium may: cut short, 512-byte blocks lost (zero)
  * while later ones survive, or both. Reopening the image must give the
  * state after some prefix of the writes, at least up to the last sync, and
- * never HXQ_E_CORRUPT; damage to synced bytes must be HXQ_E_CORRUPT.
+ * never HXQ_E_CORRUPT; damage to synced bytes must be HXQ_E_CORRUPT. Some
+ * trials compact (hxq_compact_to) onto a second medium along the way.
  *
  * Public domain (CC0). No warranty.
  */
@@ -198,7 +199,8 @@ static int db_matches(hxq_db *db, const slot *s)
 
 /* ---- one trial -------------------------------------------------------------- */
 
-static medium live_m, crashed_m, hurt_m;
+static medium live_m, alt_m, crashed_m, hurt_m;
+static int compactions;
 static uint8_t *hurt_buf;
 static write_op writes[MAXW];
 
@@ -212,11 +214,13 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     static slot model[NK];
     char k[256];
     int nw = 0, synced = 0, steps, i, j, sync_writes, found = -1;
+    medium *cur;
     int readonly;
 
     rng = seed;
     live_m.size = live_m.durable = 0;
     live_m.marker_at = -1;
+    cur = &live_m;
     sync_writes = rnd() % 4 == 0;
     st = storage_of(&live_m);
     hxq_options_init(&o);
@@ -228,6 +232,19 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     for (i = 0; i < steps && nw < MAXW; i++) {
         uint32_t r = rnd() % 10;
         write_op *w = &writes[nw];
+        if (r == 0 && rnd() % 4 == 0) {
+            /* compact onto the other medium, which the handle then uses */
+            medium *next = cur == &live_m ? &alt_m : &live_m;
+            hxq_storage dst;
+            next->size = next->durable = 0;
+            next->marker_at = -1;
+            dst = storage_of(next);
+            HXREQUIRE_EQ_INT(hxq_compact_to(db, &dst), HXQ_OK);
+            cur = next;
+            synced = nw; /* a compaction's log is synced */
+            compactions++;
+            continue;
+        }
         if (r < 2) {
             HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
             synced = nw;
@@ -259,7 +276,7 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
 
     /* The power goes: the image as it stands, then free the handle (its
      * close writes to the live medium, which no longer matters). */
-    crash(&live_m, &crashed_m);
+    crash(cur, &crashed_m);
     hxq_close(db);
 
     /* Damage to synced bytes (any byte before the last synced marker) is
@@ -315,9 +332,10 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     uint32_t seed;
     int unsynced_kept = 0, damaged = 0;
     live_m.data = (uint8_t *)malloc(CAP);
+    alt_m.data = (uint8_t *)malloc(CAP);
     crashed_m.data = (uint8_t *)malloc(CAP);
     hurt_buf = (uint8_t *)malloc(CAP);
-    HXREQUIRE(live_m.data && crashed_m.data && hurt_buf);
+    HXREQUIRE(live_m.data && alt_m.data && crashed_m.data && hurt_buf);
     for (seed = 1; seed <= 3000; seed++)
         trial(seed * 2654435761u, &unsynced_kept, &damaged);
     /* Some crashes kept writes no sync had covered (they were not dropped
@@ -325,7 +343,10 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     HXCHECK(unsynced_kept);
     HXCHECK(damaged > 1000);
     hxtests_note("%d of 3000 crashes also damaged synced bytes", damaged);
+    hxtests_note("%d compactions along the way", compactions);
+    HXCHECK(compactions > 100);
     free(live_m.data);
+    free(alt_m.data);
     free(crashed_m.data);
     free(hurt_buf);
 }

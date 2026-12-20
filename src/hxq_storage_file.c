@@ -10,9 +10,14 @@
  *
  * A file the adapter creates has its directory synced too (POSIX), so its
  * name survives a crash. Appends go at the size this adapter tracks (single
- * writer), written in a loop until complete; if an append fails part-way the file is truncated
- * back to where it was, so a failed append adds nothing that a later
- * append could land behind.
+ * writer), written in a loop until complete; if an append fails part-way
+ * the file is truncated back to where it was, so a failed append adds
+ * nothing that a later append could land behind.
+ *
+ * Compaction (hxq_db.c) writes a temp file, <path>.compact, and renames it
+ * over the database. The names it needs (and, POSIX, the directory's, to
+ * sync it) are made once at open, in the OS's form, so nothing after open
+ * allocates.
  *
  * Public domain (CC0). No warranty.
  */
@@ -41,9 +46,16 @@ typedef HANDLE fd_t;
 #else
 #  include <errno.h>
 #  include <fcntl.h>
+#  include <stdio.h> /* rename */
 #  include <sys/stat.h>
 #  include <unistd.h>
 typedef int fd_t;
+#endif
+
+#ifdef _WIN32
+typedef wchar_t name_t;
+#else
+typedef char name_t;
 #endif
 
 typedef struct file
@@ -53,7 +65,14 @@ typedef struct file
     uint64_t size;
     int readonly;
     int locked;
+    /* one block: the path, the temp's path, (POSIX) the directory; NULL in
+     * a compaction temp, which uses its database's */
+    name_t *names, *path, *tmp, *dir;
+    size_t names_bytes;
 } file;
+
+#define TMP_SUFFIX ".compact"
+#define TMP_SUFFIX_LEN 8
 
 /* Bytes per OS call: below every platform's per-call limit (Win32 DWORD,
  * Linux 0x7ffff000, ssize_t on 32-bit). */
@@ -159,39 +178,102 @@ static void os_close(fd_t fd)
     CloseHandle(fd);
 }
 
-/* UTF-8 path -> UTF-16, through the handle's allocator. */
-static hxq_status os_open(hxq_mem *mem, const char *path, uint32_t flags,
-                          fd_t *out)
+/* The names, from a UTF-8 path: UTF-16, through the allocator. */
+static hxq_status names_make(hxq_mem *mem, const char *path, file *f)
 {
     int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1,
                                  NULL, 0);
-    wchar_t *wpath;
-    HANDLE h;
-    DWORD err;
-
+    size_t n, i;
     if (wn <= 0)
         return HXQ_E_INVALID;
-    wpath = (wchar_t *)hxq__alloc_array(mem, (size_t)wn, sizeof *wpath);
-    if (!wpath)
+    n = (size_t)wn; /* with its NUL */
+    f->names_bytes = (2 * n + TMP_SUFFIX_LEN) * sizeof(wchar_t);
+    f->names = (wchar_t *)hxq__alloc(mem, f->names_bytes);
+    if (!f->names)
         return HXQ_E_NOMEM;
-    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, wn);
-    h = CreateFileW(wpath,
-                    (flags & HXQ_OPEN_READONLY) ? GENERIC_READ
-                                                : GENERIC_READ | GENERIC_WRITE,
-                    /* sharing is for the lock to decide (and DELETE lets a
-                       compaction rename over the file) */
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    NULL,
-                    (flags & HXQ_OPEN_CREATE) ? OPEN_ALWAYS : OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL, NULL);
-    err = GetLastError();
-    hxq__free(mem, wpath, (size_t)wn * sizeof *wpath);
+    f->path = f->names;
+    f->tmp = f->names + n;
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, f->path, wn);
+    memcpy(f->tmp, f->path, (n - 1) * sizeof(wchar_t));
+    for (i = 0; i <= TMP_SUFFIX_LEN; i++)
+        f->tmp[n - 1 + i] = (wchar_t)TMP_SUFFIX[i];
+    f->dir = NULL;
+    return HXQ_OK;
+}
+
+static hxq_status os_error(DWORD err)
+{
+    return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+               ? HXQ_NOT_FOUND
+               : err == ERROR_SHARING_VIOLATION ? HXQ_E_LOCKED : HXQ_E_IO;
+}
+
+static hxq_status os_create(const wchar_t *name, DWORD disposition, int readonly,
+                            fd_t *out)
+{
+    HANDLE h = CreateFileW(name, readonly ? GENERIC_READ
+                                          : GENERIC_READ | GENERIC_WRITE,
+                           /* sharing is for the lock to decide; DELETE lets
+                              a compaction rename over the file */
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, disposition, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE)
-        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-                   ? HXQ_NOT_FOUND
-                   : err == ERROR_SHARING_VIOLATION ? HXQ_E_LOCKED : HXQ_E_IO;
+        return os_error(GetLastError());
     *out = h;
     return HXQ_OK;
+}
+
+static hxq_status os_open(file *f, uint32_t flags, fd_t *out)
+{
+    return os_create(f->path, (flags & HXQ_OPEN_CREATE) ? OPEN_ALWAYS
+                                                        : OPEN_EXISTING,
+                     (flags & HXQ_OPEN_READONLY) != 0, out);
+}
+
+static hxq_status os_open_tmp(const file *f, fd_t *out)
+{
+    return os_create(f->tmp, CREATE_ALWAYS, 0, out);
+}
+
+static int os_move(const file *f)
+{
+    return MoveFileExW(f->tmp, f->path,
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}
+
+/*
+ * Rename the temp over the database. Windows may refuse to replace a file
+ * that is open (without POSIX rename semantics), so if the first try fails
+ * the old handle is closed (*closed_old) and the rename tried again; if
+ * that fails too, the old file is reopened and relocked. (Not seen under
+ * wine, whose rename always succeeds: unverified on real Windows.)
+ * 0: renamed; -1: not renamed, f->fd the old file; -3: not renamed, and the
+ * old file could not be reopened: the storage is lost.
+ */
+static int os_replace(file *f, int *closed_old)
+{
+    *closed_old = 0;
+    if (os_move(f))
+        return 0;
+    if (f->locked)
+        os_unlock(f->fd);
+    os_close(f->fd);
+    *closed_old = 1;
+    if (os_move(f))
+        return 0;
+    if (os_create(f->path, OPEN_EXISTING, 0, &f->fd) == HXQ_OK) {
+        if (!f->locked || os_lock(f->fd, 1) == HXQ_OK) {
+            *closed_old = 0;
+            return -1;
+        }
+        os_close(f->fd);
+    }
+    return -3;
+}
+
+static void os_remove_tmp(const file *f)
+{
+    DeleteFileW(f->tmp);
 }
 
 #else /* POSIX */
@@ -322,7 +404,7 @@ static int os_open_raw(const char *path, int oflags)
 /* fsync the directory `dir`, so a file just created in it keeps its name
  * after a crash. A file system that cannot sync directories (EINVAL) is
  * let be. */
-static int os_sync_dir(char *dir)
+static int os_sync_dir(const char *dir)
 {
     int fd = os_open_raw(dir, O_RDONLY), r;
     if (fd < 0)
@@ -336,46 +418,72 @@ static int os_sync_dir(char *dir)
     return r;
 }
 
-static hxq_status os_open(hxq_mem *mem, const char *path, uint32_t flags,
-                          fd_t *out)
+/* The names: the path, the temp's path, the directory ("." for a bare
+ * name, "/" at the root). */
+static hxq_status names_make(hxq_mem *mem, const char *path, file *f)
+{
+    size_t n = strlen(path), dlen;
+    const char *slash = strrchr(path, '/');
+    dlen = !slash ? 1 : slash == path ? 1 : (size_t)(slash - path);
+    f->names_bytes = (n + 1) + (n + TMP_SUFFIX_LEN + 1) + (dlen + 1);
+    f->names = (char *)hxq__alloc(mem, f->names_bytes);
+    if (!f->names)
+        return HXQ_E_NOMEM;
+    f->path = f->names;
+    f->tmp = f->path + n + 1;
+    f->dir = f->tmp + n + TMP_SUFFIX_LEN + 1;
+    memcpy(f->path, path, n + 1);
+    memcpy(f->tmp, path, n);
+    memcpy(f->tmp + n, TMP_SUFFIX, TMP_SUFFIX_LEN + 1);
+    memcpy(f->dir, slash ? path : ".", dlen);
+    f->dir[dlen] = 0;
+    return HXQ_OK;
+}
+
+static hxq_status os_open(file *f, uint32_t flags, fd_t *out)
 {
     int oflags = (flags & HXQ_OPEN_READONLY) ? O_RDONLY : O_RDWR;
-    const char *slash;
-    char *dir;
-    size_t dlen;
-    int fd;
+    int fd = os_open_raw(f->path, oflags);
 
-    fd = os_open_raw(path, oflags);
-    if (fd >= 0 || errno != ENOENT || !(flags & HXQ_OPEN_CREATE)) {
-        if (fd < 0)
-            return errno == ENOENT ? HXQ_NOT_FOUND : HXQ_E_IO;
-        *out = fd;
-        return HXQ_OK;
+    if (fd < 0 && errno == ENOENT && (flags & HXQ_OPEN_CREATE)) {
+        fd = os_open_raw(f->path, oflags | O_CREAT | O_EXCL);
+        if (fd < 0 && errno == EEXIST)
+            fd = os_open_raw(f->path, oflags); /* created meanwhile: not ours */
+        else if (fd >= 0 && os_sync_dir(f->dir) != 0) {
+            close(fd);
+            fd = -1;
+            errno = EIO;
+        }
     }
-
-    /* Create it. The directory's name, before anything exists that a
-     * failure would leave behind: "." for a bare name, "/" at the root. */
-    slash = strrchr(path, '/');
-    dlen = !slash ? 1 : slash == path ? 1 : (size_t)(slash - path);
-    dir = (char *)hxq__alloc(mem, dlen + 1);
-    if (!dir)
-        return HXQ_E_NOMEM;
-    memcpy(dir, slash ? path : ".", dlen);
-    dir[dlen] = 0;
-
-    fd = os_open_raw(path, oflags | O_CREAT | O_EXCL);
-    if (fd < 0 && errno == EEXIST)
-        fd = os_open_raw(path, oflags); /* created meanwhile: not ours */
-    else if (fd >= 0 && os_sync_dir(dir) != 0) {
-        close(fd);
-        fd = -1;
-        errno = EIO;
-    }
-    hxq__free(mem, dir, dlen + 1);
     if (fd < 0)
         return errno == ENOENT ? HXQ_NOT_FOUND : HXQ_E_IO;
     *out = fd;
     return HXQ_OK;
+}
+
+static hxq_status os_open_tmp(const file *f, fd_t *out)
+{
+    int fd = os_open_raw(f->tmp, O_RDWR | O_CREAT | O_TRUNC);
+    if (fd < 0)
+        return HXQ_E_IO;
+    *out = fd;
+    return HXQ_OK;
+}
+
+/* Rename the temp over the database, then sync the directory so the new
+ * name is what survives a crash. -1: not renamed; -2: renamed, unsynced.
+ * The old descriptor stays open (rename replaces an open file). */
+static int os_replace(file *f, int *closed_old)
+{
+    *closed_old = 0;
+    if (rename(f->tmp, f->path) != 0)
+        return -1;
+    return os_sync_dir(f->dir) == 0 ? 0 : -2;
+}
+
+static void os_remove_tmp(const file *f)
+{
+    unlink(f->tmp);
 }
 
 #endif
@@ -435,7 +543,19 @@ static void file_close(void *ctx)
     if (f->locked)
         os_unlock(f->fd);
     os_close(f->fd);
+    hxq__free(&mem, f->names, f->names_bytes);
     hxq__free(&mem, f, sizeof *f);
+}
+
+static void file_fill(hxq_storage *out, file *f)
+{
+    out->read = file_read;
+    out->append = file_append;
+    out->size = file_size;
+    out->sync = file_sync;
+    out->truncate = file_truncate;
+    out->close = file_close;
+    out->ctx = f;
 }
 
 hxq_status hxq_storage_file(const char *path, uint32_t flags,
@@ -443,7 +563,6 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
 {
     hxq_mem mem;
     file *f;
-    fd_t fd;
     hxq_status s;
 
     if (!path || !*path || !out ||
@@ -456,35 +575,105 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
     f = (file *)hxq__alloc(&mem, sizeof *f);
     if (!f)
         return HXQ_E_NOMEM;
-    s = os_open(&mem, path, flags, &fd);
-    if (s == HXQ_OK && !(flags & HXQ_OPEN_NOLOCK)) {
-        s = os_lock(fd, !(flags & HXQ_OPEN_READONLY));
+    memset(f, 0, sizeof *f);
+    f->mem = mem;
+    f->readonly = (flags & HXQ_OPEN_READONLY) != 0;
+    f->locked = !(flags & HXQ_OPEN_NOLOCK);
+
+    s = names_make(&mem, path, f);
+    if (s == HXQ_OK)
+        s = os_open(f, flags, &f->fd);
+    if (s == HXQ_OK) {
+        if (f->locked)
+            s = os_lock(f->fd, !f->readonly);
+        if (s == HXQ_OK && os_size(f->fd, &f->size) != 0) {
+            if (f->locked)
+                os_unlock(f->fd);
+            s = HXQ_E_IO;
+        }
         if (s != HXQ_OK)
-            os_close(fd);
+            os_close(f->fd);
     }
     if (s != HXQ_OK) {
+        hxq__free(&mem, f->names, f->names_bytes);
         hxq__free(&mem, f, sizeof *f);
         return s;
     }
-    memset(f, 0, sizeof *f);
-    f->mem = mem;
-    f->fd = fd;
-    f->readonly = (flags & HXQ_OPEN_READONLY) != 0;
-    f->locked = !(flags & HXQ_OPEN_NOLOCK);
-    if (os_size(fd, &f->size) != 0) {
-        if (f->locked)
-            os_unlock(fd);
-        os_close(fd);
-        hxq__free(&mem, f, sizeof *f);
+    file_fill(out, f);
+    return HXQ_OK;
+}
+
+/* ---- compaction's temp file (hxq_internal.h) ------------------------------ */
+
+hxq_status hxq__file_compact_begin(const hxq_storage *st, hxq_storage *tmp)
+{
+    const file *f = (const file *)st->ctx;
+    file *t;
+    hxq_mem mem = f->mem;
+    hxq_status s;
+
+    if (f->readonly)
+        return HXQ_E_READONLY;
+    t = (file *)hxq__alloc(&mem, sizeof *t);
+    if (!t)
+        return HXQ_E_NOMEM;
+    memset(t, 0, sizeof *t);
+    t->mem = mem;
+    t->locked = f->locked;
+    s = os_open_tmp(f, &t->fd); /* truncated: a leftover is overwritten */
+    if (s == HXQ_OK && t->locked) {
+        s = os_lock(t->fd, 1);
+        if (s != HXQ_OK)
+            os_close(t->fd);
+    }
+    if (s != HXQ_OK) {
+        hxq__free(&mem, t, sizeof *t);
+        return s;
+    }
+    file_fill(tmp, t);
+    return HXQ_OK;
+}
+
+void hxq__file_compact_abort(const hxq_storage *st, hxq_storage *tmp)
+{
+    tmp->close(tmp->ctx);
+    os_remove_tmp((const file *)st->ctx);
+}
+
+hxq_status hxq__file_compact_commit(hxq_storage *st, hxq_storage *tmp,
+                                    int *switched)
+{
+    file *f = (file *)st->ctx, *t = (file *)tmp->ctx;
+    hxq_mem mem = f->mem;
+    int closed_old, r = os_replace(f, &closed_old);
+
+    *switched = 0;
+    if (r == -1)
+        return HXQ_E_IO; /* nothing changed: the caller aborts */
+    if (r == -3) {
+        *switched = -1; /* the old file is lost: the caller fails the handle */
+        f->fd = t->fd;  /* the temp's descriptor, so close has one to close */
+        f->size = t->size;
+        hxq__free(&mem, t, sizeof *t);
         return HXQ_E_IO;
     }
+    /* The name is the new file's now: take over its descriptor (and lock),
+     * and let the old file go. */
+    if (!closed_old) {
+        if (f->locked)
+            os_unlock(f->fd);
+        os_close(f->fd);
+    }
+    f->fd = t->fd;
+    f->size = t->size;
+    hxq__free(&mem, t, sizeof *t);
+    *switched = 1;
+    return r == 0 ? HXQ_OK : HXQ_E_IO;
+}
 
-    out->read = file_read;
-    out->append = file_append;
-    out->size = file_size;
-    out->sync = file_sync;
-    out->truncate = file_truncate;
-    out->close = file_close;
-    out->ctx = f;
-    return HXQ_OK;
+void hxq__file_remove_leftover(const hxq_storage *st)
+{
+    const file *f = (const file *)st->ctx;
+    if (!f->readonly && f->locked)
+        os_remove_tmp(f);
 }

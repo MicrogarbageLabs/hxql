@@ -352,7 +352,7 @@ HXTEST(file_lock_one_writer_or_many_readers)
     HXCHECK_EQ_INT(hxq_storage_file(p, 0, &a, &w2), HXQ_E_LOCKED);
     HXCHECK_EQ_INT(hxq_storage_file(p, HXQ_OPEN_CREATE, &a, &w2), HXQ_E_LOCKED);
     HXCHECK_EQ_INT(hxq_storage_file(p, HXQ_OPEN_READONLY, &a, &r1), HXQ_E_LOCKED);
-    HXCHECK_EQ_INT(c.live, 1); /* the refused opens kept nothing */
+    HXCHECK_EQ_INT(c.live, 2); /* the writer's own two: refused opens kept nothing */
 
     /* The writer can still write, and readers wait for its close. */
     HXCHECK_EQ_INT(w.append(w.ctx, "data", 4, NULL), 0);

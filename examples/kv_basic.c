@@ -1,6 +1,6 @@
 /*
- * kv_basic.c - hxql in a page: open a file, write, read, delete, iterate,
- * then reopen it read-only and see that everything survived.
+ * kv_basic.c - hxql in a page: open a file, write, read, delete, compact,
+ * then reopen it read-only, iterate, and see that everything survived.
  *
  *     make examples && build/examples/kv_basic [path]    (default: kv_basic.db)
  *
@@ -79,6 +79,17 @@ int main(int argc, char **argv)
     printf("name = %s\n", buf);
     printf("temp is %s\n", hxq_exists(db, "temp", 4) == HXQ_OK ? "there" : "gone");
     printf("%lu live keys\n", (unsigned long)hxq_count(db));
+
+    /* Overwrites and deletes leave dead records; compaction drops them. */
+    {
+        hxq_stats st;
+        if (!ok(hxq_get_stats(db, &st), "stats"))
+            goto fail;
+        printf("log %lu bytes, %lu of them live\n",
+               (unsigned long)st.log_bytes, (unsigned long)st.live_bytes);
+        if (st.log_bytes > 2 * st.live_bytes && !ok(hxq_compact(db), "compact"))
+            goto fail;
+    }
 
     /* Close syncs; every record is on disk. */
     if (!ok(hxq_close(db), "close"))

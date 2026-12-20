@@ -16,6 +16,14 @@
 #include <stdio.h>
 #include <string.h>
 
+#ifdef _WIN32
+#  include <direct.h> /* _mkdir, _rmdir */
+#else
+#  include <errno.h>
+#  include <sys/stat.h> /* mkdir */
+#  include <unistd.h>   /* rmdir */
+#endif
+
 /* ---- helpers ----------------------------------------------------------------- */
 
 static char path_buf[1024];
@@ -1238,6 +1246,305 @@ HXTEST(format_1_files_are_read_and_written_as_1)
     hxq_close(db);
     HXREQUIRE_EQ_UINT(slurp(p, img, sizeof img), n + 26);
     HXCHECK_EQ_UINT(img[8], 1);
+}
+
+/* ---- compaction ------------------------------------------------------------------ */
+
+static hxq_stats stats_of(hxq_db *db)
+{
+    hxq_stats st;
+    HXCHECK_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    return st;
+}
+
+static int file_exists(const char *p)
+{
+    FILE *f = fopen(p, "rb");
+    if (f)
+        fclose(f);
+    return f != NULL;
+}
+
+/* Overwrite and delete a lot, so most of the log is dead. */
+static void churn(hxq_db *db)
+{
+    char k[16], v[64];
+    int i, round;
+    for (round = 0; round < 5; round++)
+        for (i = 0; i < 40; i++) {
+            snprintf(k, sizeof k, "key-%d", i);
+            snprintf(v, sizeof v, "value %d of round %d", i, round);
+            HXREQUIRE_EQ_INT(put_s(db, k, v), HXQ_OK);
+        }
+    for (i = 0; i < 40; i += 3) {
+        snprintf(k, sizeof k, "key-%d", i);
+        HXREQUIRE_EQ_INT(hxq_delete(db, k, (uint32_t)strlen(k)), HXQ_OK);
+    }
+}
+
+static void check_churned(hxq_db *db)
+{
+    char k[16], v[64];
+    int i;
+    for (i = 0; i < 40; i++) {
+        snprintf(k, sizeof k, "key-%d", i);
+        snprintf(v, sizeof v, "value %d of round 4", i);
+        if (i % 3 == 0)
+            HXCHECK(get_s(db, k) == NULL);
+        else
+            HXCHECK_EQ_STR(get_s(db, k), v);
+    }
+}
+
+HXTEST(compact_a_file)
+{
+    const char *p = test_path("compact.db");
+    char tmp[1100];
+    hxq_db *db = NULL;
+    hxq_stats before, after;
+
+    snprintf(tmp, sizeof tmp, "%s.compact", p);
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_CREATE, &db), HXQ_OK);
+    churn(db);
+    before = stats_of(db);
+    HXCHECK(before.log_bytes > 3 * before.live_bytes);
+    HXCHECK_EQ_UINT(before.keys, 26);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK);
+    after = stats_of(db);
+    HXCHECK_EQ_UINT(after.live_bytes, before.live_bytes);
+    HXCHECK_EQ_UINT(after.log_bytes, before.live_bytes + 36); /* + its marker */
+    HXCHECK_EQ_UINT(file_size(p), after.log_bytes);
+    HXCHECK(!file_exists(tmp));
+    check_churned(db);
+
+    /* The handle goes on on the new file. */
+    HXCHECK_EQ_INT(put_s(db, "new", "after"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK); /* again: only "new" is added */
+    HXCHECK_EQ_UINT(stats_of(db).log_bytes, stats_of(db).live_bytes + 36);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &db), HXQ_OK);
+    check_churned(db);
+    HXCHECK_EQ_STR(get_s(db, "new"), "after");
+    HXCHECK_EQ_UINT(stats_of(db).recovered_bytes, 0);
+    hxq_close(db);
+}
+
+HXTEST(compact_ram_and_empty)
+{
+    hxq_db *db = open_ram();
+    HXREQUIRE(db != NULL);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK); /* empty: a header and a marker */
+    HXCHECK_EQ_UINT(stats_of(db).log_bytes, 32 + 36);
+    churn(db);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK);
+    HXCHECK_EQ_UINT(stats_of(db).log_bytes, stats_of(db).live_bytes + 36);
+    check_churned(db);
+    HXCHECK(strlen(iter_all(db)) > 0); /* iterable */
+    hxq_close(db);
+}
+
+HXTEST(compact_rules)
+{
+    const char *p = test_path("compactrules.db");
+    hxq_db *db = open_ram();
+    hxq_iter *it = NULL;
+    faulty f;
+    hxq_storage st, ram;
+
+    HXREQUIRE(db != NULL);
+    HXCHECK_EQ_INT(hxq_compact(NULL), HXQ_E_INVALID);
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &it), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_E_BUSY);
+    hxq_iter_close(it);
+    HXCHECK_EQ_INT(hxq_compact_to(db, NULL), HXQ_E_INVALID);
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    HXREQUIRE_EQ_INT(ram.append(ram.ctx, "x", 1, NULL), 0);
+    HXCHECK_EQ_INT(hxq_compact_to(db, &ram), HXQ_E_INVALID); /* not empty */
+    ram.close(ram.ctx);
+    hxq_close(db);
+
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_CREATE, &db), HXQ_OK);
+    hxq_close(db);
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_E_READONLY);
+    hxq_close(db);
+
+    st = faulty_storage(&f); /* a custom storage: only hxq_compact_to */
+    db = open_faulty(&f, &st);
+    HXREQUIRE(db != NULL);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_E_INVALID);
+    hxq_close(db);
+    f.inner.close(f.inner.ctx);
+}
+
+HXTEST(compact_to_a_storage_of_yours)
+{
+    faulty f;
+    hxq_storage st = faulty_storage(&f), dst;
+    hxq_db *db = open_faulty(&f, &st);
+    HXREQUIRE(db != NULL);
+    churn(db);
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &dst), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_compact_to(db, &dst), HXQ_OK);
+    HXCHECK_EQ_INT(f.closed, 1); /* the old storage went */
+    check_churned(db);
+    HXCHECK_EQ_INT(put_s(db, "k", "v"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK); /* closes dst; ASan: no leak */
+    f.inner.close(f.inner.ctx);
+}
+
+/* Fail every append, read and sync a compaction makes, in turn: each
+ * time the database is exactly as it was and keeps working. */
+HXTEST(compact_failures_change_nothing)
+{
+    long i, failed = 0;
+    int done[3] = { 0, 0, 0 };
+    for (i = 0; !(done[0] && done[1] && done[2]); i++) {
+        faulty src, dst;
+        hxq_storage s1 = faulty_storage(&src), s2 = faulty_storage(&dst);
+        hxq_db *db = open_faulty(&src, &s1);
+        hxq_stats before;
+        hxq_status r;
+        int which = (int)(i % 3);
+        long n = i / 3;
+        HXREQUIRE(db != NULL);
+        churn(db);
+        before = stats_of(db);
+        if (done[which]) { /* this kind has nothing left to fail */
+            hxq_close(db);
+            src.inner.close(src.inner.ctx);
+            dst.inner.close(dst.inner.ctx);
+            continue;
+        }
+        if (which == 0)
+            dst.fail_append = n;
+        else if (which == 1)
+            src.fail_read = src.reads + n;
+        else
+            dst.fail_sync = n;
+        r = hxq_compact_to(db, &s2);
+        if (r == HXQ_OK) {
+            HXCHECK_EQ_INT(src.closed, 1);
+            check_churned(db);
+            hxq_close(db);
+            dst.inner.close(dst.inner.ctx); /* the wrapper leaves it to us */
+            src.inner.close(src.inner.ctx);
+            done[which] = 1; /* the failure point was never reached */
+        } else {
+            failed++;
+            HXCHECK_EQ_INT(r, HXQ_E_IO);
+            HXCHECK_EQ_INT(src.closed, 0);
+            HXCHECK_EQ_UINT(stats_of(db).log_bytes, before.log_bytes);
+            HXCHECK_EQ_UINT(inner_size(&dst), 0); /* given back empty */
+            check_churned(db);
+            HXCHECK_EQ_INT(put_s(db, "still", "works"), HXQ_OK);
+            hxq_close(db);
+            dst.inner.close(dst.inner.ctx);
+            src.inner.close(src.inner.ctx);
+        }
+        HXREQUIRE(i < 100000);
+    }
+    HXCHECK(failed > 100);
+    hxtests_note("%ld compaction steps failed in turn", failed);
+
+    /* A live record that rotted since open: CORRUPT, nothing changed. */
+    {
+        faulty src;
+        hxq_storage s1 = faulty_storage(&src), dst;
+        hxq_db *db = open_faulty(&src, &s1);
+        HXREQUIRE(db != NULL);
+        put_s(db, "a", "apple");
+        src.flip_at = (long)inner_size(&src) - 1;
+        HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &dst), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_compact_to(db, &dst), HXQ_E_CORRUPT);
+        dst.close(dst.ctx);
+        src.flip_at = -1;
+        HXCHECK_EQ_STR(get_s(db, "a"), "apple");
+        hxq_close(db);
+        src.inner.close(src.inner.ctx);
+    }
+}
+
+HXTEST(compact_upgrades_format_1)
+{
+    const char *p = test_path("v1compact.db");
+    uint8_t img[256], rec[HXQ_RECORD_HEADER_SIZE];
+    size_t n;
+    hxq_db *db = NULL;
+
+    hxq__header_encode(img, 1);
+    n = HXQ_HEADER_SIZE;
+    HXREQUIRE_EQ_INT(hxq__record_encode(rec, HXQ_OP_PUT, "old", 3, "one", 3), HXQ_OK);
+    memcpy(img + n, rec, sizeof rec);
+    memcpy(img + n + 20, "oldone", 6);
+    n += 26;
+    spit(p, img, n);
+    HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
+    HXCHECK_EQ_UINT(stats_of(db).format_major, 1);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK);
+    HXCHECK_EQ_UINT(stats_of(db).format_major, 2);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE(slurp(p, img, sizeof img) > 8);
+    HXCHECK_EQ_UINT(img[8], 2);
+    HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
+    HXCHECK_EQ_STR(get_s(db, "old"), "one");
+    hxq_close(db);
+}
+
+/* The temp file cannot be made (here: a directory has its name): the
+ * compaction fails and nothing changes. */
+HXTEST(compact_without_a_temp_file)
+{
+    const char *p = test_path("notmp.db");
+    char tmp[1100];
+    hxq_db *db = NULL;
+    uint64_t size;
+
+    snprintf(tmp, sizeof tmp, "%s.compact", p);
+#ifdef _WIN32
+    HXREQUIRE(_mkdir(tmp) == 0 || file_exists(tmp));
+#else
+    HXREQUIRE(mkdir(tmp, 0777) == 0 || errno == EEXIST);
+#endif
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_CREATE, &db), HXQ_OK);
+    churn(db);
+    size = stats_of(db).log_bytes;
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_E_IO);
+    HXCHECK_EQ_UINT(stats_of(db).log_bytes, size);
+    check_churned(db);
+    HXCHECK_EQ_INT(put_s(db, "k", "v"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+#ifdef _WIN32
+    _rmdir(tmp);
+#else
+    rmdir(tmp);
+#endif
+}
+
+/* A crash mid-compaction leaves <path>.compact: a writable open deletes
+ * it; a read-only one leaves it (another process may be compacting). */
+HXTEST(a_leftover_compaction_file_is_removed)
+{
+    const char *p = test_path("leftover.db");
+    char tmp[1100];
+    hxq_db *db = NULL;
+
+    snprintf(tmp, sizeof tmp, "%s.compact", p);
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_CREATE, &db), HXQ_OK);
+    put_s(db, "k", "v");
+    hxq_close(db);
+    spit(tmp, (const uint8_t *)"half a compaction", 17);
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &db), HXQ_OK);
+    hxq_close(db);
+    HXCHECK(file_exists(tmp));
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_NOLOCK, &db), HXQ_OK);
+    hxq_close(db);
+    HXCHECK(file_exists(tmp)); /* no lock: no knowing it is a leftover */
+    HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
+    HXCHECK(!file_exists(tmp));
+    HXCHECK_EQ_STR(get_s(db, "k"), "v");
+    hxq_close(db);
 }
 
 /* ---- locking, through hxq_open ------------------------------------------------- */

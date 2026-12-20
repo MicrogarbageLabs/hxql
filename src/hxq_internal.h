@@ -157,6 +157,7 @@ typedef struct hxq_ientry
     uint64_t hash;
     uint64_t off;
     uint32_t klen;
+    uint32_t vlen; /* the record's value length: for the live-bytes total */
 } hxq_ientry;
 
 #define HXQ_INDEX_CHUNK 256 /* key bytes compared per storage read */
@@ -171,6 +172,7 @@ typedef struct hxq_index
     const void *probe;  /* the call's key bytes; NULL during a rehash */
     hxq_status err;     /* a read error inside a comparison */
     int broken;         /* an insert met a read error: rebuild the index */
+    uint64_t live_bytes; /* the live records' sizes, record headers included */
     uint8_t chunk[2][HXQ_INDEX_CHUNK];
 } hxq_index;
 
@@ -185,13 +187,14 @@ void hxq__index_free(hxq_index *ix);
 hxq_status hxq__index_find(hxq_index *ix, const void *key, uint32_t klen,
                            uint64_t *off);
 
-/* Insert key -> off, or point an existing key at off. HXQ_E_NOMEM (growth
+/* Insert key -> off (a record with a vlen-byte value), or point an
+ * existing key at off. HXQ_E_NOMEM (growth
  * failed) and a read error before anything changed leave the index as it
  * was. A read error during the insert itself (after the lookup read the
  * same keys successfully) leaves it broken: every call then returns
  * HXQ_E_IO until it is freed and rebuilt. */
 hxq_status hxq__index_put(hxq_index *ix, const void *key, uint32_t klen,
-                          uint64_t off);
+                          uint64_t off, uint32_t vlen);
 
 /* Grow until `n` keys fit, so that the next puts up to n need no memory.
  * HXQ_E_NOMEM or a read error leave the index as it was. */
@@ -201,5 +204,28 @@ hxq_status hxq__index_reserve(hxq_index *ix, size_t n);
 hxq_status hxq__index_delete(hxq_index *ix, const void *key, uint32_t klen);
 
 size_t hxq__index_count(const hxq_index *ix);
+
+/* The live records' total size: (20 + klen + vlen) summed over the keys. */
+uint64_t hxq__index_live_bytes(const hxq_index *ix);
+
+/* ---- compaction's temp file (hxq_storage_file.c) ------------------------ */
+
+/*
+ * For a file storage `st` from hxq_storage_file: begin makes <path>.compact
+ * (truncating a leftover), locked as `st` is, as the storage *tmp. commit
+ * renames it over <path> (POSIX: and syncs the directory) and makes `st`
+ * the new file, freeing *tmp's handle; *switched says whether the rename
+ * happened (then `st` is the new file even if the result is HXQ_E_IO: its
+ * directory sync failed); -1: it did not, and the old file is lost too
+ * (Windows only), so the handle must fail. abort closes *tmp and deletes
+ * the file.
+ * remove_leftover deletes a <path>.compact a crash left, if `st` is a
+ * writable, locked open (so no compaction can be running).
+ */
+hxq_status hxq__file_compact_begin(const hxq_storage *st, hxq_storage *tmp);
+hxq_status hxq__file_compact_commit(hxq_storage *st, hxq_storage *tmp,
+                                    int *switched);
+void hxq__file_compact_abort(const hxq_storage *st, hxq_storage *tmp);
+void hxq__file_remove_leftover(const hxq_storage *st);
 
 #endif /* HXQ_INTERNAL_H */

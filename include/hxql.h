@@ -194,6 +194,9 @@ typedef struct hxq_stats
 {
     uint64_t keys;            /* live keys, as hxq_count */
     uint64_t log_bytes;       /* the log's size, header included */
+    uint64_t live_bytes;      /* what the live records need, header
+                                 included: about what hxq_compact leaves
+                                 (it adds a 36-byte sync marker) */
     uint64_t recovered_bytes; /* unsynced tail dropped (or, read-only,
                                  skipped) when this handle opened */
     uint32_t format_major;    /* the file's format: 1 or 2 */
@@ -201,6 +204,40 @@ typedef struct hxq_stats
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */
 hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
+
+/* ---- compaction --------------------------------------------------------------- */
+
+/*
+ * Rewrite the log with only the live records (and a sync marker), and
+ * switch to it: the log stops growing with overwrites and deletes. Nothing
+ * happens unless you call it; hxq_get_stats' log_bytes against live_bytes
+ * tells when it is worth it. The result is format 2.0 (a 1.x file is
+ * upgraded) and synced.
+ *
+ * File databases: the new log is written to <path>.compact, synced, and
+ * renamed over <path> (POSIX: the directory is synced too), so a crash
+ * leaves either the old database or the new one, never a mix; a writable
+ * open deletes a leftover <path>.compact. RAM databases: a new buffer.
+ * A custom storage: HXQ_E_INVALID; use hxq_compact_to.
+ *
+ * Every record is CRC-checked as it is copied (HXQ_E_CORRUPT stops it).
+ * Any failure (NOMEM, I/O, CORRUPT) leaves the database exactly as it was,
+ * except: if the rename happened but the directory sync after it failed,
+ * the handle uses the new log and turns failed (HXQ_E_IO), as after any
+ * failed sync. Needs memory for a second index while it runs.
+ * HXQ_E_BUSY while an iterator is open, HXQ_E_READONLY on a read-only
+ * handle.
+ */
+hxq_status hxq_compact(hxq_db *db);
+
+/*
+ * The same, into `dst`, an empty storage of yours (HXQ_E_INVALID if it is
+ * not empty). On success the handle takes dst over (and closes it at
+ * hxq_close) and closes its old storage. On failure dst is yours, cut back
+ * to empty (if its truncate works). For custom storages: say, the other
+ * bank of a two-bank flash.
+ */
+hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
 
 /* ---- iteration ---------------------------------------------------------------- */
 

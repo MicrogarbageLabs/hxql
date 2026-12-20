@@ -1,7 +1,8 @@
 /*
  * nomem: allocation failure at every allocation hxql makes. One script uses
  * the whole API: open, puts that grow the storage and the index, overwrites,
- * deletes, get_alloc, iteration, close, and a reopen that rebuilds. It runs
+ * deletes, get_alloc, iteration, compaction, close, and a reopen that
+ * rebuilds. It runs
  * once per allocation, with that allocation failing, until a run makes no
  * failing call. Each storage (RAM, RAM with HXQ_OPEN_SYNC_WRITES, file, a
  * caller's own) is swept twice:
@@ -217,6 +218,25 @@ static void iterate(run *r, hxq_db *db, int readonly)
     hxq_iter_close(it);
 }
 
+/* Compaction: the RAM buffer or temp file, the second index, and for a
+ * custom storage the caller's new RAM storage, may each fail. */
+static void compact(run *r, hxq_db *db)
+{
+    hxq_status s;
+    if (r->w == ON_CUSTOM) {
+        hxq_storage dst;
+        s = hxq_storage_ram(&r->a, &dst);
+        if (ok_or_nomem(r, s, HXQ_OK)) {
+            s = hxq_compact_to(db, &dst);
+            if (!ok_or_nomem(r, s, HXQ_OK))
+                dst.close(dst.ctx); /* still ours */
+        }
+    } else {
+        ok_or_nomem(r, hxq_compact(db), HXQ_OK);
+    }
+    agree(r, db);
+}
+
 static void script(run *r)
 {
     hxq_db *db;
@@ -242,6 +262,7 @@ static void script(run *r)
     del(r, db, 1); /* gone already */
     get_alloc_all(r, db);
     iterate(r, db, 0);
+    compact(r, db);
     ok_or_nomem(r, hxq_sync(db), HXQ_OK); /* a RAM marker may not fit */
     agree(r, db);
     ok_or_nomem(r, hxq_close(db), HXQ_OK); /* gone either way */

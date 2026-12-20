@@ -222,5 +222,11 @@ A sync marker right after the header, at offset 32 (`0x20`), 36 bytes:
 ## Not in the format
 
 The index (key hash to record offset) lives only in memory. hxql rebuilds
-it on every open by scanning the records. There is no compaction yet, so
-the stream grows with every write, including overwrites and deletes.
+it on every open by scanning the records.
+
+Compaction (`hxq_compact`) is not a format operation either: it writes a
+new 2.0 stream with only the live records, in their old order, ending in
+a sync marker, and replaces the old stream with it. A file database does
+that by writing `<path>.compact` and renaming it over `<path>`, so a crash
+leaves one stream or the other; a leftover `<path>.compact` is not part of
+the database, and hxql deletes it on a writable open.

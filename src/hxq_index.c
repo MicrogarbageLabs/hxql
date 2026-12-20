@@ -224,6 +224,7 @@ static hxq_status ix_lookup(hxq_index *ix, const void *key, uint32_t klen,
     e->hash = ix->hash(key, klen);
     e->off = 0;
     e->klen = klen;
+    e->vlen = 0;
     ix->probe = key;
     ix->err = HXQ_OK;
     *found = (hxq_ientry *)hxds_avlhash_get(&ix->h, e);
@@ -245,8 +246,10 @@ hxq_status hxq__index_find(hxq_index *ix, const void *key, uint32_t klen,
     return HXQ_OK;
 }
 
+#define REC_SIZE(e) ((uint64_t)HXQ_RECORD_HEADER_SIZE + (e)->klen + (e)->vlen)
+
 hxq_status hxq__index_put(hxq_index *ix, const void *key, uint32_t klen,
-                          uint64_t off)
+                          uint64_t off, uint32_t vlen)
 {
     hxq_ientry e, *p;
     hxq_status st = ix_lookup(ix, key, klen, &e, &p);
@@ -256,7 +259,11 @@ hxq_status hxq__index_put(hxq_index *ix, const void *key, uint32_t klen,
         return st;
     if (p)
     {
-        p->off = off; /* the key's newer record; hash and klen unchanged */
+        /* the key's newer record; hash and klen unchanged */
+        ix->live_bytes -= REC_SIZE(p);
+        p->off = off;
+        p->vlen = vlen;
+        ix->live_bytes += REC_SIZE(p);
         return HXQ_OK;
     }
     if (hxds_avlhash_full(&ix->h))
@@ -267,6 +274,7 @@ hxq_status hxq__index_put(hxq_index *ix, const void *key, uint32_t klen,
     }
 
     e.off = off;
+    e.vlen = vlen;
     ix->probe = key;
     ix->err = HXQ_OK;
     ok = hxds_avlhash_insert(&ix->h, &e);
@@ -276,12 +284,13 @@ hxq_status hxq__index_put(hxq_index *ix, const void *key, uint32_t klen,
         ix->broken = 1;
         return ix->err != HXQ_OK ? ix->err : HXQ_E_CORRUPT;
     }
+    ix->live_bytes += REC_SIZE(&e);
     return HXQ_OK;
 }
 
 hxq_status hxq__index_delete(hxq_index *ix, const void *key, uint32_t klen)
 {
-    hxq_ientry e;
+    hxq_ientry e, gone;
     int removed;
 
     if (ix->broken)
@@ -291,17 +300,26 @@ hxq_status hxq__index_delete(hxq_index *ix, const void *key, uint32_t klen)
     e.hash = ix->hash(key, klen);
     e.off = 0;
     e.klen = klen;
+    e.vlen = 0;
     ix->probe = key;
     ix->err = HXQ_OK;
-    removed = hxds_avlhash_remove(&ix->h, &e, NULL);
+    removed = hxds_avlhash_remove(&ix->h, &e, &gone);
     ix->probe = NULL;
     /* a removal only happens on an exact match, read without error */
     if (removed)
+    {
+        ix->live_bytes -= REC_SIZE(&gone);
         return HXQ_OK;
+    }
     return ix->err != HXQ_OK ? ix->err : HXQ_NOT_FOUND;
 }
 
 size_t hxq__index_count(const hxq_index *ix)
 {
     return ix ? hxds_avlhash_count(&ix->h) : 0;
+}
+
+uint64_t hxq__index_live_bytes(const hxq_index *ix)
+{
+    return ix ? ix->live_bytes : 0;
 }

@@ -6,14 +6,14 @@ source files of [hxds](../hxds) (its avlhash, compiled in), no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** Phase 1 is complete: open (with a checked rebuild of the log),
-put, get, get_alloc, delete, exists, count, iteration, sync and close, on
-the RAM or file storage adapters (POSIX and Win32) or your own, with every
-allocation failed in turn by the tests. Phase 2 is under way: milestones
-8-10 (format 2.0 with sync markers, crash recovery, file locking) are
-done; compaction comes next. The plan and API are in
-[docs/PLAN.md](docs/PLAN.md); the on-disk format is specified in
-[docs/FORMAT.md](docs/FORMAT.md).
+**Status:** Phases 1 and 2 are complete: open (with a checked rebuild of
+the log), put, get, get_alloc, delete, exists, count, iteration, sync,
+stats, compaction and close, on the RAM or file storage adapters (POSIX
+and Win32) or your own; format 2.0 with sync markers, crash recovery, and
+file locking. The tests fail every allocation in turn, simulate thousands
+of power cuts, and run on Linux and (cross-compiled) under wine. The plan
+and API are in [docs/PLAN.md](docs/PLAN.md); the on-disk format is
+specified in [docs/FORMAT.md](docs/FORMAT.md).
 
 ```c
 #include <stdio.h>
@@ -58,8 +58,12 @@ one.
   refused with `HXQ_E_CORRUPT`, and the file is left untouched.
 * **Iterators freeze the store.** While one is open, writes and
   `hxq_close` return `HXQ_E_BUSY`; reads still work.
-* **The log only grows.** Overwrites and deletes add records; there is no
-  compaction yet (Phase 2). The index is rebuilt in memory on every open.
+* **Compact when it pays.** Overwrites and deletes add records, so the log
+  grows. `hxq_get_stats` gives the log's size and what the live records
+  need; `hxq_compact` rewrites the log with only those (a temp file renamed
+  over the database, so a crash leaves one or the other), and
+  `hxq_compact_to` does it into a storage of yours. Nothing compacts
+  behind your back. The index is rebuilt in memory on every open.
 * **One writer, or many readers.** A file is locked while open: a second
   writer, or a writer while readers have it, gets `HXQ_E_LOCKED`, in this
   process or another (on Linux and Windows; elsewhere on POSIX, only other

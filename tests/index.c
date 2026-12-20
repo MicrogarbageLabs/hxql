@@ -76,7 +76,7 @@ static hxq_status log_put(hxq_index *ix, fake_log *l, const char *key,
     uint64_t o = log_add(l, key, klen);
     if (off)
         *off = o;
-    return hxq__index_put(ix, key, klen, o);
+    return hxq__index_put(ix, key, klen, o, 0);
 }
 
 static uint64_t hash_zero(const void *key, uint32_t klen)
@@ -137,7 +137,7 @@ HXTEST(put_find_delete)
 
     HXCHECK_EQ_INT(hxq__index_find(&ix, NULL, 1, &off), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq__index_find(&ix, "x", 0, &off), HXQ_E_INVALID);
-    HXCHECK_EQ_INT(hxq__index_put(&ix, "x", 0, 0), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__index_put(&ix, "x", 0, 0, 0), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq__index_delete(&ix, NULL, 1), HXQ_E_INVALID);
 
     HXCHECK_EQ_INT(hxq__index_delete(&ix, "alpha", 5), HXQ_OK);
@@ -328,7 +328,7 @@ HXTEST(growth_allocation_failure_keeps_index)
             HXREQUIRE_EQ_UINT(off, offs[i]);
         }
         /* an existing key still updates without growing */
-        HXCHECK_EQ_INT(hxq__index_put(&ix, "key-00003", 9, offs[3]), HXQ_OK);
+        HXCHECK_EQ_INT(hxq__index_put(&ix, "key-00003", 9, offs[3], 0), HXQ_OK);
 
         c.fail_after = -1; /* memory again: the same put works */
         key_name(k, sizeof k, 8);
@@ -393,7 +393,7 @@ HXTEST(read_error_during_growth_keeps_index)
     HXREQUIRE_EQ_INT(hxq__index_find(&ix, k, 9, NULL), HXQ_NOT_FOUND);
     /* the put's lookup reads as many as that find; fail in the rehash */
     l->fail_after = l->reads + (l->reads - before) + 1;
-    HXCHECK_EQ_INT(hxq__index_put(&ix, k, 9, l->size - 9), HXQ_E_IO);
+    HXCHECK_EQ_INT(hxq__index_put(&ix, k, 9, l->size - 9, 0), HXQ_E_IO);
     l->fail_after = -1;
     HXCHECK_EQ_INT(c.live, 2);
     HXCHECK_EQ_INT((int)hxq__index_count(&ix), 8);
@@ -404,7 +404,7 @@ HXTEST(read_error_during_growth_keeps_index)
         HXREQUIRE_EQ_INT(hxq__index_find(&ix, k, 9, &off), HXQ_OK);
     }
     key_name(k, sizeof k, 8);
-    HXCHECK_EQ_INT(hxq__index_put(&ix, k, 9, l->size - 9), HXQ_OK);
+    HXCHECK_EQ_INT(hxq__index_put(&ix, k, 9, l->size - 9, 0), HXQ_OK);
     HXCHECK_EQ_INT((int)hxq__index_count(&ix), 9);
     hxq__index_free(&ix);
     HXCHECK_EQ_INT(c.live, 0);
@@ -434,10 +434,10 @@ HXTEST(read_error_during_insert_breaks_index)
     HXREQUIRE_EQ_INT(hxq__index_find(&ix, k, 9, NULL), HXQ_NOT_FOUND);
     HXREQUIRE(l->reads > before);
     l->fail_after = l->reads + (l->reads - before); /* the insert's first read */
-    HXCHECK_EQ_INT(hxq__index_put(&ix, k, 9, l->size - 9), HXQ_E_IO);
+    HXCHECK_EQ_INT(hxq__index_put(&ix, k, 9, l->size - 9, 0), HXQ_E_IO);
     l->fail_after = -1;
     HXCHECK_EQ_INT(hxq__index_find(&ix, "key-00001", 9, NULL), HXQ_E_IO);
-    HXCHECK_EQ_INT(hxq__index_put(&ix, "key-00001", 9, 0), HXQ_E_IO);
+    HXCHECK_EQ_INT(hxq__index_put(&ix, "key-00001", 9, 0, 0), HXQ_E_IO);
     HXCHECK_EQ_INT(hxq__index_delete(&ix, "key-00001", 9), HXQ_E_IO);
     hxq__index_free(&ix);
     HXCHECK_EQ_INT(c.live, 0);
