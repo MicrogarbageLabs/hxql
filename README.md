@@ -1,19 +1,22 @@
 # hxql
 
 An embeddable key-value store in pure C99: an append-only log on a pluggable
-storage adapter, with an in-memory hash index. No dependencies, no global
+storage adapter, with an in-memory hash index. No dependencies beyond two
+source files of [hxds](../hxds) (its avlhash, compiled in), no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
 **Status:** Phase 1, milestone 2 of 7. Status codes, options, the allocator
-hooks and the on-disk format (encode/decode, CRC32C) exist; storage, the
-index and the store itself do not yet. The plan, API and
+hooks, the on-disk format (encode/decode, CRC32C) and the key index (on hxds'
+avlhash) exist; storage and the store itself do not yet. The plan, API and
 on-disk format are in [docs/PLAN.md](docs/PLAN.md).
 
 ## Using it
 
 Nothing in the Makefile is needed: add `include/` to your include path and
-compile `src/*.c`.
+compile `src/*.c`, plus `src/hxds_avlhash.c` and `src/hxds_avl_core.c` from
+hxds (a sibling checkout at `../hxds`, or `HXDS=path`) with
+`-I../hxds/include -I../hxds/src`.
 
 ## Building and testing
 
