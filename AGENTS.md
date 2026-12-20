@@ -7,8 +7,10 @@ its milestones in order, one commit each.
 ## Rules
 
 - C99, no compiler extensions, no third-party dependencies (hxds, a sibling
-  hx* library at `HXDS ?= ../hxds`, provides the index's avlhash; its two
-  sources are compiled in). The library
+  hx* library at `HXDS ?= ../hxds`, provides the key index's avlhash and
+  the documents' indexes' `hxds_tree`, which needs its lower/upper-bound
+  seeks and `hxds_tree_grow` (hxds 4db4e7d or later); the three sources
+  are compiled in). The library
   builds clean with `-Wall -Wextra -Wshadow -Wpedantic`.
 - Every allocation goes through `hxq__alloc` / `hxq__realloc` /
   `hxq__free` (`src/hxq_internal.h`), never `malloc` directly. Every byte of

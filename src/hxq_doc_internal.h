@@ -174,7 +174,7 @@ int hxq__cbor_cmp(const uint8_t *a, size_t an, const uint8_t *b, size_t bn);
  * entry is a 16-byte key that preserves the order of values (as order by
  * orders them, missing first; equal values have equal keys, but unequal
  * values may share one) and the document's record offset. Kept in memory
- * in a chunked sorted array, built when first needed.
+ * in hxds' AVL tree, built when first needed.
  */
 #define HXQ_IKEY 16
 #define HXQ_MAX_INDEXES 32 /* per collection */
@@ -183,7 +183,7 @@ typedef struct hxq__dix hxq__dix;
 
 typedef struct hxq__ixpos
 {
-    uint32_t c, i; /* chunk, entry */
+    uint32_t node; /* a tree cursor; HXDS_TREE_NIL: the end */
 } hxq__ixpos;
 
 /* The key of a value (item: one CBOR item, or NULL for missing). */
@@ -195,8 +195,8 @@ hxq_status hxq__ikey_doc(const uint8_t *doc, size_t n, const hxq_path *path,
 /* The first entry whose key is >= k (upper: > k); the end if none. */
 hxq__ixpos hxq__dix_lower(const hxq__dix *x, const uint8_t k[HXQ_IKEY]);
 hxq__ixpos hxq__dix_upper(const hxq__dix *x, const uint8_t k[HXQ_IKEY]);
-/* The entry at pos: its key (NULL at the end) and *off. */
-const uint8_t *hxq__dix_at(const hxq__dix *x, hxq__ixpos pos, uint64_t *off);
+/* The entry at pos: its key into k, and *off; 0 at the end. */
+int hxq__dix_at(const hxq__dix *x, hxq__ixpos pos, uint8_t k[HXQ_IKEY], uint64_t *off);
 void hxq__dix_next(const hxq__dix *x, hxq__ixpos *pos);
 /* Step back; 0 (pos unchanged) at the first entry. */
 int hxq__dix_prev(const hxq__dix *x, hxq__ixpos *pos);

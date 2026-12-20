@@ -14,7 +14,8 @@
 #   make test-win   every suite for Windows (MinGW-w64, no sanitizers), run alone under
 #                   wine from Linux; on Windows under MSYS2: make test-win WIN_CC=gcc WINE=
 #
-# The index is hxds' avlhash (HXDS=../hxds): its two sources are compiled in.
+# The key index is hxds' avlhash and the documents' indexes its hxds_tree
+# (HXDS=../hxds, with hxds_tree's seeks and growth): their sources are compiled in.
 
 CC     ?= cc
 CFLAGS ?= -O2
@@ -33,7 +34,7 @@ ifeq ($(DOCS),1)
 CORE   += $(DOCS_SRC)
 WARN   += -DHXQ_ENABLE_DOCS
 endif
-HXDS_NAMES := hxds_avlhash hxds_avl_core
+HXDS_NAMES := hxds_avlhash hxds_avl_core hxds_tree
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 HXCI   ?= ../hxci
 TINC   := $(INC) -Isrc -I$(HXCI)/include

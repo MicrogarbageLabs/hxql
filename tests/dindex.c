@@ -421,7 +421,7 @@ HXTEST(colliding_keys_keep_their_order)
     hxq_close(db2);
 }
 
-/* A large collection: big groups, splits and merges of the chunks, and an
+/* A large collection: big groups, the pool growing, nodes freed and reused, and an
  * ordered limit that needs only the start of the index. */
 HXTEST(large_collections, .timeout_ms = 120000)
 {
@@ -450,7 +450,7 @@ HXTEST(large_collections, .timeout_ms = 120000)
         if (i == 5000) /* built half-way: kept up to date after */
             HXCHECK_EQ_STR(ql(d[1], "big", "v = 1 and s = \"q\"", NULL), "");
     }
-    /* deletes and rewrites, so chunks empty and refill */
+    /* deletes and rewrites, so nodes are freed and reused */
     for (i = 0; i < 10000; i += 3) {
         char id[16];
         snprintf(id, sizeof id, "%05d", i);
@@ -589,7 +589,7 @@ static int script(long fail, int once, int record)
     STEP(hxq_doc_put_json(d, "c", "d007", 4, "{\"a\":5,\"n\":{\"x\":\"z\"}}", 21, NULL));
     STEP(hxq_doc_delete(d, "c", "d008", 4));
     STEP(hxq_doc_insert_json(d, "c", "{\"a\":4}", 7, NULL, NULL));
-    for (i = 0; i < 70; i++) { /* enough to split chunks */
+    for (i = 0; i < 120; i++) { /* past 256 entries: the pool grows during writes */
         char id[16];
         snprintf(id, sizeof id, "e%03d", i);
         STEP(hxq_doc_put_json(d, "c", id, 4, "{\"a\":3,\"n\":{\"x\":\"b\"}}", 21, NULL));

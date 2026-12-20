@@ -224,7 +224,8 @@ top-level `and`s on an indexed path, chosen in this order:
 `!=`, `exists`, `not` and conditions under an `or` do not use an index.
 Each document read is checked against the whole filter.
 
-An index lives in memory, 24 to 48 bytes a document. It is built from the
+An index lives in memory, in an AVL tree (hxds' `hxds_tree`): 40 to 80
+bytes a document, as its pool doubles when it fills. It is built from the
 collection's documents the first time a query wants it (so that query may
 be slow, or `HXQ_E_NOMEM`), kept up to date by every write through the
 docs handle, and built again after `hxq_docs_compact`.

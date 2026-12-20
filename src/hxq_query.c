@@ -112,6 +112,7 @@ struct hxq_cursor
     uint32_t nr, cr;
     int rev;             /* walking the ranges backwards (order by desc) */
     struct ipos at;
+    uint8_t peek[HXQ_IKEY]; /* the key ix_peek last saw */
     const char *name;
     uint32_t nlen;
     hxq_buf val;         /* the candidate or result document */
@@ -973,7 +974,7 @@ static const uint8_t *ix_peek(hxq_cursor *c, uint64_t *off)
             }
             c->at.in_range = 1;
         }
-        k = c->at.exhausted ? NULL : hxq__dix_at(c->ix, c->at.p, off);
+        k = !c->at.exhausted && hxq__dix_at(c->ix, c->at.p, c->peek, off) ? c->peek : NULL;
         if (k && (c->rev ? key_cmp(k, r->lo) >= 0 : key_cmp(k, r->hi) <= 0))
             return k;
         c->at.ri++;
