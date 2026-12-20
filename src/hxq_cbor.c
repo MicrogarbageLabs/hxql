@@ -127,6 +127,11 @@ static void put_head(hxq_buf *b, uint8_t major, uint64_t arg)
     hxq__buf_put(b, h, 1 + k);
 }
 
+void hxq__cbor_put_head(hxq_buf *b, uint8_t major, uint64_t arg)
+{
+    put_head(b, major, arg);
+}
+
 /* ---- floats ------------------------------------------------------------------ */
 
 static uint64_t dbits(double d)

@@ -955,8 +955,10 @@ static const char *const paths[NPATH] = { "a", "b", "n.x", "c" };
 typedef struct mdoc
 {
     uint8_t id[8];
-    uint32_t idlen;
-    int f[NPATH]; /* pool index, or -1 */
+    uint32_t idlen; /* 0: replaced by a later document with its id */
+    int f[NPATH];   /* pool index, or -1 */
+    int nkind;      /* n: none, a map with x, a map without, a number */
+    int dead;       /* deleted */
 } mdoc;
 
 static mdoc model[NDOC];
@@ -970,61 +972,88 @@ static uint32_t rnd(void)
     return rng;
 }
 
-static void make_docs(hxq_docs *d)
+/* New random fields for document i. */
+static void fill_doc(int i)
+{
+    mdoc *m = &model[i];
+    int k;
+    for (k = 0; k < NPATH; k++)
+        m->f[k] = -1;
+    m->nkind = (int)(rnd() % 4);
+    if (rnd() % 5)
+        m->f[0] = (int)(rnd() % NPOOL);
+    if (rnd() % 5)
+        m->f[1] = (int)(rnd() % NPOOL);
+    if (m->nkind == 1)
+        m->f[2] = (int)(rnd() % NPOOL);
+}
+
+/* Document i, as CBOR (deliberately not canonical: wide heads). */
+static void encode_doc(int i, wbuf *w)
+{
+    const mdoc *m = &model[i];
+    int nkeys = (m->f[0] >= 0) + (m->f[1] >= 0) + (m->nkind != 0);
+    w->n = 0;
+    w_head(w, 5, (uint64_t)nkeys);
+    if (m->nkind) { /* written first: the store sorts the keys */
+        w_text(w, "n");
+        if (m->nkind == 1) {
+            w_head(w, 5, 2);
+            w_text(w, "x");
+            w_value(w, m->f[2]);
+            w_text(w, "y");
+            w_value(w, 0);
+        } else if (m->nkind == 2) {
+            w_head(w, 5, 1);
+            w_text(w, "z");
+            w_value(w, 1);
+        } else {
+            w_value(w, 8);
+        }
+    }
+    if (m->f[1] >= 0) {
+        w_text(w, "b");
+        w_value(w, m->f[1]);
+    }
+    if (m->f[0] >= 0) {
+        w_text(w, "a");
+        w_value(w, m->f[0]);
+    }
+}
+
+static void write_doc(hxq_docs *d, int i)
+{
+    wbuf w;
+    encode_doc(i, &w);
+    HXREQUIRE_EQ_INT(hxq_doc_put(d, "r", model[i].id, model[i].idlen, w.b, w.n), HXQ_OK);
+}
+
+/* NDOC random documents, into each of d[0..nd). */
+static void make_docs_in(hxq_docs **d, int nd)
 {
     int i, k;
     for (i = 0; i < NDOC; i++) {
         mdoc *m = &model[i];
-        wbuf w;
-        int nkeys = 0, nkind = (int)(rnd() % 4); /* n: none, map, map without x, a number */
         if (i % 3 == 0) {
             hxq_doc_id((uint64_t)(i + 1) * 7919, m->id);
             m->idlen = 8;
         } else {
             m->idlen = (uint32_t)snprintf((char *)m->id, sizeof m->id, "k%d", (int)(rnd() % 100000));
         }
-        for (k = 0; k < NPATH; k++)
-            m->f[k] = -1;
-        if (rnd() % 5)
-            m->f[0] = (int)(rnd() % NPOOL), nkeys++;
-        if (rnd() % 5)
-            m->f[1] = (int)(rnd() % NPOOL), nkeys++;
-        if (nkind)
-            nkeys++;
-        if (nkind == 1)
-            m->f[2] = (int)(rnd() % NPOOL);
-        w.n = 0;
-        w_head(&w, 5, (uint64_t)nkeys);
-        if (nkind) { /* written first: the store sorts the keys */
-            w_text(&w, "n");
-            if (nkind == 1) {
-                w_head(&w, 5, 2);
-                w_text(&w, "x");
-                w_value(&w, m->f[2]);
-                w_text(&w, "y");
-                w_value(&w, 0);
-            } else if (nkind == 2) {
-                w_head(&w, 5, 1);
-                w_text(&w, "z");
-                w_value(&w, 1);
-            } else {
-                w_value(&w, 8);
-            }
-        }
-        if (m->f[1] >= 0) {
-            w_text(&w, "b");
-            w_value(&w, m->f[1]);
-        }
-        if (m->f[0] >= 0) {
-            w_text(&w, "a");
-            w_value(&w, m->f[0]);
-        }
+        m->dead = 0;
+        fill_doc(i);
         /* an id seen twice replaces the document */
         for (k = 0; k < i; k++)
             if (model[k].idlen == m->idlen && memcmp(model[k].id, m->id, m->idlen) == 0)
                 model[k].idlen = 0;
-        HXREQUIRE_EQ_INT(hxq_doc_put(d, "r", m->id, m->idlen, w.b, w.n), HXQ_OK);
+        for (k = 0; k < nd; k++)
+            write_doc(d[k], i);
     }
+}
+
+static void make_docs(hxq_docs *d)
+{
+    make_docs_in(&d, 1);
 }
 
 /* The model's filter tree. */
@@ -1254,7 +1283,7 @@ static void m_set(int m, int negate, char *out, size_t cap)
     size_t n = 0, i, at = 0;
     int k;
     for (k = 0; k < NDOC; k++)
-        if (model[k].idlen && (m < 0 || m_eval(m, &model[k]) != negate))
+        if (model[k].idlen && !model[k].dead && (m < 0 || m_eval(m, &model[k]) != negate))
             show_id(model[k].id, model[k].idlen, ids[n++], 24);
     qsort(ids, n, 24, show_cmp);
     out[0] = 0;
@@ -1329,7 +1358,7 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
                 size_t n = 0, from, to;
                 int k;
                 for (k = 0; k < NDOC; k++)
-                    if (model[k].idlen && m_eval(m, &model[k]))
+                    if (model[k].idlen && !model[k].dead && m_eval(m, &model[k]))
                         l[n++] = &model[k];
                 qsort(l, n, sizeof *l, m_order);
                 from = offset < n ? (size_t)offset : n;
@@ -1397,6 +1426,193 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
     }
     hxtests_note("%d filters checked, %d of them selecting something; %d parsed from text",
                  checked, nonempty, parsed);
+}
+
+/* ---- indexes: the same results ----------------------------------------------------------- */
+
+/*
+ * Two databases with the same documents, one with indexes on a, b and
+ * n.x: every random query (written in the QL, run on both) gives the
+ * same results, and the model's. Documents are rewritten and deleted as
+ * it goes, so the indexes are kept up to date; the indexed handle is
+ * reopened and compacted now and then, so they are built again.
+ */
+HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
+{
+    static char text[16384], want[8200], got[8200], plain[8200];
+    int round, t, i, used = 0, grouped = 0, queries = 0, writes = 0;
+    for (round = 0; round < 3; round++) {
+        hxq_db *db1 = open_ram(), *db2 = open_ram();
+        hxq_docs *d[2];
+        d[0] = docs_of(db1);
+        d[1] = docs_of(db2);
+        rng = 0x51ED270Bu ^ (uint32_t)round * 104729u;
+        if (round != 1) /* declared before the documents, or after */
+            for (i = 0; i < 3; i++)
+                HXREQUIRE_EQ_INT(hxq_index_create(d[1], "r", paths[i]), HXQ_OK);
+        make_docs_in(d, 2);
+        if (round == 1)
+            for (i = 0; i < 3; i++)
+                HXREQUIRE_EQ_INT(hxq_index_create(d[1], "r", paths[i]), HXQ_OK);
+        for (t = 0; t < 600; t++) {
+            hxq_query *q1, *q2 = NULL;
+            hxq_qn f;
+            hxq_cursor *cur;
+            const char *ixp;
+            size_t at = 0, err = 0;
+            const char *msg = NULL;
+            int m, mode, has_limit = 0, nord_here;
+            uint64_t limit = 0, offset = 0;
+
+            if (t % 20 == 19) { /* writes: rewrite, delete, bring back */
+                for (i = 0; i < 8; i++) {
+                    int k = (int)(rnd() % NDOC), j;
+                    if (!model[k].idlen)
+                        continue;
+                    if (!model[k].dead && rnd() % 3 == 0) {
+                        model[k].dead = 1;
+                        for (j = 0; j < 2; j++)
+                            HXREQUIRE_EQ_INT(hxq_doc_delete(d[j], "r", model[k].id,
+                                                            model[k].idlen), HXQ_OK);
+                    } else {
+                        model[k].dead = 0;
+                        fill_doc(k);
+                        for (j = 0; j < 2; j++)
+                            write_doc(d[j], k);
+                    }
+                    writes++;
+                }
+            }
+            if (t % 150 == 149) { /* indexes built again from the store */
+                HXREQUIRE_EQ_INT(hxq_docs_close(d[1]), HXQ_OK);
+                d[1] = docs_of(db2);
+            }
+            if (t % 200 == 99)
+                HXREQUIRE_EQ_INT(hxq_docs_compact(d[1]), HXQ_OK);
+
+            q1 = nq(d[0]);
+            nmn = 0;
+            nbind = 0;
+            f = gen_filter(q1, 3, &m);
+            HXREQUIRE(f >= 0);
+            HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+            /* more conditions an index can use */
+            if (rnd() % 2) {
+                int p = (int)(rnd() % 3), v = (int)(rnd() % NOPERAND), op = (int)(rnd() % 6);
+                mnode *x = &mn[nmn];
+                memset(x, 0, sizeof *x);
+                memset(param_of[nmn], 0, sizeof param_of[nmn]);
+                x->kind = M_CMP;
+                x->path = p;
+                x->op = op == HXQ_NE ? HXQ_EQ : op;
+                x->v[0] = v;
+                mn[nmn + 1].kind = M_AND;
+                mn[nmn + 1].nk = 2;
+                mn[nmn + 1].kid[0] = m;
+                mn[nmn + 1].kid[1] = nmn;
+                memset(param_of[nmn + 1], 0, sizeof param_of[nmn + 1]);
+                f = hxq_q_and(q1, f, hxq_q_cmp(q1, paths[p], (hxq_op)x->op, pv_value(v)));
+                HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+                m = nmn + 1;
+                nmn += 2;
+            }
+            for (i = 1; i <= nbind; i++)
+                HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+            at = 0;
+            render(m, text, sizeof text, &at);
+            nord = (int)(rnd() % 3);
+            for (i = 0; i < nord; i++) {
+                ord_path[i] = (int)(rnd() % NPATH);
+                ord_desc[i] = (int)(rnd() % 2);
+                HXREQUIRE_EQ_INT(hxq_query_order(q1, paths[ord_path[i]], ord_desc[i]), HXQ_OK);
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s%s%s",
+                                       i ? ", " : " order by ", paths[ord_path[i]],
+                                       ord_desc[i] ? " desc" : "");
+            }
+            if (rnd() % 2) {
+                has_limit = 1;
+                limit = rnd() % 15;
+                HXREQUIRE_EQ_INT(hxq_query_limit(q1, limit), HXQ_OK);
+                at += (size_t)snprintf(text + at, sizeof text - at, " limit %d", (int)limit);
+            }
+            if (rnd() % 3 == 0) {
+                offset = rnd() % 15;
+                HXREQUIRE_EQ_INT(hxq_query_offset(q1, offset), HXQ_OK);
+                at += (size_t)snprintf(text + at, sizeof text - at, " offset %d", (int)offset);
+            }
+            nord_here = nord;
+            HXREQUIRE_EQ_INT(hxq_query_parse(d[1], text, at, &q2, &err, &msg), HXQ_OK);
+            for (i = 1; i <= nbind; i++)
+                HXREQUIRE_EQ_INT(hxq_query_bind(q2, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+
+            HXREQUIRE_EQ_INT(hxq_query_open(d[1], "r", q2, &cur), HXQ_OK);
+            ixp = hxq__cursor_plan(cur, &mode, NULL);
+            used += ixp != NULL;
+            grouped += mode == 2;
+            hxq_cursor_close(cur);
+
+            snprintf(plain, sizeof plain, "%s", run(d[0], "r", q1, nord_here == 0));
+            snprintf(got, sizeof got, "%s", run(d[1], "r", q2, nord_here == 0));
+            if (nord_here || (!has_limit && !offset)) {
+                HXCHECK_EQ_STR(got, plain);
+            } else { /* in no order, limit and offset may take other ones */
+                size_t n1 = 0, n2 = 0, k;
+                char all[8000];
+                for (k = 0; plain[k]; k++)
+                    n1 += plain[k] == ',';
+                for (k = 0; got[k]; k++)
+                    n2 += got[k] == ',';
+                HXCHECK_EQ_UINT(n1 + (plain[0] != 0), n2 + (got[0] != 0));
+                m_set(m, 0, all, sizeof all);
+                snprintf(want, sizeof want, ",%s,", all);
+                {
+                    char *tok = got, *end;
+                    while (*tok && (end = strchr(tok, ',')) != NULL) {
+                        char needle[48];
+                        *end = 0;
+                        snprintf(needle, sizeof needle, ",%.40s,", tok);
+                        HXCHECK(strstr(want, needle) != NULL);
+                        tok = end + 1;
+                    }
+                    if (*tok) {
+                        char needle[48];
+                        snprintf(needle, sizeof needle, ",%.40s,", tok);
+                        HXCHECK(strstr(want, needle) != NULL);
+                    }
+                }
+            }
+            if (!has_limit && !offset) { /* and the model agrees */
+                if (nord_here) {
+                    const mdoc *l[NDOC];
+                    size_t n = 0;
+                    int k;
+                    for (k = 0; k < NDOC; k++)
+                        if (model[k].idlen && !model[k].dead && m_eval(m, &model[k]))
+                            l[n++] = &model[k];
+                    qsort(l, n, sizeof *l, m_order);
+                    show_list(l, n, want, sizeof want);
+                } else {
+                    m_set(m, 0, want, sizeof want);
+                }
+                HXCHECK_EQ_STR(got, want);
+            }
+            if (strcmp(got, plain) != 0 && (nord_here || (!has_limit && !offset))) {
+                hxtests_note("query: %s", text);
+                break;
+            }
+            queries++;
+            HXCHECK_EQ_INT(hxq_query_free(q1), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_query_free(q2), HXQ_OK);
+        }
+        HXCHECK_EQ_INT(hxq_docs_close(d[0]), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_docs_close(d[1]), HXQ_OK);
+        hxq_close(db1);
+        hxq_close(db2);
+    }
+    hxtests_note("%d queries (%d through an index, %d of them in its order), %d writes",
+                 queries, used, grouped, writes);
+    HXCHECK(used > queries / 4);
+    HXCHECK(grouped > queries / 20);
 }
 
 /* ---- allocation failure ------------------------------------------------------------------------ */

@@ -1215,3 +1215,44 @@ void hxq__db_limits(const hxq_db *db, uint32_t *max_key, uint32_t *max_value)
     *max_key = db->opt.max_key_len;
     *max_value = db->opt.max_value_len;
 }
+
+hxq_status hxq__db_offset(hxq_db *db, const void *key, uint32_t klen, uint64_t *off)
+{
+    return hxq__index_find(db->ix, key, klen, off);
+}
+
+hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
+                           void *val, uint32_t cap, uint32_t *vlen)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    uint64_t kat = off + HXQ_RECORD_HEADER_SIZE;
+    uint32_t crc;
+    hxq_status s;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (off < HXQ_HEADER_SIZE || off >= db->end)
+        return HXQ_E_CORRUPT;
+    s = read_header(db, off, hdr, &r);
+    if (s != HXQ_OK)
+        return s;
+    if (r.op != HXQ_OP_PUT)
+        return HXQ_E_CORRUPT;
+    *vlen = r.vlen;
+    if (r.vlen > cap || (r.vlen && !val))
+        return HXQ_E_TOO_LARGE;
+    crc = hxq__crc32c(0, hdr, 16);
+    s = crc_span(db, kat, r.klen, key, &crc);
+    if (s == HXQ_OK && r.vlen)
+        s = crc_span(db, kat + r.klen, r.vlen, (uint8_t *)val, &crc);
+    if (s == HXQ_OK && crc != r.crc)
+        s = HXQ_E_CORRUPT;
+    if (s == HXQ_OK)
+        *klen = r.klen;
+    return s;
+}
+
+uint64_t hxq__iter_offset(const hxq_iter *it)
+{
+    return it->cur;
+}

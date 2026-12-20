@@ -70,6 +70,9 @@ typedef struct hxq_chead
  * raw bits. */
 hxq_status hxq__cbor_head(const uint8_t *p, size_t n, hxq_chead *h);
 
+/* Append the shortest head for major / arg (b->nomem on failure). */
+void hxq__cbor_put_head(hxq_buf *b, uint8_t major, uint64_t arg);
+
 /* The item at p[0..n) is how many bytes? HXQ_E_INVALID if it runs past n
  * or nests deeper than max_depth. (No other check: for checked data.) */
 hxq_status hxq__cbor_size(const uint8_t *p, size_t n, uint32_t max_depth,
@@ -164,6 +167,49 @@ int hxq__cbor_cmp(const uint8_t *a, size_t an, const uint8_t *b, size_t bn);
 
 #ifdef HXQ_ENABLE_DOCS /* hxq_doc.h declares hxq_docs only then */
 
+/* ---- secondary indexes (hxq_dindex.c) ------------------------------------------- */
+
+/*
+ * An index orders a collection's documents by the value at one path: an
+ * entry is a 16-byte key that preserves the order of values (as order by
+ * orders them, missing first; equal values have equal keys, but unequal
+ * values may share one) and the document's record offset. Kept in memory
+ * in a chunked sorted array, built when first needed.
+ */
+#define HXQ_IKEY 16
+#define HXQ_MAX_INDEXES 32 /* per collection */
+
+typedef struct hxq__dix hxq__dix;
+
+typedef struct hxq__ixpos
+{
+    uint32_t c, i; /* chunk, entry */
+} hxq__ixpos;
+
+/* The key of a value (item: one CBOR item, or NULL for missing). */
+void hxq__ikey_item(const uint8_t *item, uint8_t k[HXQ_IKEY]);
+/* The key of the value at path in a document; HXQ_E_INVALID if malformed. */
+hxq_status hxq__ikey_doc(const uint8_t *doc, size_t n, const hxq_path *path,
+                         uint8_t k[HXQ_IKEY]);
+
+/* The first entry whose key is >= k (upper: > k); the end if none. */
+hxq__ixpos hxq__dix_lower(const hxq__dix *x, const uint8_t k[HXQ_IKEY]);
+hxq__ixpos hxq__dix_upper(const hxq__dix *x, const uint8_t k[HXQ_IKEY]);
+/* The entry at pos: its key (NULL at the end) and *off. */
+const uint8_t *hxq__dix_at(const hxq__dix *x, hxq__ixpos pos, uint64_t *off);
+void hxq__dix_next(const hxq__dix *x, hxq__ixpos *pos);
+/* Step back; 0 (pos unchanged) at the first entry. */
+int hxq__dix_prev(const hxq__dix *x, hxq__ixpos *pos);
+size_t hxq__dix_count(const hxq__dix *x);
+
+typedef struct hxq__cindex
+{
+    char *text;       /* the path as declared, NUL-terminated */
+    size_t tlen;
+    hxq_path *path;
+    hxq__dix *ix;     /* NULL until built */
+} hxq__cindex;
+
 typedef struct hxq__collection
 {
     char *name;       /* a NUL-terminated copy */
@@ -171,6 +217,8 @@ typedef struct hxq__collection
     uint64_t count;   /* documents */
     uint64_t next_id; /* for hxq_doc_insert; 0: none left */
     int has_meta;     /* hxq_coll_create wrote its 00 'm' key */
+    hxq__cindex *ix;  /* declared indexes: NULL, or room for HXQ_MAX_INDEXES */
+    uint32_t nix, cix;
 } hxq__collection;
 
 struct hxq_docs
@@ -185,7 +233,45 @@ struct hxq_docs
     hxq_buf json;
     uint32_t cursors;
     uint32_t queries; /* hxq_query_new'd and not freed */
+    hxq_buf old;      /* the document a write replaces (index upkeep) */
+    uint8_t *ikeys;   /* 2 * HXQ_MAX_INDEXES keys: old and new, per index */
 };
+
+/* Free every index of collection c (declared and built). */
+void hxq__docs_ix_free(hxq_docs *d, hxq__collection *c);
+/* Forget every built index (records moved): they are built again when
+ * next needed. */
+void hxq__docs_ix_unbuild(hxq_docs *d);
+void hxq__docs_ix_unbuild_one(hxq_docs *d, hxq__cindex *x);
+/* Build c's declared indexes that are not built. */
+hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c);
+/* Read c's metadata value (at open). HXQ_E_CORRUPT if it is not one. */
+hxq_status hxq__docs_ix_meta(hxq_docs *d, hxq__collection *c, const uint8_t *v,
+                             size_t n);
+
+/* Index upkeep around a document write (key: the document's KV key):
+ * prepare (reads the old document, works out the keys, makes room) before
+ * the write; nothing changed if it fails. apply after the write succeeded:
+ * it cannot fail. newdoc NULL: a delete. */
+typedef struct hxq__ixchange
+{
+    int any;      /* some index is built */
+    int had_old;
+    uint64_t old_off;
+} hxq__ixchange;
+hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
+                                const uint8_t *key, uint32_t klen,
+                                const uint8_t *newdoc, size_t newn,
+                                hxq__ixchange *ch);
+void hxq__docs_ix_apply(hxq_docs *d, hxq__collection *c, const uint8_t *key,
+                        uint32_t klen, int put, const hxq__ixchange *ch);
+
+/* For tests: the cursor's plan. The index's path (NULL: no index), *mode
+ * (0 stream, 1 sorted, 2 grouped by the index), *ranges of keys. */
+const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges);
+
+/* Do two parsed paths name the same value? */
+int hxq__path_eq(const hxq_path *a, const hxq_path *b);
 
 /* The collection called name: HXQ_E_INVALID (bad name), HXQ_NOT_FOUND. */
 hxq_status hxq__docs_coll(hxq_docs *d, const char *name,

@@ -10,12 +10,12 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 the log), put, get, get_alloc, delete, exists, count, iteration, sync,
 stats, compaction and close, on the RAM or file storage adapters (POSIX
 and Win32) or your own; format 2.0 with sync markers, crash recovery, and
-file locking. Phase 3 (documents and queries, optional) is under way:
-documents in named collections are in (`include/hxq_doc.h`): CBOR or JSON
-in, canonical CBOR or JSON out, number ids, collection scans, and queries
-built in C (comparisons, `in`, `exists`, and / or / not, parameters,
-order by, limit, offset), in C or in a small query language
-([docs/QUERY.md](docs/QUERY.md)). Secondary indexes come next. The tests fail every allocation in turn, simulate thousands
+file locking. Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
+is done too: documents in named collections, CBOR or JSON in, canonical
+CBOR or JSON out, number ids; queries (comparisons, `in`, `exists`, and /
+or / not, parameters, order by, limit, offset) built in C or written in a
+small query language ([docs/QUERY.md](docs/QUERY.md)); and secondary
+indexes, which queries use on their own. The tests fail every allocation in turn, simulate thousands
 of power cuts, and run on Linux and (cross-compiled) under wine. The plan
 and API are in [docs/PLAN.md](docs/PLAN.md); the on-disk format is
 specified in [docs/FORMAT.md](docs/FORMAT.md).

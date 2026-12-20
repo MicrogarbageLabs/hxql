@@ -73,6 +73,30 @@ hxq_status hxq_coll_info(hxq_docs *docs, const char *name, uint64_t *count);
 hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
                        uint64_t *count);
 
+/* ---- secondary indexes ----------------------------------------------------------- */
+
+/*
+ * Declare an index on the values at path (as in queries: "age", "a.b",
+ * "items[0]") in a collection; it is kept in the collection's metadata,
+ * so it stays across reopens (and keeps the collection when its last
+ * document goes). An index lives in memory: it is built from the
+ * documents when a query first wants it, kept up to date by every write
+ * after that, and built again after hxq_docs_compact. Queries use an
+ * index on their own (docs/QUERY.md); results never depend on it.
+ * Already declared: HXQ_OK. HXQ_E_INVALID for a bad name or path,
+ * HXQ_E_TOO_LARGE past 32 indexes in a collection. The collection is
+ * made if it does not exist.
+ */
+hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path);
+
+/* Forget the index on path; HXQ_NOT_FOUND if there is none. */
+hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *path);
+
+/* The i-th index of a collection, as its path was written (valid until
+ * the next write through this handle). HXQ_NOT_FOUND past the last. */
+hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
+                        const char **path);
+
 /* ---- documents ------------------------------------------------------------------- */
 
 /*

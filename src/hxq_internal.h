@@ -246,4 +246,17 @@ hxq_status hxq__db_attach(hxq_db *db, int delta);
 hxq_mem *hxq__db_mem(hxq_db *db);
 void hxq__db_limits(const hxq_db *db, uint32_t *max_key, uint32_t *max_value);
 
+/* Where key's live record starts (HXQ_NOT_FOUND if it has none). */
+hxq_status hxq__db_offset(hxq_db *db, const void *key, uint32_t klen, uint64_t *off);
+
+/* The put record at off, CRC-checked: its key into key (max_key bytes),
+ * *klen; its value into val[0..cap), *vlen (HXQ_E_TOO_LARGE, with *vlen
+ * set and nothing read, if cap is short). Not a put record, or no record
+ * there: HXQ_E_CORRUPT. */
+hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
+                           void *val, uint32_t cap, uint32_t *vlen);
+
+/* The record the iterator is on (after a successful hxq_iter_next). */
+uint64_t hxq__iter_offset(const hxq_iter *it);
+
 #endif /* HXQ_INTERNAL_H */

@@ -28,7 +28,7 @@ CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c \
 # -DHXQ_ENABLE_DOCS; DOCS=0 is the KV store alone. Its sources compile to
 # nothing without the define, so compiling src/*.c by hand works either way.
 DOCS   ?= 1
-DOCS_SRC := src/hxq_cbor.c src/hxq_json.c src/hxq_doc.c src/hxq_query.c src/hxq_ql.c
+DOCS_SRC := src/hxq_cbor.c src/hxq_json.c src/hxq_doc.c src/hxq_query.c src/hxq_ql.c src/hxq_dindex.c
 ifeq ($(DOCS),1)
 CORE   += $(DOCS_SRC)
 WARN   += -DHXQ_ENABLE_DOCS
@@ -72,7 +72,7 @@ T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
 TEST_SUITES := core format index storage kv nomem crash lockfcntl
 ifeq ($(DOCS),1)
-TEST_SUITES += cbor json docs query ql
+TEST_SUITES += cbor json docs query ql dindex
 endif
 
 SRC_core   := tests/core.c $(CORE)
@@ -90,6 +90,7 @@ SRC_json    := tests/json.c $(CORE)
 SRC_docs    := tests/docs.c $(CORE)
 SRC_query   := tests/query.c $(CORE)
 SRC_ql      := tests/ql.c $(CORE)
+SRC_dindex  := tests/dindex.c $(CORE)
 
 # hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
 # depfiles name every test binary)

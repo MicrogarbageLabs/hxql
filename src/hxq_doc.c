@@ -20,6 +20,7 @@
 #define NAME_MAX_BYTES 255
 #define BLOCK_PREFIX 16   /* hxq_doc_free's size header; keeps alignment */
 #define DROP_CHUNK 16384  /* keys a drop collects per pass */
+#define IKEYS_BYTES (2 * (size_t)HXQ_MAX_INDEXES * HXQ_IKEY)
 
 typedef hxq__collection collection;
 
@@ -172,6 +173,7 @@ static hxq_status coll_make(hxq_docs *d, const char *name, uint32_t len,
 
 static void coll_remove(hxq_docs *d, uint32_t i)
 {
+    hxq__docs_ix_free(d, &d->c[i]);
     hxq__free(d->mem, d->c[i].name, (size_t)d->c[i].len + 1);
     memmove(&d->c[i], &d->c[i + 1], (size_t)(d->n - i - 1) * sizeof *d->c);
     d->n--;
@@ -216,25 +218,31 @@ static void saw_id(collection *c, const uint8_t *id, uint32_t idlen)
 static void docs_free(hxq_docs *d)
 {
     uint32_t i;
-    for (i = 0; i < d->n; i++)
+    for (i = 0; i < d->n; i++) {
+        hxq__docs_ix_free(d, &d->c[i]);
         hxq__free(d->mem, d->c[i].name, (size_t)d->c[i].len + 1);
+    }
     hxq__free(d->mem, d->c, (size_t)d->cap * sizeof *d->c);
     hxq__free(d->mem, d->key, d->max_key);
+    if (d->ikeys)
+        hxq__free(d->mem, d->ikeys, IKEYS_BYTES);
     hxq__buf_free(&d->buf);
     hxq__buf_free(&d->json);
+    hxq__buf_free(&d->old);
     hxq__free(d->mem, d, sizeof *d);
 }
 
-/* Learn the collections: one pass over the store. */
+/* Learn the collections and their declared indexes: one pass over the
+ * store. (Indexes are built when a query first wants them.) */
 static hxq_status docs_scan(hxq_docs *d)
 {
     hxq_iter *it;
     const void *kp;
-    uint32_t kl;
+    uint32_t kl, vl;
     hxq_status s = hxq_iter_open(d->db, &it);
     if (s != HXQ_OK)
         return s;
-    while ((s = hxq_iter_next(it, &kp, &kl, NULL)) == HXQ_OK) {
+    while ((s = hxq_iter_next(it, &kp, &kl, &vl)) == HXQ_OK) {
         const uint8_t *k = (const uint8_t *)kp;
         uint32_t idx, nlen;
         int made;
@@ -245,6 +253,16 @@ static hxq_status docs_scan(hxq_docs *d)
             if (s != HXQ_OK)
                 break;
             d->c[idx].has_meta = 1;
+            d->buf.n = 0;
+            if (hxq__buf_reserve(&d->buf, vl ? vl : 1) != 0) {
+                s = HXQ_E_NOMEM;
+                break;
+            }
+            s = hxq_iter_value(it, d->buf.p, vl, &vl);
+            if (s == HXQ_OK && d->c[idx].ix == NULL)
+                s = hxq__docs_ix_meta(d, &d->c[idx], d->buf.p, vl);
+            if (s != HXQ_OK)
+                break;
         } else if (k[1] == 'd') {
             const uint8_t *sep = (const uint8_t *)memchr(k + 2, 0, kl - 2);
             if (!sep || sep == k + 2 || sep == k + kl - 1)
@@ -281,8 +299,10 @@ hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out)
     hxq__db_limits(db, &d->max_key, &d->max_value);
     hxq__buf_init(&d->buf, mem);
     hxq__buf_init(&d->json, mem);
+    hxq__buf_init(&d->old, mem);
     d->key = (uint8_t *)hxq__alloc(mem, d->max_key);
-    s = d->key ? docs_scan(d) : HXQ_E_NOMEM;
+    d->ikeys = (uint8_t *)hxq__alloc(mem, IKEYS_BYTES);
+    s = d->key && d->ikeys ? docs_scan(d) : HXQ_E_NOMEM;
     if (s == HXQ_OK)
         s = hxq__db_attach(db, +1);
     if (s != HXQ_OK) {
@@ -310,7 +330,12 @@ hxq_status hxq_docs_compact(hxq_docs *docs)
         return HXQ_E_INVALID;
     if (docs->cursors)
         return HXQ_E_BUSY;
-    return hxq__compact_raw(docs->db); /* no state of ours names an offset */
+    {
+        hxq_status s = hxq__compact_raw(docs->db);
+        if (s == HXQ_OK) /* records moved: indexes are built again when needed */
+            hxq__docs_ix_unbuild(docs);
+        return s;
+    }
 }
 
 /* ---- collections ------------------------------------------------------------------- */
@@ -402,6 +427,13 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
     idx = coll_find(docs, name, nlen, &found);
     if (!found)
         return HXQ_NOT_FOUND;
+    /* the collection's built indexes go (no upkeep while its documents do);
+     * if the drop stops part-way, they are built again when needed */
+    {
+        uint32_t i;
+        for (i = 0; i < docs->c[idx].nix; i++)
+            hxq__docs_ix_unbuild_one(docs, &docs->c[idx].ix[i]);
+    }
 
     /* Collect keys a chunk at a time (no deletes while iterating), delete
      * them, and go again until none are left. */
@@ -453,6 +485,186 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
     return s;
 }
 
+/* ---- indexes ------------------------------------------------------------------------ */
+
+/* c's metadata into d->buf: its indexes, without index `skip` (-1: none),
+ * with path add[0..addlen) (NULL: none). */
+static hxq_status meta_encode(hxq_docs *d, const collection *c, int64_t skip,
+                              const char *add, size_t addlen)
+{
+    uint32_t i, count = c->nix - (skip >= 0) + (add != NULL);
+    d->buf.n = 0;
+    if (count == 0) {
+        hxq__buf_byte(&d->buf, 0xA0);
+    } else {
+        hxq__buf_byte(&d->buf, 0xA1);
+        hxq__cbor_put_head(&d->buf, 3, 7);
+        hxq__buf_put(&d->buf, "indexes", 7);
+        hxq__cbor_put_head(&d->buf, 4, count);
+        for (i = 0; i < c->nix; i++) {
+            if ((int64_t)i == skip)
+                continue;
+            hxq__cbor_put_head(&d->buf, 3, c->ix[i].tlen);
+            hxq__buf_put(&d->buf, c->ix[i].text, c->ix[i].tlen);
+        }
+        if (add) {
+            hxq__cbor_put_head(&d->buf, 3, addlen);
+            hxq__buf_put(&d->buf, add, addlen);
+        }
+    }
+    if (d->buf.nomem) {
+        d->buf.nomem = 0;
+        return HXQ_E_NOMEM;
+    }
+    return HXQ_OK;
+}
+
+/* Parse path for an index: *p (free with hxq__path_free). */
+static hxq_status index_path(hxq_docs *d, const char *path, hxq_path **p)
+{
+    if (!path)
+        return HXQ_E_INVALID;
+    return hxq__path_parse(d->mem, path, strlen(path), p, NULL);
+}
+
+hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path)
+{
+    uint32_t nlen, idx, klen, i;
+    int made;
+    hxq_path *p = NULL;
+    char *text;
+    size_t tlen;
+    collection *c;
+    hxq__cindex *x;
+    hxq_status s;
+
+    if (!docs)
+        return HXQ_E_INVALID;
+    s = name_ok(coll, &nlen);
+    if (s == HXQ_OK)
+        s = index_path(docs, path, &p);
+    if (s != HXQ_OK)
+        return s;
+    if (docs->cursors) {
+        hxq__path_free(docs->mem, p);
+        return HXQ_E_BUSY;
+    }
+    s = coll_make(docs, coll, nlen, &idx, &made);
+    if (s != HXQ_OK) {
+        hxq__path_free(docs->mem, p);
+        return s;
+    }
+    c = &docs->c[idx];
+    for (i = 0; i < c->nix; i++)
+        if (hxq__path_eq(c->ix[i].path, p)) {
+            hxq__path_free(docs->mem, p);
+            return HXQ_OK; /* already there */
+        }
+    tlen = strlen(path);
+    text = NULL;
+    if (c->nix == HXQ_MAX_INDEXES) {
+        s = HXQ_E_TOO_LARGE;
+        goto undo;
+    }
+    if (!c->ix) {
+        c->ix = (hxq__cindex *)hxq__alloc(docs->mem, (size_t)HXQ_MAX_INDEXES * sizeof *c->ix);
+        if (!c->ix) {
+            s = HXQ_E_NOMEM;
+            goto undo;
+        }
+        c->cix = HXQ_MAX_INDEXES;
+    }
+    text = (char *)hxq__alloc(docs->mem, tlen + 1);
+    if (!text) {
+        s = HXQ_E_NOMEM;
+        goto undo;
+    }
+    memcpy(text, path, tlen + 1);
+    s = meta_encode(docs, c, -1, path, tlen);
+    if (s == HXQ_OK)
+        s = meta_key(docs, coll, nlen, &klen);
+    if (s == HXQ_OK)
+        s = hxq__put_raw(docs->db, docs->key, klen, docs->buf.p, (uint32_t)docs->buf.n);
+    if (s != HXQ_OK)
+        goto undo;
+    x = &c->ix[c->nix++];
+    x->text = text;
+    x->tlen = tlen;
+    x->path = p;
+    x->ix = NULL; /* built when a query first wants it */
+    c->has_meta = 1;
+    return HXQ_OK;
+
+undo:
+    if (text)
+        hxq__free(docs->mem, text, tlen + 1);
+    hxq__path_free(docs->mem, p);
+    if (made)
+        coll_remove(docs, idx);
+    return s;
+}
+
+hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *path)
+{
+    uint32_t nlen, klen, i;
+    hxq_path *p = NULL;
+    collection *c;
+    hxq__cindex *x;
+    hxq_status s;
+
+    if (!docs)
+        return HXQ_E_INVALID;
+    s = name_ok(coll, &nlen);
+    if (s == HXQ_OK)
+        s = index_path(docs, path, &p);
+    if (s != HXQ_OK)
+        return s;
+    if (docs->cursors) {
+        hxq__path_free(docs->mem, p);
+        return HXQ_E_BUSY;
+    }
+    c = coll_get(docs, coll, nlen);
+    for (i = 0; c && i < c->nix; i++)
+        if (hxq__path_eq(c->ix[i].path, p))
+            break;
+    hxq__path_free(docs->mem, p);
+    if (!c || i == c->nix)
+        return HXQ_NOT_FOUND;
+    s = meta_encode(docs, c, i, NULL, 0);
+    if (s == HXQ_OK)
+        s = meta_key(docs, coll, nlen, &klen);
+    if (s == HXQ_OK)
+        s = hxq__put_raw(docs->db, docs->key, klen, docs->buf.p, (uint32_t)docs->buf.n);
+    if (s != HXQ_OK)
+        return s;
+    x = &c->ix[i];
+    hxq__docs_ix_unbuild_one(docs, x);
+    hxq__path_free(docs->mem, x->path);
+    hxq__free(docs->mem, x->text, x->tlen + 1);
+    memmove(x, x + 1, (size_t)(c->nix - i - 1) * sizeof *x);
+    c->nix--;
+    return HXQ_OK;
+}
+
+hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
+                        const char **path)
+{
+    uint32_t nlen;
+    collection *c;
+    hxq_status s;
+    if (!docs)
+        return HXQ_E_INVALID;
+    s = name_ok(coll, &nlen);
+    if (s != HXQ_OK)
+        return s;
+    c = coll_get(docs, coll, nlen);
+    if (!c || i >= c->nix)
+        return HXQ_NOT_FOUND;
+    if (path)
+        *path = c->ix[i].text;
+    return HXQ_OK;
+}
+
 /* ---- documents ------------------------------------------------------------------------ */
 
 /* d->buf holds a canonical document: is it a map? */
@@ -475,6 +687,7 @@ static hxq_status store(hxq_docs *d, const char *name, uint32_t nlen,
     uint8_t num[8];
     hxq_status s, had;
     collection *c;
+    hxq__ixchange ch;
 
     if (d->cursors)
         return HXQ_E_BUSY;
@@ -499,9 +712,12 @@ static hxq_status store(hxq_docs *d, const char *name, uint32_t nlen,
         s = had;
         goto undo;
     }
-    s = hxq__put_raw(d->db, d->key, klen, d->buf.p, (uint32_t)d->buf.n);
+    s = hxq__docs_ix_prepare(d, c, d->key, klen, d->buf.p, d->buf.n, &ch);
+    if (s == HXQ_OK)
+        s = hxq__put_raw(d->db, d->key, klen, d->buf.p, (uint32_t)d->buf.n);
     if (s != HXQ_OK)
         goto undo;
+    hxq__docs_ix_apply(d, c, d->key, klen, 1, &ch);
     if (had == HXQ_NOT_FOUND)
         c->count++;
     if (id_out)
@@ -684,9 +900,15 @@ hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
     idx = coll_find(docs, coll, nlen, &found);
     if (!found)
         return HXQ_NOT_FOUND;
-    s = hxq__delete_raw(docs->db, docs->key, klen);
-    if (s != HXQ_OK)
-        return s;
+    {
+        hxq__ixchange ch;
+        s = hxq__docs_ix_prepare(docs, &docs->c[idx], docs->key, klen, NULL, 0, &ch);
+        if (s == HXQ_OK)
+            s = hxq__delete_raw(docs->db, docs->key, klen);
+        if (s != HXQ_OK)
+            return s;
+        hxq__docs_ix_apply(docs, &docs->c[idx], docs->key, klen, 0, &ch);
+    }
     docs->c[idx].count--;
     coll_tidy(docs, idx);
     return HXQ_OK;

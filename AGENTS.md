@@ -40,8 +40,10 @@ its milestones in order, one commit each.
 - `docs/QUERY.md` is normative for the query language and the meaning of
   queries. `tests/query.c` checks random filters and orders against a
   model of those rules written in the test, and each one again written in
-  the QL; `tests/ql.c` checks the grammar and the errors. A change to the
-  rules changes QUERY.md, the model and the code together.
+  the QL, and again on a database with indexes; `tests/ql.c` checks the
+  grammar and the errors, `tests/dindex.c` the indexes and the planner.
+  A change to the rules changes QUERY.md, the model and the code
+  together. An index must never change a query's results.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

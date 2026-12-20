@@ -86,22 +86,44 @@ typedef struct sentry
 #define ENTRY_DATA(e) ((uint8_t *)((e) + 1))
 #define MISSING 0xFFFFFFFFu
 
+typedef struct irange
+{
+    uint8_t lo[HXQ_IKEY], hi[HXQ_IKEY]; /* inclusive */
+} irange;
+
+/* Where an index source is: enough to go back to the start of a group. */
+typedef struct ipos
+{
+    uint32_t ri;      /* the range (counted in walking order) */
+    int in_range;     /* p is a position within it */
+    int exhausted;    /* stepped back past the first entry */
+    hxq__ixpos p;
+} ipos;
+
 struct hxq_cursor
 {
     hxq_docs *d;
     hxq_query *q;
-    hxq_iter *it;     /* scan order: the iteration; sorted: NULL */
+    int src, mode;       /* SRC_*, M_* (see "plans") */
+    hxq_iter *it;        /* SRC_SCAN: the iteration (closed once sorted) */
+    hxq__dix *ix;        /* SRC_INDEX: the index, its ranges, where it is */
+    const char *ixtext;
+    struct irange *r;
+    uint32_t nr, cr;
+    int rev;             /* walking the ranges backwards (order by desc) */
+    struct ipos at;
     const char *name;
     uint32_t nlen;
-    hxq_buf val;
-    uint64_t skip, left; /* scan order: offset still to skip, limit left */
-    const uint8_t *pk;   /* scan order: a document not read for lack of */
+    hxq_buf val;         /* the candidate or result document */
+    uint64_t skip, left; /* offset still to skip, limit left (UINT64_MAX: none) */
+    const uint8_t *pk;   /* SRC_SCAN: a document not read for lack of */
     uint32_t pkl, pvl;   /* memory, read again by the next call */
     int pending;
-    sentry **e;          /* sorted: the results, from pos to end */
+    sentry **e;          /* SORTED, GROUPED: the results, from pos to end */
     size_t ne, ce, pos, end;
-    uint8_t *key;        /* sorted: document keys are built here */
-    size_t *kat;         /* sorted: each order field's offset and size */
+    int done;            /* no more results to collect */
+    uint8_t *key;        /* document keys are built or read here */
+    size_t *kat;         /* each order field's offset and size */
 };
 
 /* ---- values ---------------------------------------------------------------------------- */
@@ -867,83 +889,262 @@ static hxq_status make_entry(hxq_cursor *c, const uint8_t *id, uint32_t idlen,
     return HXQ_OK;
 }
 
-/* Run the whole query now: the matches, sorted, in c->e[pos..end). */
-static hxq_status collect(hxq_cursor *c)
+/* ---- plans ------------------------------------------------------------------------------ */
+
+/*
+ * A cursor takes candidate documents from a source: the whole store, or
+ * ranges of keys in one index of the collection (every document whose
+ * value is in a range is in it, and perhaps others: the filter decides).
+ * Then, by mode:
+ *   STREAM   no order: each candidate that matches, as it comes;
+ *   SORTED   ordered: every match collected (offset + limit of them when
+ *            limited) and sorted when the cursor opens;
+ *   GROUPED  ordered by the index's path: candidates come in key order, a
+ *            group of equal keys at a time, each group sorted by the full
+ *            order, so only one group is held (bounded by offset + limit).
+ */
+enum { SRC_SCAN, SRC_INDEX };
+enum { M_STREAM, M_SORTED, M_GROUPED };
+
+
+static int key_cmp(const uint8_t *a, const uint8_t *b)
 {
-    const hxq_query *q = c->q;
-    uint64_t keep = 0;
-    int bounded = 0;
+    return memcmp(a, b, HXQ_IKEY);
+}
+
+/* Sort keys and drop repeats (in lists are short; insertion sort). */
+static uint32_t sort_keys(irange *r, uint32_t n)
+{
+    uint32_t i, j, out = 0;
+    for (i = 1; i < n; i++) {
+        irange t = r[i];
+        for (j = i; j > 0 && key_cmp(r[j - 1].lo, t.lo) > 0; j--)
+            r[j] = r[j - 1];
+        r[j] = t;
+    }
+    for (i = 0; i < n; i++)
+        if (out == 0 || key_cmp(r[out - 1].lo, r[i].lo) != 0)
+            r[out++] = r[i];
+    return out;
+}
+
+/* ---- cursors ---------------------------------------------------------------------------- */
+
+static void free_group(hxq_cursor *c)
+{
+    size_t i;
+    for (i = 0; i < c->ne; i++)
+        free_entry(c->d->mem, c->e[i]);
+    c->ne = c->pos = c->end = 0;
+}
+
+static void cursor_free(hxq_cursor *c)
+{
+    hxq_mem *mem = c->d->mem;
+    if (c->it)
+        hxq_iter_close(c->it);
+    free_group(c);
+    hxq__free(mem, c->e, c->ce * sizeof *c->e);
+    if (c->key)
+        hxq__free(mem, c->key, c->d->max_key);
+    if (c->kat)
+        hxq__free(mem, c->kat, 2 * (size_t)c->q->nord * sizeof *c->kat);
+    if (c->r)
+        hxq__free(mem, c->r, (size_t)c->cr * sizeof *c->r);
+    hxq__buf_free(&c->val);
+    hxq__free(mem, c, sizeof *c);
+}
+
+/* Index source: the key of the entry the source is on (and *off), moving
+ * on to the next range as each ends; NULL when all are done. */
+static const uint8_t *ix_peek(hxq_cursor *c, uint64_t *off)
+{
+    while (c->at.ri < c->nr) {
+        const irange *r = &c->r[c->rev ? c->nr - 1 - c->at.ri : c->at.ri];
+        const uint8_t *k;
+        if (!c->at.in_range) {
+            c->at.exhausted = 0;
+            if (!c->rev) {
+                c->at.p = hxq__dix_lower(c->ix, r->lo);
+            } else {
+                c->at.p = hxq__dix_upper(c->ix, r->hi);
+                if (!hxq__dix_prev(c->ix, &c->at.p))
+                    c->at.exhausted = 1;
+            }
+            c->at.in_range = 1;
+        }
+        k = c->at.exhausted ? NULL : hxq__dix_at(c->ix, c->at.p, off);
+        if (k && (c->rev ? key_cmp(k, r->lo) >= 0 : key_cmp(k, r->hi) <= 0))
+            return k;
+        c->at.ri++;
+        c->at.in_range = 0;
+    }
+    return NULL;
+}
+
+/* The next candidate: its id and document (c->val). HXQ_NOT_FOUND at the
+ * end. If there is no memory to read it, the source stays on it. */
+static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
+{
     const void *kp;
     uint32_t kl, vl;
     hxq_status s;
-    size_t i;
-
-    if (q->has_limit && q->offset <= UINT64_MAX - q->limit) {
-        bounded = 1;
-        keep = q->offset + q->limit;
-    }
-    if (bounded && keep == 0)
+    if (c->src == SRC_INDEX) {
+        uint64_t off;
+        if (!ix_peek(c, &off))
+            return HXQ_NOT_FOUND;
+        c->val.n = 0;
+        s = hxq__db_read_at(c->d->db, off, c->key, &kl, c->val.p, (uint32_t)c->val.cap, &vl);
+        if (s == HXQ_E_TOO_LARGE) {
+            if (hxq__buf_reserve(&c->val, vl) != 0) {
+                c->val.nomem = 0;
+                return HXQ_E_NOMEM;
+            }
+            s = hxq__db_read_at(c->d->db, off, c->key, &kl, c->val.p, vl, &vl);
+        }
+        if (s != HXQ_OK)
+            return s;
+        if (!hxq__docs_in_coll(c->key, kl, c->name, c->nlen))
+            return HXQ_E_CORRUPT; /* the index and the store disagree */
+        c->val.n = vl;
+        if (c->rev) {
+            if (!hxq__dix_prev(c->ix, &c->at.p))
+                c->at.exhausted = 1;
+        } else {
+            hxq__dix_next(c->ix, &c->at.p);
+        }
+        *id = c->key + 3 + c->nlen;
+        *idlen = kl - 3 - c->nlen;
         return HXQ_OK;
-    while ((s = hxq_iter_next(c->it, &kp, &kl, &vl)) == HXQ_OK) {
-        const uint8_t *k = (const uint8_t *)kp;
-        sentry *e;
-        int m;
+    }
+    for (;;) {
+        const uint8_t *k;
+        if (c->pending) {
+            kp = c->pk;
+            kl = c->pkl;
+            vl = c->pvl;
+            c->pending = 0;
+        } else {
+            s = hxq_iter_next(c->it, &kp, &kl, &vl);
+            if (s != HXQ_OK)
+                return s;
+        }
+        k = (const uint8_t *)kp;
         if (!hxq__docs_in_coll(k, kl, c->name, c->nlen))
             continue;
         c->val.n = 0;
         if (hxq__buf_reserve(&c->val, vl ? vl : 1) != 0) {
             c->val.nomem = 0;
+            c->pk = k;
+            c->pkl = kl;
+            c->pvl = vl;
+            c->pending = 1;
             return HXQ_E_NOMEM;
         }
         s = hxq_iter_value(c->it, c->val.p, vl, &vl);
-        if (s == HXQ_OK)
-            s = matches(q, c->val.p, vl, &m);
         if (s != HXQ_OK)
             return s;
-        if (!m)
-            continue;
-        s = make_entry(c, k + 3 + c->nlen, kl - 3 - c->nlen, c->val.p, vl, &e);
-        if (s != HXQ_OK)
-            return s;
-        if (!bounded || c->ne < keep) {
-            if (c->ne == c->ce) {
-                size_t cap = c->ce ? c->ce * 2 : 64;
-                sentry **ne;
-                if (cap > (size_t)-1 / sizeof *ne)
-                    ne = NULL;
-                else
-                    ne = (sentry **)hxq__realloc(c->d->mem, c->e, c->ce * sizeof *ne,
-                                                 cap * sizeof *ne);
-                if (!ne) {
-                    free_entry(c->d->mem, e);
-                    return HXQ_E_NOMEM;
-                }
-                c->e = ne;
-                c->ce = cap;
-            }
-            c->e[c->ne++] = e;
-            if (bounded)
-                sift_up(q, c->e, c->ne - 1);
-        } else if (entry_cmp(q, e, c->e[0]) < 0) {
-            free_entry(c->d->mem, c->e[0]); /* the largest of those kept goes */
-            c->e[0] = e;
-            sift_down(q, c->e, 0, c->ne);
-        } else {
-            free_entry(c->d->mem, e);
-        }
+        c->val.n = vl;
+        *id = k + 3 + c->nlen;
+        *idlen = kl - 3 - c->nlen;
+        return HXQ_OK;
     }
-    if (s != HXQ_NOT_FOUND)
-        return s;
+}
+
+/* Keep entry e among the results: all of them, or (bounded) the `keep`
+ * smallest, as a max-heap. */
+static hxq_status keep_entry(hxq_cursor *c, sentry *e, int bounded, uint64_t keep)
+{
+    const hxq_query *q = c->q;
+    if (!bounded || c->ne < keep) {
+        if (c->ne == c->ce) {
+            size_t cap = c->ce ? c->ce * 2 : 64;
+            sentry **ne;
+            if (cap > (size_t)-1 / sizeof *ne)
+                ne = NULL;
+            else
+                ne = (sentry **)hxq__realloc(c->d->mem, c->e, c->ce * sizeof *ne,
+                                             cap * sizeof *ne);
+            if (!ne) {
+                free_entry(c->d->mem, e);
+                return HXQ_E_NOMEM;
+            }
+            c->e = ne;
+            c->ce = cap;
+        }
+        c->e[c->ne++] = e;
+        if (bounded)
+            sift_up(q, c->e, c->ne - 1);
+    } else if (entry_cmp(q, e, c->e[0]) < 0) {
+        free_entry(c->d->mem, c->e[0]); /* the largest of those kept goes */
+        c->e[0] = e;
+        sift_down(q, c->e, 0, c->ne);
+    } else {
+        free_entry(c->d->mem, e);
+    }
+    return HXQ_OK;
+}
+
+/* Sort the kept entries, ascending (a heap already when bounded). */
+static void sort_kept(hxq_cursor *c, int bounded)
+{
+    size_t i;
     if (!bounded)
         for (i = c->ne / 2; i-- > 0;)
-            sift_down(q, c->e, i, c->ne);
-    for (i = c->ne; i > 1;) { /* heapsort: ascending */
+            sift_down(c->q, c->e, i, c->ne);
+    for (i = c->ne; i > 1;) {
         sentry *t = c->e[0];
         i--;
         c->e[0] = c->e[i];
         c->e[i] = t;
-        sift_down(q, c->e, 0, i);
+        sift_down(c->q, c->e, 0, i);
     }
+}
+
+/* How many results to keep to serve offset + limit: *bounded, *keep. */
+static void keep_count(uint64_t skip, uint64_t left, int *bounded, uint64_t *keep)
+{
+    *bounded = left != UINT64_MAX && skip <= UINT64_MAX - left;
+    *keep = *bounded ? skip + left : 0;
+}
+
+/* Take the candidate just read into the kept entries if it matches. */
+static hxq_status consider(hxq_cursor *c, const uint8_t *id, uint32_t idlen,
+                           int bounded, uint64_t keep)
+{
+    sentry *e;
+    int m;
+    hxq_status s = matches(c->q, c->val.p, c->val.n, &m);
+    if (s != HXQ_OK || !m)
+        return s;
+    s = make_entry(c, id, idlen, c->val.p, c->val.n, &e);
+    if (s == HXQ_OK)
+        s = keep_entry(c, e, bounded, keep);
+    return s;
+}
+
+/* SORTED: run the whole query now; the results in c->e[pos..end). */
+static hxq_status collect(hxq_cursor *c)
+{
+    const hxq_query *q = c->q;
+    uint64_t keep;
+    int bounded;
+    const uint8_t *id;
+    uint32_t idlen;
+    hxq_status s;
+
+    c->done = 1; /* whatever happens, this is all of it */
+    keep_count(q->offset, q->has_limit ? q->limit : UINT64_MAX, &bounded, &keep);
+    if (bounded && keep == 0)
+        return HXQ_OK;
+    while ((s = candidate(c, &id, &idlen)) == HXQ_OK) {
+        s = consider(c, id, idlen, bounded, keep);
+        if (s != HXQ_OK)
+            return s;
+    }
+    if (s != HXQ_NOT_FOUND)
+        return s;
+    sort_kept(c, bounded);
     c->pos = q->offset < c->ne ? (size_t)q->offset : c->ne;
     c->end = c->ne;
     if (q->has_limit && q->limit < c->end - c->pos)
@@ -951,23 +1152,190 @@ static hxq_status collect(hxq_cursor *c)
     return HXQ_OK;
 }
 
-/* ---- cursors ---------------------------------------------------------------------------- */
-
-static void cursor_free(hxq_cursor *c)
+/* GROUPED: the next group of equal keys, sorted, in c->e[pos..end), past
+ * what is left to skip. A failure goes back to the group's start. */
+static hxq_status next_group(hxq_cursor *c)
 {
-    hxq_mem *mem = c->d->mem;
-    size_t i;
-    if (c->it)
-        hxq_iter_close(c->it);
-    for (i = 0; i < c->ne; i++)
-        free_entry(mem, c->e[i]);
-    hxq__free(mem, c->e, c->ce * sizeof *c->e);
-    if (c->key)
-        hxq__free(mem, c->key, c->d->max_key);
-    if (c->kat)
-        hxq__free(mem, c->kat, 2 * (size_t)c->q->nord * sizeof *c->kat);
-    hxq__buf_free(&c->val);
-    hxq__free(mem, c, sizeof *c);
+    uint8_t g[HXQ_IKEY];
+    const uint8_t *k, *id;
+    uint32_t idlen;
+    uint64_t keep, n;
+    int bounded;
+    ipos start = c->at;
+    hxq_status s = HXQ_OK;
+
+    free_group(c);
+    k = ix_peek(c, NULL);
+    if (!k) {
+        c->done = 1;
+        return HXQ_OK;
+    }
+    memcpy(g, k, HXQ_IKEY);
+    start = c->at;
+    keep_count(c->skip, c->left, &bounded, &keep); /* left > 0: keep > 0 */
+    while ((k = ix_peek(c, NULL)) != NULL && key_cmp(k, g) == 0) {
+        s = candidate(c, &id, &idlen);
+        if (s == HXQ_OK)
+            s = consider(c, id, idlen, bounded, keep);
+        if (s != HXQ_OK) {
+            free_group(c);
+            c->at = start;
+            return s;
+        }
+    }
+    sort_kept(c, bounded);
+    n = c->skip < c->ne ? c->skip : c->ne;
+    c->skip -= n;
+    c->pos = (size_t)n;
+    c->end = c->ne;
+    if (c->left != UINT64_MAX && c->left < c->end - c->pos)
+        c->end = c->pos + (size_t)c->left;
+    return HXQ_OK;
+}
+
+/* Index-path conditions among the top-level ands: choose a plan. */
+static hxq_status plan(hxq_cursor *c, hxq__collection *col)
+{
+    const hxq_query *q = c->q;
+    const qnode *pick = NULL;
+    uint32_t i, k, ix = 0, rpath = 0;
+    int have_range = 0, by_order = 0;
+    const qnode *root;
+
+    c->src = SRC_SCAN;
+    c->mode = q && q->nord ? M_SORTED : M_STREAM;
+    if (!q || col->nix == 0)
+        return HXQ_OK;
+
+    /* 1: = or in on an indexed path; 2: order by an indexed path;
+     * 3: a range on an indexed path */
+    root = q->root >= 0 ? &q->node[q->root] : NULL;
+    for (k = 0; k < 2 && root; k++) {
+        const qnode *nd = root;
+        int single = root->kind != N_AND;
+        for (;;) {
+            uint32_t j, cnt = single ? 1 : nd->n;
+            for (j = 0; j < cnt; j++) {
+                const qnode *leaf = single ? nd : &q->node[q->kid[nd->a + j]];
+                int eqin = leaf->kind == N_IN || (leaf->kind == N_CMP && leaf->op == HXQ_EQ);
+                int range = leaf->kind == N_CMP && leaf->op != HXQ_EQ && leaf->op != HXQ_NE;
+                if (!(k == 0 ? eqin : range))
+                    continue;
+                for (i = 0; i < col->nix; i++)
+                    if (hxq__path_eq(q->path[leaf->path], col->ix[i].path))
+                        break;
+                if (i < col->nix && !pick) {
+                    pick = leaf;
+                    ix = i;
+                }
+            }
+            if (single || nd->prev < 0)
+                break;
+            nd = &q->node[nd->prev];
+        }
+        if (pick)
+            break;
+        if (k == 0 && q->nord) { /* before ranges: an order the index gives */
+            for (i = 0; i < col->nix; i++)
+                if (hxq__path_eq(q->path[q->ord[0].path], col->ix[i].path))
+                    break;
+            if (i < col->nix) {
+                ix = i;
+                by_order = 1;
+                break;
+            }
+        }
+    }
+    if (!pick && !by_order && q->nord) {
+        for (i = 0; i < col->nix; i++)
+            if (hxq__path_eq(q->path[q->ord[0].path], col->ix[i].path))
+                break;
+        if (i < col->nix) {
+            ix = i;
+            by_order = 1;
+        }
+    }
+    if (!pick && !by_order)
+        return HXQ_OK; /* nothing an index helps with */
+    if (pick && pick->kind == N_CMP && pick->op != HXQ_EQ)
+        have_range = 1;
+    rpath = pick ? pick->path : q->ord[0].path;
+
+    /* the ranges */
+    if (pick && !have_range) {
+        uint32_t nv = pick->kind == N_IN ? pick->n : 1;
+        c->cr = nv ? nv : 1;
+        c->r = (irange *)hxq__alloc(c->d->mem, (size_t)c->cr * sizeof *c->r);
+        if (!c->r)
+            return HXQ_E_NOMEM;
+        for (i = 0; i < nv; i++) {
+            const uint8_t *o;
+            size_t on;
+            operand(q, pick->a + i, &o, &on);
+            hxq__ikey_item(o, c->r[i].lo);
+            memcpy(c->r[i].hi, c->r[i].lo, HXQ_IKEY);
+        }
+        c->nr = sort_keys(c->r, nv);
+    } else {
+        int empty = 0, cls = -1;
+        c->cr = 1;
+        c->r = (irange *)hxq__alloc(c->d->mem, sizeof *c->r);
+        if (!c->r)
+            return HXQ_E_NOMEM;
+        memset(c->r[0].lo, 0x00, HXQ_IKEY);
+        memset(c->r[0].hi, 0xFF, HXQ_IKEY);
+        /* every range on the path narrows it (they are all and-ed) */
+        for (k = 0; root && k < 1; k++) {
+            const qnode *nd = root;
+            int single = root->kind != N_AND;
+            for (;;) {
+                uint32_t j, cnt = single ? 1 : nd->n;
+                for (j = 0; j < cnt; j++) {
+                    const qnode *leaf = single ? nd : &q->node[q->kid[nd->a + j]];
+                    const uint8_t *o;
+                    size_t on;
+                    uint8_t key[HXQ_IKEY];
+                    if (leaf->kind != N_CMP || leaf->op == HXQ_EQ || leaf->op == HXQ_NE ||
+                        !hxq__path_eq(q->path[leaf->path], q->path[rpath]))
+                        continue;
+                    operand(q, leaf->a, &o, &on);
+                    hxq__ikey_item(o, key);
+                    if (cls < 0) {
+                        cls = key[0];
+                        memset(c->r[0].lo + 1, 0x00, HXQ_IKEY - 1);
+                        memset(c->r[0].hi + 1, 0xFF, HXQ_IKEY - 1);
+                        c->r[0].lo[0] = c->r[0].hi[0] = (uint8_t)cls;
+                    } else if (cls != key[0]) {
+                        empty = 1; /* one value cannot be of two classes */
+                    }
+                    if ((leaf->op == HXQ_GT || leaf->op == HXQ_GE) &&
+                        key_cmp(key, c->r[0].lo) > 0)
+                        memcpy(c->r[0].lo, key, HXQ_IKEY);
+                    if ((leaf->op == HXQ_LT || leaf->op == HXQ_LE) &&
+                        key_cmp(key, c->r[0].hi) < 0)
+                        memcpy(c->r[0].hi, key, HXQ_IKEY);
+                }
+                if (single || nd->prev < 0)
+                    break;
+                nd = &q->node[nd->prev];
+            }
+        }
+        c->nr = empty || key_cmp(c->r[0].lo, c->r[0].hi) > 0 ? 0 : 1;
+    }
+
+    if (!col->ix[ix].ix) {
+        hxq_status s = hxq__docs_ix_build(c->d, col);
+        if (s != HXQ_OK)
+            return s;
+    }
+    c->src = SRC_INDEX;
+    c->ix = col->ix[ix].ix;
+    c->ixtext = col->ix[ix].text;
+    if (q->nord && hxq__path_eq(q->path[q->ord[0].path], col->ix[ix].path)) {
+        c->mode = M_GROUPED;
+        c->rev = q->ord[0].desc;
+    }
+    return HXQ_OK;
 }
 
 hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
@@ -1003,12 +1371,22 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
     c->skip = q ? q->offset : 0;
     c->left = q && q->has_limit ? q->limit : UINT64_MAX;
     hxq__buf_init(&c->val, docs->mem);
-    s = hxq_iter_open(docs->db, &c->it);
-    if (s == HXQ_OK && q && q->nord) {
+    s = plan(c, (hxq__collection *)col);
+    if (s == HXQ_OK && c->src == SRC_SCAN)
+        s = hxq_iter_open(docs->db, &c->it);
+    if (s == HXQ_OK && (c->src == SRC_INDEX || c->mode != M_STREAM)) {
         c->key = (uint8_t *)hxq__alloc(docs->mem, docs->max_key);
+        if (!c->key)
+            s = HXQ_E_NOMEM;
+    }
+    if (s == HXQ_OK && q && q->nord) {
         c->kat = (size_t *)hxq__alloc(docs->mem, 2 * (size_t)q->nord * sizeof *c->kat);
-        s = c->key && c->kat ? collect(c) : HXQ_E_NOMEM;
-        if (s == HXQ_OK) {
+        if (!c->kat)
+            s = HXQ_E_NOMEM;
+    }
+    if (s == HXQ_OK && c->mode == M_SORTED) {
+        s = collect(c);
+        if (s == HXQ_OK && c->it) {
             hxq_iter_close(c->it);
             c->it = NULL;
         }
@@ -1029,47 +1407,22 @@ hxq_status hxq_doc_scan(hxq_docs *docs, const char *coll, hxq_cursor **out)
     return hxq_query_open(docs, coll, NULL, out);
 }
 
-/* The next result in scan order. A failure to make room for a document
- * leaves the iteration on it, so the next call tries it again. */
-static hxq_status next_scanned(hxq_cursor *c, const void **id, uint32_t *idlen,
-                               const void **doc, size_t *len)
+/* STREAM: the next candidate that matches, past the offset. */
+static hxq_status next_streamed(hxq_cursor *c, const void **id, uint32_t *idlen,
+                                const void **doc, size_t *len)
 {
-    const void *kp;
-    uint32_t kl, vl;
+    const uint8_t *i;
+    uint32_t il;
     hxq_status s;
     if (c->left == 0)
         return HXQ_NOT_FOUND;
     for (;;) {
-        const uint8_t *k;
         int m;
-        if (c->pending) {
-            kp = c->pk;
-            kl = c->pkl;
-            vl = c->pvl;
-            c->pending = 0;
-        } else {
-            s = hxq_iter_next(c->it, &kp, &kl, &vl);
-            if (s != HXQ_OK)
-                return s;
-        }
-        k = (const uint8_t *)kp;
-        if (!hxq__docs_in_coll(k, kl, c->name, c->nlen))
-            continue;
-        c->val.n = 0;
-        if (hxq__buf_reserve(&c->val, vl ? vl : 1) != 0) {
-            c->val.nomem = 0;
-            c->pk = k;
-            c->pkl = kl;
-            c->pvl = vl;
-            c->pending = 1;
-            return HXQ_E_NOMEM;
-        }
-        s = hxq_iter_value(c->it, c->val.p, vl, &vl);
+        s = candidate(c, &i, &il);
         if (s == HXQ_OK)
-            s = matches(c->q, c->val.p, vl, &m);
+            s = matches(c->q, c->val.p, c->val.n, &m);
         if (s != HXQ_OK)
             return s;
-        c->val.n = vl;
         if (!m)
             continue;
         if (c->skip) {
@@ -1079,26 +1432,31 @@ static hxq_status next_scanned(hxq_cursor *c, const void **id, uint32_t *idlen,
         if (c->left != UINT64_MAX)
             c->left--;
         if (id)
-            *id = k + 3 + c->nlen;
+            *id = i;
         if (idlen)
-            *idlen = kl - 3 - c->nlen;
+            *idlen = il;
         if (doc)
             *doc = c->val.p;
         if (len)
-            *len = vl;
+            *len = c->val.n;
         return HXQ_OK;
     }
 }
 
-/* The next sorted result: its document read again by key. */
+/* SORTED and GROUPED: the next kept result, its document read again. */
 static hxq_status next_sorted(hxq_cursor *c, const void **id, uint32_t *idlen,
                               const void **doc, size_t *len)
 {
     const sentry *e;
     uint32_t klen, vlen = 0;
     hxq_status s;
-    if (c->pos >= c->end)
-        return HXQ_NOT_FOUND;
+    while (c->pos >= c->end) {
+        if (c->done || c->mode != M_GROUPED || c->left == 0)
+            return HXQ_NOT_FOUND;
+        s = next_group(c);
+        if (s != HXQ_OK)
+            return s;
+    }
     e = c->e[c->pos];
     klen = 3 + c->nlen + e->idlen;
     c->key[0] = 0;
@@ -1121,6 +1479,8 @@ static hxq_status next_sorted(hxq_cursor *c, const void **id, uint32_t *idlen,
         return s;
     c->val.n = vlen;
     c->pos++;
+    if (c->mode == M_GROUPED && c->left != UINT64_MAX)
+        c->left--;
     if (id)
         *id = ENTRY_DATA(e) + e->idoff;
     if (idlen)
@@ -1137,8 +1497,8 @@ hxq_status hxq_cursor_next(hxq_cursor *cur, const void **id, uint32_t *idlen,
 {
     if (!cur)
         return HXQ_E_INVALID;
-    return cur->it ? next_scanned(cur, id, idlen, doc, len)
-                   : next_sorted(cur, id, idlen, doc, len);
+    return cur->mode == M_STREAM ? next_streamed(cur, id, idlen, doc, len)
+                                 : next_sorted(cur, id, idlen, doc, len);
 }
 
 void hxq_cursor_close(hxq_cursor *cur)
@@ -1149,6 +1509,15 @@ void hxq_cursor_close(hxq_cursor *cur)
     if (cur->q)
         cur->q->cursors--;
     cursor_free(cur);
+}
+
+const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges)
+{
+    if (mode)
+        *mode = c->mode;
+    if (ranges)
+        *ranges = c->nr;
+    return c->src == SRC_INDEX ? c->ixtext : NULL;
 }
 
 #else

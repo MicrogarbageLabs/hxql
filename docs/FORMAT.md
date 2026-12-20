@@ -230,7 +230,7 @@ documents layer sees them as plain keys.
 | key | value |
 |---|---|
 | `00 64` (`"d"`) *name* `00` *id* | the document: one CBOR map, deterministic, in the subset below |
-| `00 6D` (`"m"`) *name* | the collection's metadata: a CBOR map (empty so far) |
+| `00 6D` (`"m"`) *name* | the collection's metadata: a CBOR map (below) |
 
 * *name*: the collection's name, 1..255 bytes of UTF-8 without `00`. A
   collection exists while it has a document key or a metadata key.
@@ -260,10 +260,23 @@ key    00 64 70 65 6f 70 6c 65 00 61 6e 6e            00 "d" "people" 00 "ann"
 value  a2 63 61 67 65 18 1f 64 6e 61 6d 65 63 41 6e 6e  {"age": 31, "name": "Ann"}
 ```
 
+**Metadata.** A CBOR map. The key `"indexes"`, if there, is an array of
+at most 32 text strings, each a field path (`docs/QUERY.md`) on which the
+collection has a secondary index, in the order they were declared; with
+no indexes the map is empty (`a0`). A reader ignores keys it does not
+know. The indexes themselves are not stored: they are built in memory from
+the documents. Example, indexes on `a` and `n.x`:
+
+```
+value  a1 67 69 6e 64 65 78 65 73 82 61 61 63 6e 2e 78  {"indexes": ["a", "n.x"]}
+```
+
 ## Not in the format
 
 The index (key hash to record offset) lives only in memory. hxql rebuilds
-it on every open by scanning the records.
+it on every open by scanning the records. So do the documents layer's
+secondary indexes, built from the documents the first time a query wants
+one, and again after compaction.
 
 Compaction (`hxq_compact`) is not a format operation either: it writes a
 new 2.0 stream with only the live records, in their old order, ending in

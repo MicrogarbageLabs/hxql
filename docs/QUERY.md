@@ -201,7 +201,35 @@ described with `hxq_query_open` in `include/hxq_doc.h`: `HXQ_NOT_FOUND`
 for a collection that is not there, `HXQ_E_INVALID` for an unbound
 parameter, `HXQ_E_CORRUPT` for a stored document that is not well formed.
 
-## 5. The same query in C
+## 5. Indexes
+
+`hxq_index_create(docs, coll, path)` declares a secondary index on the
+values at a path. **An index never changes a result**: a query gives the
+same documents, in the same order where it has one, with or without
+indexes; it only changes how many documents are read. (Without an order,
+the order results come in may differ, and so may which ones `limit` and
+`offset` pick.)
+
+A query uses at most one index, for one of the conditions joined by the
+top-level `and`s on an indexed path, chosen in this order:
+
+1. `path = v` or `path in [...]`: only the documents with those values
+   are read;
+2. otherwise an `order by` whose first key is an indexed path: documents
+   are read in that order, and with a `limit` reading stops early (when
+   the filter also has ranges on that path, only their part is read);
+3. otherwise ranges (`<`, `<=`, `>`, `>=`) on an indexed path, combined:
+   only the documents in the range are read.
+
+`!=`, `exists`, `not` and conditions under an `or` do not use an index.
+Each document read is checked against the whole filter.
+
+An index lives in memory, 24 to 48 bytes a document. It is built from the
+collection's documents the first time a query wants it (so that query may
+be slow, or `HXQ_E_NOMEM`), kept up to date by every write through the
+docs handle, and built again after `hxq_docs_compact`.
+
+## 6. The same query in C
 
 Every QL query is a call sequence on the builders, and the two give
 identical results (the tests check this on random queries):

@@ -16,6 +16,7 @@
 #include "hxq_internal.h"
 #ifdef HXQ_ENABLE_DOCS
 #include "hxq_doc.h"
+#include "hxq_doc_internal.h"
 #endif
 
 #include <stdio.h>
@@ -415,6 +416,80 @@ static int docs_match(hxq_docs *d, char json[2][DOC_IDS + DOC_MAXW][48])
     return 1;
 }
 
+/* Run `text` over collection c, and drain it: the number of results. */
+static int run_ql(hxq_docs *d, const char *text, uint8_t ids[][8], uint32_t *lens, int max)
+{
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    const void *id;
+    uint32_t idlen;
+    int n = 0;
+    HXREQUIRE_EQ_INT(hxq_query_parse(d, text, strlen(text), &q, NULL, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_open(d, "c", q, &cur), HXQ_OK);
+    while (hxq_cursor_next(cur, &id, &idlen, NULL, NULL) == HXQ_OK) {
+        if (n < max && ids) {
+            memcpy(ids[n], id, idlen);
+            lens[n] = idlen;
+        }
+        n++;
+    }
+    hxq_cursor_close(cur);
+    hxq_query_free(q);
+    return n;
+}
+
+typedef struct
+{
+    unsigned n;
+    char id[8];
+    uint32_t len;
+} doc_order;
+
+static int doc_order_cmp(const void *pa, const void *pb)
+{
+    const doc_order *a = (const doc_order *)pa, *b = (const doc_order *)pb;
+    int c;
+    if (a->n != b->n)
+        return a->n < b->n ? -1 : 1;
+    c = memcmp(a->id, b->id, a->len < b->len ? a->len : b->len);
+    if (c)
+        return c;
+    return a->len < b->len ? -1 : a->len > b->len;
+}
+
+/* The index on c's n gives c's documents of the model in order. */
+static int index_order_matches(hxq_docs *d, char json[2][DOC_IDS + DOC_MAXW][48])
+{
+    static uint8_t ids[DOC_IDS + DOC_MAXW][8];
+    static uint32_t lens[DOC_IDS + DOC_MAXW];
+    doc_order want[DOC_IDS + DOC_MAXW];
+    int id, n = 0, got, k, mode = -1;
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    for (id = 0; id < DOC_IDS + DOC_MAXW; id++) {
+        if (!json[0][id][0])
+            continue;
+        sscanf(json[0][id], "{\"n\":%u", &want[n].n);
+        doc_id(id, want[n].id, &want[n].len);
+        n++;
+    }
+    qsort(want, (size_t)n, sizeof *want, doc_order_cmp);
+    got = run_ql(d, "order by n", ids, lens, DOC_IDS + DOC_MAXW);
+    if (got != n)
+        return 0;
+    for (k = 0; k < n; k++)
+        if (lens[k] != want[k].len || memcmp(ids[k], want[k].id, lens[k]) != 0)
+            return 0;
+    /* and it was the index that gave them */
+    HXREQUIRE_EQ_INT(hxq_query_parse(d, "order by n", 10, &q, NULL, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_open(d, "c", q, &cur), HXQ_OK);
+    if (hxq__cursor_plan(cur, &mode, NULL) == NULL)
+        mode = -1;
+    hxq_cursor_close(cur);
+    hxq_query_free(q);
+    return mode == 2;
+}
+
 static void doc_trial(uint32_t seed)
 {
     static char model[2][DOC_IDS + DOC_MAXW][48];
@@ -433,6 +508,8 @@ static void doc_trial(uint32_t seed)
     o.storage = &st;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
     steps = 1 + (int)(rnd() % 40);
     for (i = 0; i < steps && nw < DOC_MAXW; i++) {
         uint32_t r = rnd() % 10;
@@ -444,6 +521,8 @@ static void doc_trial(uint32_t seed)
             synced = nw;
             continue;
         }
+        if (i == steps / 2) /* builds the index: later writes keep it */
+            run_ql(d, "n > 500", NULL, NULL, 0);
         w->coll = (int)(rnd() % 2);
         w->del = 0;
         snprintf(w->json, sizeof w->json, "{\"n\":%u,\"pad\":\"%0*d\"}", rnd() % 1000,
@@ -488,6 +567,14 @@ static void doc_trial(uint32_t seed)
     if (found < 0)
         hxtests_note("seed %u: no prefix in [%d, %d] matches", seed, synced, nw);
     HXREQUIRE(found >= 0);
+    {
+        const char *p = NULL;
+        HXCHECK_EQ_INT(hxq_index_at(d, "c", 0, &p), HXQ_OK);
+        HXCHECK(p && strcmp(p, "n") == 0);
+        if (!index_order_matches(d, model))
+            hxtests_note("seed %u: the index order is wrong", seed);
+        HXCHECK(index_order_matches(d, model));
+    }
     hxq_docs_close(d);
     hxq_close(db);
 }
