@@ -35,7 +35,11 @@ its milestones in order, one commit each.
 - The documents layer (Phase 3) is built with `-DHXQ_ENABLE_DOCS` (the
   Makefile's `DOCS=1`, the default); its sources compile to nothing
   without it, and `make test DOCS=0` must keep passing. `tests/doc_gen.h`
-  makes random documents, each in two encodings.
+  makes random documents, each in two encodings. Its allocation sweeps
+  live in its own suites (`tests/docs.c`, `tests/query.c`), not nomem.c.
+- `tests/query.c` checks random filters and orders against a model of
+  the semantics written in the test; a change to the semantics changes
+  both.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

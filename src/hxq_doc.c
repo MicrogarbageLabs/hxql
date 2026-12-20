@@ -21,36 +21,7 @@
 #define BLOCK_PREFIX 16   /* hxq_doc_free's size header; keeps alignment */
 #define DROP_CHUNK 16384  /* keys a drop collects per pass */
 
-typedef struct collection
-{
-    char *name;       /* a NUL-terminated copy */
-    uint32_t len;
-    uint64_t count;   /* documents */
-    uint64_t next_id; /* for hxq_doc_insert; 0: none left */
-    int has_meta;     /* hxq_coll_create wrote its 00 'm' key */
-} collection;
-
-struct hxq_docs
-{
-    hxq_db *db;
-    hxq_mem *mem;
-    collection *c;
-    uint32_t n, cap;
-    uint8_t *key;     /* max_key bytes: keys are built here */
-    uint32_t max_key, max_value;
-    hxq_buf buf;      /* the document being written or read */
-    hxq_buf json;
-    uint32_t cursors;
-};
-
-struct hxq_cursor
-{
-    hxq_docs *d;
-    hxq_iter *it;
-    const char *name;
-    uint32_t nlen;
-    hxq_buf val;
-};
+typedef hxq__collection collection;
 
 /* ---- blocks for hxq_doc_free ---------------------------------------------------- */
 
@@ -326,7 +297,7 @@ hxq_status hxq_docs_close(hxq_docs *docs)
 {
     if (!docs)
         return HXQ_OK;
-    if (docs->cursors)
+    if (docs->cursors || docs->queries)
         return HXQ_E_BUSY;
     hxq__db_attach(docs->db, -1);
     docs_free(docs);
@@ -406,8 +377,8 @@ hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
     return HXQ_OK;
 }
 
-/* Is key k[0..kl) a document of the collection name[0..nlen)? */
-static int in_coll(const uint8_t *k, uint32_t kl, const char *name, uint32_t nlen)
+int hxq__docs_in_coll(const uint8_t *k, uint32_t kl, const char *name,
+                      uint32_t nlen)
 {
     return kl > 3 + nlen && k[0] == 0 && k[1] == 'd' &&
            memcmp(k + 2, name, nlen) == 0 && k[2 + nlen] == 0;
@@ -447,7 +418,7 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
         if (s != HXQ_OK)
             break;
         while ((s = hxq_iter_next(it, &kp, &kl, NULL)) == HXQ_OK) {
-            if (!in_coll((const uint8_t *)kp, kl, name, nlen))
+            if (!hxq__docs_in_coll((const uint8_t *)kp, kl, name, nlen))
                 continue;
             if (cap - used < 4 + (size_t)kl)
                 break; /* full: delete these, then look again */
@@ -721,87 +692,15 @@ hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
     return HXQ_OK;
 }
 
-/* ---- cursors ---------------------------------------------------------------------------- */
-
-hxq_status hxq_doc_scan(hxq_docs *docs, const char *coll, hxq_cursor **out)
+hxq_status hxq__docs_coll(hxq_docs *d, const char *name,
+                          const hxq__collection **c)
 {
     uint32_t nlen;
-    collection *c;
-    hxq_cursor *cur;
-    hxq_status s;
-    if (!out)
-        return HXQ_E_INVALID;
-    *out = NULL;
-    if (!docs)
-        return HXQ_E_INVALID;
-    s = name_ok(coll, &nlen);
+    hxq_status s = name_ok(name, &nlen);
     if (s != HXQ_OK)
         return s;
-    c = coll_get(docs, coll, nlen);
-    if (!c)
-        return HXQ_NOT_FOUND;
-    cur = (hxq_cursor *)hxq__alloc(docs->mem, sizeof *cur);
-    if (!cur)
-        return HXQ_E_NOMEM;
-    memset(cur, 0, sizeof *cur);
-    cur->d = docs;
-    cur->name = c->name; /* the list cannot change while a cursor is open */
-    cur->nlen = nlen;
-    hxq__buf_init(&cur->val, docs->mem);
-    s = hxq_iter_open(docs->db, &cur->it);
-    if (s != HXQ_OK) {
-        hxq__free(docs->mem, cur, sizeof *cur);
-        return s;
-    }
-    docs->cursors++;
-    *out = cur;
-    return HXQ_OK;
-}
-
-hxq_status hxq_cursor_next(hxq_cursor *cur, const void **id, uint32_t *idlen,
-                           const void **doc, size_t *len)
-{
-    const void *kp;
-    uint32_t kl, vl;
-    hxq_status s;
-    if (!cur)
-        return HXQ_E_INVALID;
-    while ((s = hxq_iter_next(cur->it, &kp, &kl, &vl)) == HXQ_OK) {
-        const uint8_t *k = (const uint8_t *)kp;
-        if (!in_coll(k, kl, cur->name, cur->nlen))
-            continue;
-        cur->val.n = 0;
-        if (hxq__buf_reserve(&cur->val, vl ? vl : 1) != 0) {
-            cur->val.nomem = 0;
-            return HXQ_E_NOMEM;
-        }
-        s = hxq_iter_value(cur->it, cur->val.p, vl, &vl);
-        if (s != HXQ_OK)
-            return s;
-        cur->val.n = vl;
-        if (id)
-            *id = k + 3 + cur->nlen;
-        if (idlen)
-            *idlen = kl - 3 - cur->nlen;
-        if (doc)
-            *doc = cur->val.p;
-        if (len)
-            *len = vl;
-        return HXQ_OK;
-    }
-    return s;
-}
-
-void hxq_cursor_close(hxq_cursor *cur)
-{
-    hxq_docs *d;
-    if (!cur)
-        return;
-    d = cur->d;
-    hxq_iter_close(cur->it);
-    hxq__buf_free(&cur->val);
-    hxq__free(d->mem, cur, sizeof *cur);
-    d->cursors--;
+    *c = coll_get(d, name, nlen);
+    return *c ? HXQ_OK : HXQ_NOT_FOUND;
 }
 
 #else

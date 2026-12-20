@@ -702,6 +702,138 @@ void hxq__path_free(hxq_mem *mem, hxq_path *path)
         hxq__free(mem, path, path->bytes);
 }
 
+/* ---- comparing values ------------------------------------------------------------- */
+
+int hxq__cbor_class(const uint8_t *p)
+{
+    uint8_t ai = (uint8_t)(p[0] & 31);
+    switch (p[0] >> 5) {
+    case 0:
+    case 1:
+        return HXQ_CL_NUM;
+    case 2:
+        return HXQ_CL_BYTES;
+    case 3:
+        return HXQ_CL_TEXT;
+    case 4:
+        return HXQ_CL_ARRAY;
+    case 5:
+        return HXQ_CL_MAP;
+    case 7:
+        if (ai == 20 || ai == 21)
+            return HXQ_CL_BOOL;
+        if (ai >= 25 && ai <= 27)
+            return HXQ_CL_NUM;
+        return HXQ_CL_NULL; /* null (and nothing else in checked data) */
+    default:
+        return HXQ_CL_NULL;
+    }
+}
+
+static int cmp_u64(uint64_t a, uint64_t b)
+{
+    return a < b ? -1 : a > b;
+}
+
+/* Integers as CBOR has them: neg says major 1 (the value is -1 - arg). */
+static int int_int(int an, uint64_t a, int bn, uint64_t b)
+{
+    if (an != bn)
+        return an ? -1 : 1;
+    return an ? cmp_u64(b, a) : cmp_u64(a, b);
+}
+
+/* The sign of (integer - d), exactly. NaN is above every number. */
+static int int_dbl(int neg, uint64_t arg, double d)
+{
+    uint64_t m;
+    if (d != d)
+        return -1;
+    if (d >= 18446744073709551616.0) /* 2^64 */
+        return -1;
+    if (d < -9223372036854775808.0) /* -2^63 */
+        return 1;
+    if (d >= 0) {
+        if (neg)
+            return -1;
+        m = (uint64_t)d; /* d truncated; exact below 2^64 */
+        if (arg != m)
+            return cmp_u64(arg, m);
+        return d > (double)m ? -1 : 0; /* a fraction left over */
+    }
+    if (!neg)
+        return 1;
+    if (d > -1.0)
+        return -1;
+    m = (uint64_t)(-d); /* the integer -m is d truncated, m in [1, 2^63] */
+    if (arg != m - 1)   /* the integer is -1 - arg */
+        return cmp_u64(m - 1, arg);
+    return -d > (double)m ? 1 : 0;
+}
+
+static int dbl_dbl(double a, double b)
+{
+    int an = a != a, bn = b != b;
+    if (an || bn)
+        return an - bn;
+    return a < b ? -1 : a > b;
+}
+
+static int num_cmp(const hxq_chead *a, const hxq_chead *b)
+{
+    int af = a->major == 7, bf = b->major == 7;
+    if (!af && !bf)
+        return int_int(a->major == 1, a->arg, b->major == 1, b->arg);
+    if (!af)
+        return int_dbl(a->major == 1, a->arg, hxq__cbor_float(b));
+    if (!bf)
+        return -int_dbl(b->major == 1, b->arg, hxq__cbor_float(a));
+    return dbl_dbl(hxq__cbor_float(a), hxq__cbor_float(b));
+}
+
+int hxq__cbor_cmp(const uint8_t *a, size_t an, const uint8_t *b, size_t bn)
+{
+    hxq_chead ha, hb;
+    int ca = hxq__cbor_class(a), cb = hxq__cbor_class(b), r;
+    size_t pa, pb, ka, kb;
+    uint64_t i, na, nb;
+    if (ca != cb)
+        return ca < cb ? -1 : 1;
+    if (hxq__cbor_head(a, an, &ha) != HXQ_OK || hxq__cbor_head(b, bn, &hb) != HXQ_OK)
+        return 0; /* not for unmeasured items */
+    switch (ca) {
+    case HXQ_CL_NULL:
+        return 0;
+    case HXQ_CL_BOOL:
+        return cmp_u64(ha.ai, hb.ai);
+    case HXQ_CL_NUM:
+        return num_cmp(&ha, &hb);
+    case HXQ_CL_TEXT: /* UTF-8 bytewise is code point order */
+    case HXQ_CL_BYTES:
+        na = ha.arg < hb.arg ? ha.arg : hb.arg;
+        r = na ? memcmp(a + ha.len, b + hb.len, (size_t)na) : 0;
+        if (r)
+            return r < 0 ? -1 : 1;
+        return cmp_u64(ha.arg, hb.arg);
+    default: /* arrays element by element, maps key, value, key, ... */
+        na = ca == HXQ_CL_MAP ? 2 * ha.arg : ha.arg;
+        nb = ca == HXQ_CL_MAP ? 2 * hb.arg : hb.arg;
+        pa = ha.len;
+        pb = hb.len;
+        for (i = 0; i < na && i < nb; i++) {
+            if (hxq__cbor_size(a + pa, an - pa, FIND_DEPTH, &ka) != HXQ_OK ||
+                hxq__cbor_size(b + pb, bn - pb, FIND_DEPTH, &kb) != HXQ_OK)
+                return 0;
+            r = hxq__cbor_cmp(a + pa, ka, b + pb, kb);
+            if (r)
+                return r;
+            pa += ka;
+            pb += kb;
+        }
+        return cmp_u64(na, nb);
+    }
+}
+
 #else
 typedef int hxq__cbor_not_built; /* ISO C wants something in a file */
 #endif /* HXQ_ENABLE_DOCS */

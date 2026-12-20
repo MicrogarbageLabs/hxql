@@ -19,6 +19,7 @@
 #define HXQ_DOC_INTERNAL_H
 
 #include "hxq_internal.h"
+#include "hxq_doc.h"
 
 #define HXQ_DOC_MAX_DEPTH 32 /* the default nesting limit */
 
@@ -139,5 +140,61 @@ size_t hxq__dtoa(double d, char *buf);
 /* strtod on text[0..len) written with '.', whatever the locale: the value,
  * or HXQ_E_INVALID if it is not entirely a number. */
 hxq_status hxq__strtod(hxq_mem *mem, const char *text, size_t len, double *out);
+
+/* ---- comparing values (queries, order by) --------------------------------------- */
+
+/* Value classes, in their sort order. */
+enum
+{
+    HXQ_CL_NULL = 1, HXQ_CL_BOOL, HXQ_CL_NUM, HXQ_CL_TEXT, HXQ_CL_BYTES,
+    HXQ_CL_ARRAY, HXQ_CL_MAP
+};
+
+/* The class of the item at p (a valid head). */
+int hxq__cbor_class(const uint8_t *p);
+
+/* Compare items a[0..an) and b[0..bn) (each exactly one item, as
+ * hxq__cbor_size measured it): <0, 0, >0. A total order: by class, then
+ * value (numbers exactly across integers and floats, NaN = NaN above all
+ * else, -0.0 = 0; text and bytes bytewise then by length; arrays element
+ * by element, maps entry by entry, then by count). */
+int hxq__cbor_cmp(const uint8_t *a, size_t an, const uint8_t *b, size_t bn);
+
+/* ---- the docs handle's insides (hxq_doc.c), for queries (hxq_query.c) ------------ */
+
+#ifdef HXQ_ENABLE_DOCS /* hxq_doc.h declares hxq_docs only then */
+
+typedef struct hxq__collection
+{
+    char *name;       /* a NUL-terminated copy */
+    uint32_t len;
+    uint64_t count;   /* documents */
+    uint64_t next_id; /* for hxq_doc_insert; 0: none left */
+    int has_meta;     /* hxq_coll_create wrote its 00 'm' key */
+} hxq__collection;
+
+struct hxq_docs
+{
+    hxq_db *db;
+    hxq_mem *mem;
+    hxq__collection *c;
+    uint32_t n, cap;
+    uint8_t *key;     /* max_key bytes: keys are built here */
+    uint32_t max_key, max_value;
+    hxq_buf buf;      /* the document being written or read */
+    hxq_buf json;
+    uint32_t cursors;
+    uint32_t queries; /* hxq_query_new'd and not freed */
+};
+
+/* The collection called name: HXQ_E_INVALID (bad name), HXQ_NOT_FOUND. */
+hxq_status hxq__docs_coll(hxq_docs *d, const char *name,
+                          const hxq__collection **c);
+
+/* Is key k[0..kl) a document of the collection name[0..nlen)? */
+int hxq__docs_in_coll(const uint8_t *k, uint32_t kl, const char *name,
+                      uint32_t nlen);
+
+#endif /* HXQ_ENABLE_DOCS */
 
 #endif /* HXQ_DOC_INTERNAL_H */

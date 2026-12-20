@@ -44,8 +44,8 @@ typedef struct hxq_cursor hxq_cursor;
  */
 hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out);
 
-/* Detach and free. HXQ_E_BUSY (nothing done) while a cursor is open.
- * NULL is HXQ_OK. */
+/* Detach and free. HXQ_E_BUSY (nothing done) while a cursor or a query
+ * is open. NULL is HXQ_OK. */
 hxq_status hxq_docs_close(hxq_docs *docs);
 
 /* hxq_compact for a database with a docs handle attached. */
@@ -118,7 +118,139 @@ hxq_status hxq_doc_get_json(hxq_docs *docs, const char *coll, const void *id,
 hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
                           uint32_t idlen);
 
-/* ---- reading a whole collection ---------------------------------------------------- */
+/* ---- queries ----------------------------------------------------------------------- */
+
+/*
+ * A query is a filter tree with an order, a limit and an offset, built
+ * here in C (the text QL compiles to the same tree). It belongs to the
+ * docs handle it was made with, and can be run any number of times.
+ *
+ *   hxq_query *q;
+ *   hxq_query_new(docs, &q);
+ *   hxq_query_where(q, hxq_q_and(q, hxq_q_cmp(q, "age", HXQ_GE, hxq_v_int(30)),
+ *                                   hxq_q_cmp(q, "name", HXQ_EQ, hxq_v_param(1))));
+ *   hxq_query_order(q, "age", 1);
+ *   hxq_query_limit(q, 10);
+ *   hxq_query_bind(q, 1, hxq_v_text("Ann"));
+ *   hxq_query_open(docs, "people", q, &cur);  ... hxq_cursor_next ...
+ *
+ * Semantics (docs/QUERY.md):
+ *  - A comparison is true only when the field exists and holds a value of
+ *    the operand's class: null, booleans, numbers (integers and floats
+ *    compared by value, exactly), text (by code point), bytes. Arrays and
+ *    maps match no comparison. NaN equals NaN and is above every other
+ *    number; -0.0 equals 0.
+ *  - HXQ_NE is exactly "not HXQ_EQ": it also matches documents without
+ *    the field, or with a value of another class.
+ *  - Paths (a.b, items[2], "odd.name") reach into maps and arrays; an
+ *    array is never searched implicitly.
+ *  - Order: by each order path in turn, then by id (bytewise). Values
+ *    order by class first (missing < null < booleans < numbers < text <
+ *    bytes < arrays < maps), then by value (arrays element by element,
+ *    maps entry by entry); descending is the exact reverse, per path.
+ *  - Without an order, results come in no particular order.
+ */
+typedef struct hxq_query hxq_query;
+
+/* A node of a query's filter tree; negative when building it failed. */
+typedef int32_t hxq_qn;
+#define HXQ_QN_ERROR (-1)
+
+/* Filters nest at most this deep (and / or chains stay flat). */
+#define HXQ_QUERY_MAX_DEPTH 64
+
+typedef enum hxq_op
+{
+    HXQ_EQ, HXQ_NE, HXQ_LT, HXQ_LE, HXQ_GT, HXQ_GE
+} hxq_op;
+
+typedef enum hxq_vtype
+{
+    HXQ_V_NULL, HXQ_V_BOOL, HXQ_V_INT, HXQ_V_UINT, HXQ_V_FLOAT,
+    HXQ_V_TEXT, HXQ_V_BYTES, HXQ_V_PARAM
+} hxq_vtype;
+
+/* An operand. Text and bytes are copied when used, so they need only
+ * live through the call. */
+typedef struct hxq_value
+{
+    hxq_vtype type;
+    union
+    {
+        int b;
+        int64_t i;
+        uint64_t u;
+        double f;
+        struct { const void *p; size_t n; } s;
+        uint32_t param; /* 1, 2, ...: bound with hxq_query_bind */
+    } v;
+} hxq_value;
+
+hxq_value hxq_v_null(void);
+hxq_value hxq_v_bool(int b);
+hxq_value hxq_v_int(int64_t i);
+hxq_value hxq_v_uint(uint64_t u);
+hxq_value hxq_v_float(double f);
+hxq_value hxq_v_text(const char *s);                /* NUL-terminated UTF-8 */
+hxq_value hxq_v_textn(const char *s, size_t n);     /* UTF-8, n bytes */
+hxq_value hxq_v_bytes(const void *p, size_t n);
+hxq_value hxq_v_param(uint32_t i);                  /* i >= 1 */
+
+/* A new query: every document, in no order, no limit. Free it before
+ * closing the docs handle (hxq_docs_close is HXQ_E_BUSY until then). */
+hxq_status hxq_query_new(hxq_docs *docs, hxq_query **out);
+
+/* HXQ_E_BUSY (nothing done) while a cursor of it is open. NULL is OK. */
+hxq_status hxq_query_free(hxq_query *q);
+
+/*
+ * The builders return a node, or HXQ_QN_ERROR. A failure (a bad path or
+ * value, an operand that is HXQ_QN_ERROR, a node of another query, too
+ * deep, out of memory) is kept: hxq_query_status, hxq_query_where and
+ * hxq_query_open return it, and the query cannot be run. Nodes can be
+ * used any number of times.
+ */
+hxq_qn hxq_q_cmp(hxq_query *q, const char *path, hxq_op op, hxq_value v);
+/* The field equals one of v[0..n) (n 0: never). */
+hxq_qn hxq_q_in(hxq_query *q, const char *path, const hxq_value *v, uint32_t n);
+hxq_qn hxq_q_exists(hxq_query *q, const char *path);
+hxq_qn hxq_q_and(hxq_query *q, hxq_qn a, hxq_qn b);
+hxq_qn hxq_q_or(hxq_query *q, hxq_qn a, hxq_qn b);
+hxq_qn hxq_q_not(hxq_query *q, hxq_qn a);
+/* Every / any of k[0..n): all of none is true, any of none false. */
+hxq_qn hxq_q_all(hxq_query *q, const hxq_qn *k, uint32_t n);
+hxq_qn hxq_q_any(hxq_query *q, const hxq_qn *k, uint32_t n);
+
+/* HXQ_OK, or the failure a builder kept. */
+hxq_status hxq_query_status(const hxq_query *q);
+
+/* Run the filter rooted at node (it replaces any earlier one). */
+hxq_status hxq_query_where(hxq_query *q, hxq_qn node);
+
+/* Then order by path (appended to the order so far); desc: descending. */
+hxq_status hxq_query_order(hxq_query *q, const char *path, int desc);
+
+/* At most limit results, after skipping offset of them. */
+hxq_status hxq_query_limit(hxq_query *q, uint64_t limit);
+hxq_status hxq_query_offset(hxq_query *q, uint64_t offset);
+
+/* Give parameter i (as in hxq_v_param(i)) a value; HXQ_E_INVALID if no
+ * node uses it, or v is itself a parameter. Rebinding is fine. */
+hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v);
+
+/*
+ * Run q over the collection: a cursor over the matching documents.
+ * HXQ_NOT_FOUND if there is no such collection; HXQ_E_INVALID if a
+ * parameter is not bound. With an order, every match is collected and
+ * sorted here (keeping only offset + limit of them when there is a
+ * limit): the ids and order fields in memory, HXQ_E_NOMEM if they do not
+ * fit. While a cursor is open, document writes are HXQ_E_BUSY, and so are
+ * changes to q. q NULL: every document, as hxq_doc_scan.
+ */
+hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
+                          hxq_cursor **out);
+
+/* ---- cursors -------------------------------------------------------------------------- */
 
 /*
  * Every document of the collection, in no particular order (today: as
@@ -128,7 +260,8 @@ hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
 hxq_status hxq_doc_scan(hxq_docs *docs, const char *coll, hxq_cursor **out);
 
 /* The next document: its id and canonical CBOR, valid until the next call
- * or the close. HXQ_NOT_FOUND at the end. */
+ * or the close. HXQ_NOT_FOUND at the end; HXQ_E_CORRUPT if a stored
+ * document is malformed. */
 hxq_status hxq_cursor_next(hxq_cursor *cur, const void **id, uint32_t *idlen,
                            const void **doc, size_t *len);
 
