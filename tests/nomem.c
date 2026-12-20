@@ -1,0 +1,361 @@
+/*
+ * nomem: allocation failure at every allocation hxql makes. One script uses
+ * the whole API: open, puts that grow the storage and the index, overwrites,
+ * deletes, get_alloc, iteration, close, and a reopen that rebuilds. It runs
+ * once per allocation, with that allocation failing, until a run makes no
+ * failing call. Each storage (RAM, file, a caller's own) is swept twice:
+ * only that call fails (a NOMEM must leave the handle fully usable) and
+ * every call from there on fails (cleanup must need no memory).
+ *
+ * After every call: the status is HXQ_OK or HXQ_E_NOMEM (or the expected
+ * NOT_FOUND / BUSY), and the store agrees with a model updated only on
+ * success. After close: no block or byte is left allocated. For files, a
+ * last open without failures must agree with the model too, so a failed
+ * write left nothing in the log. ASan and UBSan watch all of it.
+ *
+ * Public domain (CC0). No warranty.
+ */
+#define HXTESTS_IMPLEMENTATION
+#include "hxtests.h"
+
+#include "hxql.h"
+#include "test_alloc.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define NK 40 /* keys */
+
+typedef enum { ON_RAM, ON_FILE, ON_CUSTOM } where;
+
+typedef struct
+{
+    counting c;
+    hxq_allocator a;
+    where w;
+    const char *path;
+    hxq_storage custom;
+    int has_custom;  /* custom is ours: no handle took it over */
+    int present[NK];
+    char val[NK][48];
+    int nomems;      /* NOMEMs seen in this run */
+    int gave_up;     /* every later call fails: the script stopped early */
+} run;
+
+static char path_buf[1024];
+
+static uint32_t key_of(int i, char *k)
+{
+    /* Some keys long enough to need more than one index read chunk. */
+    if (i % 7 == 0) {
+        memset(k, 'L', 300);
+        return (uint32_t)(300 + sprintf(k + 300, "%d", i));
+    }
+    return (uint32_t)sprintf(k, "key-%d", i);
+}
+
+/* Check a status: OK, or NOMEM (counted), or `other` if that is allowed. */
+static int ok_or_nomem(run *r, hxq_status s, hxq_status other)
+{
+    if (s == HXQ_E_NOMEM) {
+        r->nomems++;
+        return 0;
+    }
+    if (s != HXQ_OK && s != other)
+        HXREQUIRE_EQ_INT(s, HXQ_OK);
+    return s == HXQ_OK;
+}
+
+/* The store holds exactly the model: by get, count and iteration. Done
+ * with the allocator paused, so checking moves no failure point. */
+static void agree(run *r, hxq_db *db)
+{
+    char k[400], v[64];
+    hxq_iter *it = NULL;
+    const void *key;
+    uint32_t kl, n;
+    uint64_t live = 0, walked = 0;
+    hxq_status s;
+    int i;
+
+    r->c.paused = 1;
+    for (i = 0; i < NK; i++) {
+        kl = key_of(i, k);
+        n = 0;
+        s = hxq_get(db, k, kl, v, sizeof v, &n);
+        if (r->present[i]) {
+            live++;
+            HXREQUIRE_EQ_INT(s, HXQ_OK);
+            HXREQUIRE_EQ_UINT(n, strlen(r->val[i]));
+            HXREQUIRE(memcmp(v, r->val[i], n) == 0);
+        } else {
+            HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+        }
+    }
+    HXREQUIRE_EQ_UINT(hxq_count(db), live);
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &it), HXQ_OK);
+    while ((s = hxq_iter_next(it, &key, &kl, NULL)) == HXQ_OK)
+        walked++;
+    HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+    HXREQUIRE_EQ_UINT(walked, live);
+    hxq_iter_close(it);
+    r->c.paused = 0;
+}
+
+static hxq_status open_db(run *r, uint32_t flags, hxq_db **db)
+{
+    hxq_options o;
+    hxq_status s;
+    hxq_options_init(&o);
+    o.alloc = &r->a;
+    o.initial_buckets = 4; /* the index grows during the script */
+    o.max_key_len = 512;
+    if (r->w == ON_RAM) {
+        o.flags = HXQ_OPEN_RAM;
+        return hxq_open(NULL, &o, db);
+    }
+    if (r->w == ON_FILE) {
+        o.flags = flags;
+        return hxq_open(r->path, &o, db);
+    }
+    if (!r->has_custom) {
+        s = hxq_storage_ram(&r->a, &r->custom);
+        if (s != HXQ_OK)
+            return s;
+        r->has_custom = 1;
+    }
+    o.storage = &r->custom;
+    s = hxq_open(NULL, &o, db);
+    if (s == HXQ_OK)
+        r->has_custom = 0; /* the handle owns it now */
+    return s;
+}
+
+/* Open until it works; in the every-call mode, give up after a NOMEM. */
+static hxq_db *open_retry(run *r, uint32_t flags)
+{
+    hxq_db *db = NULL;
+    for (;;) {
+        hxq_status s = open_db(r, flags, &db);
+        if (ok_or_nomem(r, s, HXQ_OK))
+            return db;
+        HXREQUIRE(db == NULL);
+        if (s != HXQ_E_NOMEM || !r->c.fail_once) {
+            r->gave_up = 1;
+            return NULL;
+        }
+    }
+}
+
+static void put(run *r, hxq_db *db, int i, const char *v)
+{
+    char k[400];
+    uint32_t kl = key_of(i, k);
+    hxq_status s = hxq_put(db, k, kl, v, (uint32_t)strlen(v));
+    if (ok_or_nomem(r, s, HXQ_OK)) {
+        r->present[i] = 1;
+        strcpy(r->val[i], v);
+    }
+    agree(r, db);
+}
+
+static void del(run *r, hxq_db *db, int i)
+{
+    char k[400];
+    uint32_t kl = key_of(i, k);
+    hxq_status s = hxq_delete(db, k, kl);
+    if (!r->present[i])
+        HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+    else if (ok_or_nomem(r, s, HXQ_OK))
+        r->present[i] = 0;
+    agree(r, db);
+}
+
+static void get_alloc_all(run *r, hxq_db *db)
+{
+    char k[400];
+    int i;
+    for (i = 0; i < NK; i++) {
+        void *v = (void *)&v; /* not NULL: a failure must clear it */
+        uint32_t kl = key_of(i, k), n = 0;
+        hxq_status s = hxq_get_alloc(db, k, kl, &v, &n);
+        if (!r->present[i]) {
+            HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+            HXREQUIRE(v == NULL);
+            continue;
+        }
+        if (!ok_or_nomem(r, s, HXQ_OK)) {
+            HXREQUIRE(v == NULL);
+            continue;
+        }
+        HXREQUIRE_EQ_UINT(n, strlen(r->val[i]));
+        HXREQUIRE(n == 0 ? v == NULL : memcmp(v, r->val[i], n) == 0);
+        hxq_free(db, v);
+    }
+}
+
+/* An iterator that may fail to open; while open, writes are BUSY (on a
+ * read-only handle they are READONLY first). */
+static void iterate(run *r, hxq_db *db, int readonly)
+{
+    hxq_iter *it = (hxq_iter *)&it;
+    char v[64];
+    uint32_t n;
+    hxq_status s = hxq_iter_open(db, &it);
+    if (!ok_or_nomem(r, s, HXQ_OK)) {
+        HXREQUIRE(it == NULL);
+        return;
+    }
+    HXREQUIRE_EQ_INT(hxq_put(db, "busy", 4, "x", 1),
+                     readonly ? HXQ_E_READONLY : HXQ_E_BUSY);
+    while ((s = hxq_iter_next(it, NULL, NULL, NULL)) == HXQ_OK)
+        HXREQUIRE_EQ_INT(hxq_iter_value(it, v, sizeof v, &n), HXQ_OK);
+    HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+    hxq_iter_close(it);
+}
+
+static void script(run *r)
+{
+    hxq_db *db;
+    char v[48];
+    int i;
+
+    db = open_retry(r, HXQ_OPEN_CREATE);
+    if (!db)
+        return;
+    agree(r, db);
+
+    for (i = 0; i < NK; i++) { /* grows the RAM buffer and the index */
+        sprintf(v, "value %d", i);
+        put(r, db, i, v);
+    }
+    for (i = 0; i < NK; i += 3) {
+        sprintf(v, "a longer replacement value for %d", i);
+        put(r, db, i, v);
+    }
+    put(r, db, 5, ""); /* an empty value */
+    for (i = 1; i < NK; i += 4)
+        del(r, db, i);
+    del(r, db, 1); /* gone already */
+    get_alloc_all(r, db);
+    iterate(r, db, 0);
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+
+    if (r->w != ON_FILE)
+        return; /* the RAM and custom storages went with the handle */
+
+    /* Reopen: the rebuild grows the index from 4 buckets again. */
+    db = open_retry(r, 0);
+    if (!db)
+        return;
+    agree(r, db);
+    put(r, db, NK - 1, "after reopen");
+    del(r, db, 0);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+
+    db = open_retry(r, HXQ_OPEN_READONLY);
+    if (!db)
+        return;
+    agree(r, db);
+    get_alloc_all(r, db);
+    iterate(r, db, 1);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+/* One run with allocation `fail` failing; returns 1 if it never came. */
+static int run_once(where w, long fail, int once)
+{
+    static run r;
+    long failures;
+    memset(&r, 0, sizeof r);
+    r.a = counting_allocator(&r.c, fail);
+    r.c.fail_once = once;
+    r.w = w;
+    if (w == ON_FILE) {
+        snprintf(path_buf, sizeof path_buf, "%s/nomem.db", hxtests_dir());
+        remove(path_buf);
+        r.path = path_buf;
+    }
+
+    script(&r);
+    if (r.has_custom) /* a failed open leaves it to us */
+        r.custom.close(r.custom.ctx);
+    HXREQUIRE_EQ_INT(r.c.live, 0);
+    HXREQUIRE_EQ_UINT(r.c.bytes, 0);
+    failures = r.c.failures;
+    if (once) {
+        HXREQUIRE_EQ_INT(r.nomems, failures); /* every failure reported */
+        HXREQUIRE(!r.gave_up);
+    } else {
+        /* One call may make several failing allocations; it reports one. */
+        HXREQUIRE(failures == 0 ? r.nomems == 0 : r.nomems >= 1);
+    }
+
+    /* Whatever failed, the file holds exactly the successful writes. */
+    if (w == ON_FILE) {
+        hxq_db *db = NULL;
+        hxq_status s;
+        r.a = counting_allocator(&r.c, -1);
+        s = open_db(&r, 0, &db);
+        if (s == HXQ_NOT_FOUND) { /* the very first open never made it */
+            HXREQUIRE(r.gave_up);
+        } else {
+            HXREQUIRE_EQ_INT(s, HXQ_OK);
+            agree(&r, db);
+            hxq_close(db);
+        }
+        remove(path_buf);
+    }
+    return failures == 0;
+}
+
+static void sweep(where w, int once)
+{
+    long fail;
+    for (fail = 0; fail < 5000; fail++)
+        if (run_once(w, fail, once))
+            break;
+    HXREQUIRE(fail > 5);
+    HXREQUIRE(fail < 5000);
+    hxtests_note("%ld allocation points", fail);
+}
+
+HXTEST(script_without_failures)
+{
+    run_once(ON_RAM, -1, 0);
+    run_once(ON_FILE, -1, 0);
+    run_once(ON_CUSTOM, -1, 0);
+}
+
+HXTEST(ram_each_allocation_fails_once, .timeout_ms = 60000)
+{
+    sweep(ON_RAM, 1);
+}
+
+HXTEST(ram_allocations_fail_from_each_point, .timeout_ms = 60000)
+{
+    sweep(ON_RAM, 0);
+}
+
+HXTEST(file_each_allocation_fails_once, .timeout_ms = 60000)
+{
+    sweep(ON_FILE, 1);
+}
+
+HXTEST(file_allocations_fail_from_each_point, .timeout_ms = 60000)
+{
+    sweep(ON_FILE, 0);
+}
+
+HXTEST(custom_storage_each_allocation_fails_once, .timeout_ms = 60000)
+{
+    sweep(ON_CUSTOM, 1);
+}
+
+HXTEST(custom_storage_allocations_fail_from_each_point, .timeout_ms = 60000)
+{
+    sweep(ON_CUSTOM, 0);
+}
+
+HXTESTS_MAIN()

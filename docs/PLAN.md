@@ -139,7 +139,7 @@ Record, 20-byte header then payload:
 4. Index: hash table with growth and deletion, tested with forced collisions.
 5. KV core: open/put/get/delete/exists/close + rebuild-on-reopen; randomized CRUD against a reference model.
 6. Iteration, example program, `docs/FORMAT.md`, README.
-7. Failed-allocation injection via the allocator hooks; ASan/UBSan are on for every test build already.
+7. Failed-allocation injection via the allocator hooks; ASan/UBSan are on for every test build already. Done as `tests/nomem.c`: one script over the whole API, run with each allocation failing (once, and from there on), on RAM, file and custom storage; after each call the store must agree with a model, and nothing may leak.
 
 ## 6. Decisions
 

@@ -27,5 +27,8 @@ its milestones in order, one commit each.
 - `make test` runs everything through hxci, sanitized; `make test-alone`
   runs without it. A single binary: `build/tests/run_tests_core --list`, or
   pass test names.
-- Tests may include `hxq_internal.h` (`-Isrc`). The counting/failing
-  allocator in `tests/core.c` is the pattern for allocation-failure tests.
+- Tests may include `hxq_internal.h` (`-Isrc`). `tests/test_alloc.h` is the
+  counting allocator for allocation-failure tests: fail from call N on, or
+  only call N (`fail_once`), and `paused` to inspect without moving N.
+- `tests/nomem.c` fails every allocation of a script that uses the whole
+  API. A new allocation, or a new API call, belongs in that script.

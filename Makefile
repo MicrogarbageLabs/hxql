@@ -61,13 +61,14 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow
-TEST_SUITES := core format index storage kv
+TEST_SUITES := core format index storage kv nomem
 
 SRC_core   := tests/core.c $(CORE)
 SRC_format := tests/format.c $(CORE)
 SRC_index  := tests/index.c $(CORE)
 SRC_storage := tests/storage.c $(CORE)
 SRC_kv      := tests/kv.c $(CORE)
+SRC_nomem   := tests/nomem.c $(CORE)
 
 # hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
 # depfiles name every test binary)

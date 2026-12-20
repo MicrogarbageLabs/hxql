@@ -6,12 +6,13 @@ source files of [hxds](../hxds) (its avlhash, compiled in), no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** Phase 1, milestones 1-6 of 7. The store works: open (with a
-checked rebuild of the log), put, get, get_alloc, delete, exists, count,
-iteration, sync and close, on the RAM or file storage adapters (POSIX and
-Win32) or your own. Milestone 7 (allocation-failure injection everywhere)
-is next. The plan and API are in [docs/PLAN.md](docs/PLAN.md); the on-disk
-format is specified in [docs/FORMAT.md](docs/FORMAT.md).
+**Status:** Phase 1 is complete: open (with a checked rebuild of the log),
+put, get, get_alloc, delete, exists, count, iteration, sync and close, on
+the RAM or file storage adapters (POSIX and Win32) or your own. Every
+allocation is failed in turn by the tests, which check that nothing changes
+or leaks. Phase 2 (crash recovery policy, compaction) is next. The plan and
+API are in [docs/PLAN.md](docs/PLAN.md); the on-disk format is specified in
+[docs/FORMAT.md](docs/FORMAT.md).
 
 ```c
 #include <stdio.h>
@@ -41,6 +42,9 @@ one.
 
 * **Writes are all or nothing.** A failed put or delete leaves the log and
   the index as they were.
+* **Out of memory is survivable.** Every call that allocates returns
+  `HXQ_E_NOMEM` when the allocator returns NULL, with nothing changed and
+  nothing leaked; the handle stays usable. Closing never allocates.
 * **Data is checked.** Opening checks every record's lengths and CRC, and
   every get checks the record's CRC again. Phase 1 repairs nothing: a
   damaged or torn file is refused with `HXQ_E_CORRUPT`, left untouched.
