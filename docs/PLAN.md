@@ -89,13 +89,15 @@ hxq_status hxq_sync(hxq_db*);   /* Phase 1: flush to adapter; Phase 2 adds fsync
 const char* hxq_status_str(hxq_status);
 ```
 
-Changes made while building it: `hxq_count(db)` returns the number of live keys; the storage functions return 0 or an `hxq_status` (`HXQ_E_NOMEM` from an adapter that ran out of memory, anything else nonzero is `HXQ_E_IO`); `hxq_open` with `o->storage` takes the storage over only on success. Writes are all or nothing: a failed append or index update is truncated away, and if that truncate fails the handle refuses everything with `HXQ_E_IO`. Every `hxq_get` checks the record's CRC.
+Changes made while building it: `hxq_count(db)` returns the number of live keys; the storage functions return 0 or an `hxq_status` (`HXQ_E_NOMEM` from an adapter that ran out of memory, anything else nonzero is `HXQ_E_IO`); `hxq_open` with `o->storage` takes the storage over only on success. Writes are all or nothing: a failed append or index update is truncated away, and if that truncate fails the handle refuses everything with `HXQ_E_IO`. Every `hxq_get` checks the record's CRC. Iteration (milestone 6) walks the log and returns each PUT record the index still points at, so it needs no memory per key; every entry's CRC is checked. While an iterator is open, `hxq_close` returns `HXQ_E_BUSY` and closes nothing, as writes do.
 
 Ownership rules: the library never keeps pointers to caller buffers after a call returns; everything the library allocates is freed by `hxq_free`, `hxq_iter_close` or `hxq_close`.
 
 Storage interface (`hxq_storage.h`): `read(at, buf, n)`, `append(buf, n, &offset)`, `size()`, `sync()`, `truncate(n)`, `close()`, plus a `void* ctx`. Positional reads plus append only, which maps cleanly to flash later.
 
 ## 4. On-disk format v1 (all integers little-endian)
+
+The normative specification is [FORMAT.md](FORMAT.md); this section is the design record.
 
 File header, 32 bytes:
 

@@ -9,6 +9,8 @@
 #                   process, in order. Any build/tests/run_tests_* also runs alone:
 #                   --list, or test names to run just those
 #   make lib        build/libhxql.a, -O2, no sanitizers (hxds' avlhash included)
+#   make examples   build/examples/*, linked against the library (make test builds
+#                   them too, so they keep compiling)
 #   make test-win   every suite for Windows (MinGW-w64, no sanitizers), run alone under
 #                   wine from Linux; on Windows under MSYS2: make test-win WIN_CC=gcc WINE=
 #
@@ -44,6 +46,13 @@ $(B)/libhxql.a: $(LIBOBJ)
 	$(AR) rcs $@ $^
 lib: $(B)/libhxql.a
 -include $(LIBOBJ:.o=.d)
+
+# ---- the examples, -Wpedantic like the library ----------------------------------------------
+EXAMPLES := $(patsubst examples/%.c,$(B)/examples/%,$(wildcard examples/*.c))
+$(B)/examples/%: examples/%.c $(B)/libhxql.a
+	@mkdir -p $(@D)
+	$(CC) $(WARN) $(CFLAGS) -Iinclude $< $(B)/libhxql.a -o $@
+examples: $(EXAMPLES)
 
 # ---- the tests: hxtests binaries (hxci's harness), build/tests/run_tests_<suite> ---------
 # Each suite's objects go in build/tests/obj/<suite>/, compiled with -MD: each depfile names
@@ -88,7 +97,7 @@ $(B)/hxci: $(HXCI_SRC) | $(B)
 	@test -n "$(HXCI_SRC)" || { echo "hxci not found at $(HXCI): clone it there, or set HXCI=path (make test-alone runs without it)"; exit 1; }
 	$(CC) -std=c99 -O2 -I$(HXCI)/include $(HXCI_SRC) -pthread -o $@
 
-test: $(TEST_SUITES:%=$(T)/run_tests_%) $(B)/hxci
+test: $(TEST_SUITES:%=$(T)/run_tests_%) $(B)/hxci $(EXAMPLES)
 	$(B)/hxci run $(TEST_SUITES:%=%/) $(HXCI_ARGS)
 
 test-alone: $(TEST_SUITES:%=$(T)/run_tests_%)
@@ -108,4 +117,4 @@ test-win: $(TEST_SUITES:%=$(WT)/run_tests_%.exe)
 clean:
 	rm -rf $(B)
 
-.PHONY: all lib test test-alone test-win clean
+.PHONY: all lib examples test test-alone test-win clean

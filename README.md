@@ -6,11 +6,50 @@ source files of [hxds](../hxds) (its avlhash, compiled in), no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** Phase 1, milestones 1-5 of 7. The store works: open (with a
-checked rebuild of the log), put, get, get_alloc, delete, exists, sync and
-close, on the RAM or file storage adapters (POSIX and Win32) or your own.
-Iteration, the example and docs/FORMAT.md come next. The plan, API and
-on-disk format are in [docs/PLAN.md](docs/PLAN.md).
+**Status:** Phase 1, milestones 1-6 of 7. The store works: open (with a
+checked rebuild of the log), put, get, get_alloc, delete, exists, count,
+iteration, sync and close, on the RAM or file storage adapters (POSIX and
+Win32) or your own. Milestone 7 (allocation-failure injection everywhere)
+is next. The plan and API are in [docs/PLAN.md](docs/PLAN.md); the on-disk
+format is specified in [docs/FORMAT.md](docs/FORMAT.md).
+
+```c
+#include <stdio.h>
+#include "hxql.h"
+
+hxq_options o;
+hxq_db *db;
+char buf[64];
+uint32_t n;
+
+hxq_options_init(&o);
+o.flags = HXQ_OPEN_CREATE;
+if (hxq_open("my.db", &o, &db) == HXQ_OK) {
+    hxq_put(db, "name", 4, "hxql", 4);
+    if (hxq_get(db, "name", 4, buf, sizeof buf, &n) == HXQ_OK)
+        printf("%.*s\n", (int)n, buf);
+    hxq_close(db);   /* syncs */
+}
+```
+
+[examples/kv_basic.c](examples/kv_basic.c) does a little more: deletes,
+iteration and a read-only reopen. Every call returns an `hxq_status`
+(`hxq_status_str` names it); [include/hxql.h](include/hxql.h) documents each
+one.
+
+### What to know
+
+* **Writes are all or nothing.** A failed put or delete leaves the log and
+  the index as they were.
+* **Data is checked.** Opening checks every record's lengths and CRC, and
+  every get checks the record's CRC again. Phase 1 repairs nothing: a
+  damaged or torn file is refused with `HXQ_E_CORRUPT`, left untouched.
+* **Iterators freeze the store.** While one is open, writes and
+  `hxq_close` return `HXQ_E_BUSY`; reads still work.
+* **The log only grows.** Overwrites and deletes add records; there is no
+  compaction yet (Phase 2). The index is rebuilt in memory on every open.
+* **One handle, one thread.** A handle is not thread-safe, and nothing
+  stops two processes opening the same file; don't.
 
 ## Using it
 
@@ -25,6 +64,7 @@ hxds (a sibling checkout at `../hxds`, or `HXDS=path`) with
 make test         # every suite, sanitized, through hxci (HXCI=../hxci)
 make test-alone   # the same binaries without hxci
 make lib          # build/libhxql.a
+make examples     # build/examples/kv_basic
 make test-win     # the suites for Windows (MinGW-w64), run under wine
 ```
 

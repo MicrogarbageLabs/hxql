@@ -1,6 +1,6 @@
 /*
  * hxq_db.c - the store: open (with the rebuild scan), close, put, get,
- * delete, exists, sync.
+ * delete, exists, sync, and iteration.
  *
  * The log is the file header followed by records. The index maps each
  * live key to the offset of its newest PUT record. A write appends its
@@ -26,8 +26,27 @@ struct hxq_db
     uint64_t end;     /* the storage's size: where the next record goes */
     uint8_t *keybuf;  /* max_key_len bytes, for the rebuild */
     uint8_t *scratch; /* SCRATCH bytes */
+    uint32_t iters;   /* open iterators: writes and close are HXQ_E_BUSY */
     int readonly;
     int failed;       /* log and index may disagree: refuse everything */
+};
+
+/*
+ * An iterator walks the log from the first record and returns each PUT
+ * record the index still points at, so every live key comes once, in the
+ * order its newest value was written. Nothing is written while one is open,
+ * so the log and the index hold still under it.
+ */
+struct hxq_iter
+{
+    hxq_db *db;
+    uint64_t pos;  /* the next record to look at */
+    uint64_t cur;  /* the current entry's record; valid if has_cur */
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    hxq_status err; /* sticky: HXQ_NOT_FOUND at the end, or the error */
+    int has_cur;
+    uint8_t *key;  /* max_key_len bytes, right after this struct */
 };
 
 /* ---- storage helpers ------------------------------------------------------- */
@@ -269,6 +288,8 @@ hxq_status hxq_close(hxq_db *db)
     hxq_status s = HXQ_OK;
     if (!db)
         return HXQ_OK;
+    if (db->iters)
+        return HXQ_E_BUSY; /* the iterators hold pointers into the handle */
     if (!db->readonly && !db->failed)
         s = st_status(db->st.sync(db->st.ctx));
     db->st.close(db->st.ctx);
@@ -331,6 +352,8 @@ hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
         return HXQ_E_TOO_LARGE;
     if (db->readonly)
         return HXQ_E_READONLY;
+    if (db->iters)
+        return HXQ_E_BUSY;
 
     s = append_record(db, HXQ_OP_PUT, key, klen, val, vlen, &off);
     if (s != HXQ_OK)
@@ -349,6 +372,8 @@ hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
         return s;
     if (db->readonly)
         return HXQ_E_READONLY;
+    if (db->iters)
+        return HXQ_E_BUSY;
     s = hxq__index_find(&db->ix, key, klen, NULL);
     if (s != HXQ_OK)
         return s; /* HXQ_NOT_FOUND: nothing to delete, nothing written */
@@ -474,4 +499,110 @@ hxq_status hxq_sync(hxq_db *db)
 uint64_t hxq_count(const hxq_db *db)
 {
     return db ? hxq__index_count(&db->ix) : 0;
+}
+
+/* ---- iteration -------------------------------------------------------------- */
+
+hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out)
+{
+    hxq_iter *it;
+    if (!out)
+        return HXQ_E_INVALID;
+    *out = NULL;
+    if (!db)
+        return HXQ_E_INVALID;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (db->iters == (uint32_t)-1)
+        return HXQ_E_BUSY;
+    it = (hxq_iter *)hxq__alloc(&db->mem, sizeof *it + db->opt.max_key_len);
+    if (!it)
+        return HXQ_E_NOMEM;
+    memset(it, 0, sizeof *it);
+    it->db = db;
+    it->pos = HXQ_HEADER_SIZE;
+    it->err = HXQ_OK;
+    it->key = (uint8_t *)(it + 1);
+    db->iters++;
+    *out = it;
+    return HXQ_OK;
+}
+
+/* The next live record at or after it->pos, CRC-checked, into it->cur. */
+static hxq_status iter_step(hxq_iter *it)
+{
+    hxq_db *db = it->db;
+    while (it->pos < db->end) {
+        uint64_t off = it->pos, kat = off + HXQ_RECORD_HEADER_SIZE, live;
+        uint32_t crc;
+        hxq_status s = read_header(db, off, it->hdr, &it->r);
+        if (s != HXQ_OK)
+            return s;
+        it->pos = kat + it->r.klen + it->r.vlen;
+        if (it->r.op != HXQ_OP_PUT)
+            continue;
+        crc = hxq__crc32c(0, it->hdr, 16);
+        s = crc_span(db, kat, it->r.klen, it->key, &crc);
+        if (s == HXQ_OK)
+            s = crc_span(db, kat + it->r.klen, it->r.vlen, NULL, &crc);
+        if (s != HXQ_OK)
+            return s;
+        if (crc != it->r.crc)
+            return HXQ_E_CORRUPT;
+        s = hxq__index_find(&db->ix, it->key, it->r.klen, &live);
+        if (s == HXQ_NOT_FOUND || (s == HXQ_OK && live != off))
+            continue; /* deleted, or overwritten later in the log */
+        if (s != HXQ_OK)
+            return s;
+        it->cur = off;
+        return HXQ_OK;
+    }
+    return HXQ_NOT_FOUND;
+}
+
+hxq_status hxq_iter_next(hxq_iter *it, const void **key, uint32_t *klen,
+                         uint32_t *vlen)
+{
+    hxq_status s;
+    if (!it)
+        return HXQ_E_INVALID;
+    it->has_cur = 0;
+    if (it->err != HXQ_OK)
+        return it->err;
+    if (it->db->failed)
+        return HXQ_E_IO;
+    s = iter_step(it);
+    if (s != HXQ_OK) {
+        it->err = s;
+        return s;
+    }
+    it->has_cur = 1;
+    if (key)
+        *key = it->key;
+    if (klen)
+        *klen = it->r.klen;
+    if (vlen)
+        *vlen = it->r.vlen;
+    return HXQ_OK;
+}
+
+hxq_status hxq_iter_value(hxq_iter *it, void *buf, uint32_t cap, uint32_t *vlen)
+{
+    if (!it || !it->has_cur)
+        return HXQ_E_INVALID;
+    if (vlen)
+        *vlen = it->r.vlen;
+    if (it->r.vlen > cap || (it->r.vlen && !buf))
+        return HXQ_E_TOO_LARGE;
+    return read_value(it->db, it->cur, it->hdr, &it->r, buf);
+}
+
+void hxq_iter_close(hxq_iter *it)
+{
+    hxq_db *db;
+    if (!it)
+        return;
+    db = it->db;
+    db->iters--;
+    hxq__free(&db->mem, it, sizeof *it + db->opt.max_key_len);
 }

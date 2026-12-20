@@ -169,6 +169,27 @@ HXTEST(record_golden)
                                       golden_put + 23), HXQ_OK);
 }
 
+/* docs/FORMAT.md's tombstone example. */
+HXTEST(tombstone_golden)
+{
+    static const uint8_t golden_del[] = {
+        0x02, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x94, 0x32, 0xe4, 0x02, 'k', 'e', 'y'
+    };
+    uint8_t b[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    HXREQUIRE_EQ_INT(hxq__record_encode(b, HXQ_OP_DELETE, "key", 3, NULL, 0),
+                     HXQ_OK);
+    HXCHECK_EQ_MEM(b, golden_del, HXQ_RECORD_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__record_decode(golden_del, 16, 16, sizeof golden_del, &r),
+                     HXQ_OK);
+    HXCHECK_EQ_UINT(r.op, HXQ_OP_DELETE);
+    HXCHECK_EQ_UINT(r.vlen, 0);
+    HXCHECK_EQ_INT(hxq__record_verify(golden_del, &r, golden_del + 20, NULL),
+                   HXQ_OK);
+}
+
 HXTEST(record_roundtrip)
 {
     uint8_t b[HXQ_RECORD_HEADER_SIZE], key[300], val[1000];

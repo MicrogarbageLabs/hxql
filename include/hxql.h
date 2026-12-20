@@ -6,8 +6,8 @@
  * One hxq_db is single-writer, single-process: do not use one handle from
  * two threads at once. (Documented, not enforced.)
  *
- * Phase 1 is being built a milestone at a time; this header declares only
- * what exists so far. The full planned API is in docs/PLAN.md.
+ * This is the Phase 1 API. The on-disk format is specified in
+ * docs/FORMAT.md; the plan for later phases is in docs/PLAN.md.
  *
  * Public domain (CC0). No warranty.
  */
@@ -111,7 +111,9 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
 hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out);
 
 /* Sync (unless read-only), close the storage, free everything. Returns the
- * sync's status; the handle is gone either way. NULL is HXQ_OK. */
+ * sync's status; the handle is gone either way. NULL is HXQ_OK. While an
+ * iterator is open it is HXQ_E_BUSY and nothing is closed: close the
+ * iterators first. */
 hxq_status hxq_close(hxq_db *db);
 
 /*
@@ -120,7 +122,8 @@ hxq_status hxq_close(hxq_db *db);
  * on any error the log and the index are as they were. If that cannot be
  * guaranteed (the storage failed to roll a partial append back), the handle
  * turns failed and every later call returns HXQ_E_IO; close and reopen.
- * Read-only handles return HXQ_E_READONLY.
+ * Read-only handles return HXQ_E_READONLY; while an iterator is open,
+ * writes return HXQ_E_BUSY.
  */
 hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
                    const void *val, uint32_t vlen);
@@ -150,5 +153,41 @@ hxq_status hxq_sync(hxq_db *db);
 
 /* Live keys. */
 uint64_t hxq_count(const hxq_db *db);
+
+/* ---- iteration ---------------------------------------------------------------- */
+
+/*
+ * Every live key once. The order is unspecified (today: the order in which
+ * each key's current value was written). Any number of iterators may be
+ * open; while one is, hxq_put and hxq_delete return HXQ_E_BUSY and
+ * hxq_close refuses, so the set being walked cannot change. Reads are fine.
+ *
+ *     hxq_iter *it;
+ *     const void *k; uint32_t kl, vl;
+ *     if (hxq_iter_open(db, &it) == HXQ_OK) {
+ *         while (hxq_iter_next(it, &k, &kl, &vl) == HXQ_OK)
+ *             ...;   (hxq_iter_value(it, buf, cap, &vl) for the value)
+ *         hxq_iter_close(it);
+ *     }
+ */
+hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out);
+
+/*
+ * Step to the next entry: *key points at its klen bytes, valid until the
+ * next hxq_iter_next or hxq_iter_close; *vlen is its value's length. Any
+ * of key, klen, vlen may be NULL. Each entry's record has its CRC checked.
+ * HXQ_NOT_FOUND at the end; after the end or an error, every later call
+ * returns the same status.
+ */
+hxq_status hxq_iter_next(hxq_iter *it, const void **key, uint32_t *klen,
+                         uint32_t *vlen);
+
+/* The current entry's value, as hxq_get copies it out (TOO_LARGE with *vlen
+ * set if cap is too small; the CRC is checked again). HXQ_E_INVALID if there
+ * is no current entry: before the first next, or after the end or an error. */
+hxq_status hxq_iter_value(hxq_iter *it, void *buf, uint32_t cap, uint32_t *vlen);
+
+/* Free the iterator. NULL is fine. */
+void hxq_iter_close(hxq_iter *it);
 
 #endif /* HXQL_H */

@@ -2,6 +2,7 @@
  * kv: the store - open, put, get, delete, exists, close, and the rebuild on
  * reopen. Allocation and storage failures are injected at every step; a
  * random run is checked against a model, with reopens along the way.
+ * Iteration is checked here too, against the same model.
  *
  * Public domain (CC0). No warranty.
  */
@@ -89,15 +90,21 @@ typedef struct
     hxq_storage inner;
     long appends, reads, truncates; /* calls so far */
     long fail_append, fail_read, fail_truncate; /* fail the call with this index; -1 never */
+    long flip_at; /* >= 0: reads see this byte inverted, as if it rotted */
     int closed;
 } faulty;
 
 static int f_read(void *ctx, uint64_t at, void *buf, size_t n)
 {
     faulty *f = (faulty *)ctx;
+    int r;
     if (f->reads++ == f->fail_read)
         return -1;
-    return f->inner.read(f->inner.ctx, at, buf, n);
+    r = f->inner.read(f->inner.ctx, at, buf, n);
+    if (r == 0 && f->flip_at >= 0 && (uint64_t)f->flip_at >= at &&
+        (uint64_t)f->flip_at - at < n)
+        ((uint8_t *)buf)[f->flip_at - (long)at] ^= 0xFF;
+    return r;
 }
 
 static int f_append(void *ctx, const void *buf, size_t n, uint64_t *off)
@@ -138,7 +145,7 @@ static hxq_storage faulty_storage(faulty *f)
 {
     hxq_storage st;
     memset(f, 0, sizeof *f);
-    f->fail_append = f->fail_read = f->fail_truncate = -1;
+    f->fail_append = f->fail_read = f->fail_truncate = f->flip_at = -1;
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &f->inner), HXQ_OK);
     st.read = f_read;
     st.append = f_append;
@@ -606,6 +613,209 @@ HXTEST(allocation_failure_at_every_step)
     hxtests_note("%ld allocation points", fail);
 }
 
+/* ---- iteration --------------------------------------------------------------- */
+
+/* Every entry as "k=v;", in iteration order. */
+static const char *iter_all(hxq_db *db)
+{
+    static char out[4096];
+    hxq_iter *it = NULL;
+    const void *k;
+    uint32_t kl, vl;
+    size_t n = 0;
+    hxq_status s;
+
+    out[0] = 0;
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &it), HXQ_OK);
+    while ((s = hxq_iter_next(it, &k, &kl, &vl)) == HXQ_OK) {
+        uint32_t got = 0;
+        HXREQUIRE(n + kl + vl + 2 < sizeof out);
+        memcpy(out + n, k, kl);
+        n += kl;
+        out[n++] = '=';
+        HXCHECK_EQ_INT(hxq_iter_value(it, out + n, vl, &got), HXQ_OK);
+        HXCHECK_EQ_UINT(got, vl);
+        n += vl;
+        out[n++] = ';';
+    }
+    HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+    out[n] = 0;
+    hxq_iter_close(it);
+    return out;
+}
+
+HXTEST(iterate_live_keys)
+{
+    hxq_db *db = open_ram();
+    HXREQUIRE(db != NULL);
+    HXCHECK_EQ_STR(iter_all(db), "");
+
+    put_s(db, "a", "1");
+    put_s(db, "b", "2");
+    put_s(db, "c", "3");
+    put_s(db, "b", "two");
+    put_s(db, "e", "");
+    HXCHECK_EQ_INT(hxq_delete(db, "a", 1), HXQ_OK);
+    put_s(db, "d", "4");
+    HXCHECK_EQ_INT(hxq_delete(db, "d", 1), HXQ_OK);
+    /* Today's order: when each key's current value was written. */
+    HXCHECK_EQ_STR(iter_all(db), "c=3;b=two;e=;");
+    hxq_close(db);
+}
+
+HXTEST(iterate_after_reopen_and_read_only)
+{
+    const char *p = test_path("iter.db");
+    hxq_db *db = NULL;
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_CREATE, &db), HXQ_OK);
+    put_s(db, "x", "1");
+    put_s(db, "y", "2");
+    put_s(db, "x", "3");
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &db), HXQ_OK);
+    HXCHECK_EQ_STR(iter_all(db), "y=2;x=3;");
+    hxq_close(db);
+}
+
+HXTEST(writes_and_close_are_busy_during_iteration)
+{
+    hxq_db *db = open_ram();
+    hxq_iter *a = NULL, *b = NULL;
+    const void *k;
+    uint32_t kl;
+    HXREQUIRE(db != NULL);
+    put_s(db, "k", "v");
+
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &a), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &b), HXQ_OK);
+    HXCHECK_EQ_INT(put_s(db, "k", "w"), HXQ_E_BUSY);
+    HXCHECK_EQ_INT(put_s(db, "new", "w"), HXQ_E_BUSY);
+    HXCHECK_EQ_INT(hxq_delete(db, "k", 1), HXQ_E_BUSY);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_E_BUSY);
+    /* Reads still work, and both iterators walk independently. */
+    HXCHECK_EQ_STR(get_s(db, "k"), "v");
+    HXCHECK_EQ_INT(hxq_exists(db, "k", 1), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_iter_next(a, &k, &kl, NULL), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_iter_next(a, &k, &kl, NULL), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_iter_next(b, NULL, NULL, NULL), HXQ_OK);
+    hxq_iter_close(a);
+    HXCHECK_EQ_INT(put_s(db, "k", "w"), HXQ_E_BUSY); /* b is still open */
+    hxq_iter_close(b);
+    hxq_iter_close(NULL);
+
+    HXCHECK_EQ_INT(put_s(db, "k", "w"), HXQ_OK);
+    HXCHECK_EQ_STR(get_s(db, "k"), "w");
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+HXTEST(iterator_value_and_arguments)
+{
+    hxq_db *db = open_ram();
+    hxq_iter *it = NULL;
+    char buf[8];
+    uint32_t n = 99, kl = 0;
+    const void *k = NULL;
+    HXREQUIRE(db != NULL);
+    put_s(db, "key", "hello");
+
+    HXCHECK_EQ_INT(hxq_iter_open(NULL, &it), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_iter_open(db, NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_iter_next(NULL, &k, &kl, &n), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_iter_value(NULL, buf, sizeof buf, &n), HXQ_E_INVALID);
+
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &it), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_iter_value(it, buf, sizeof buf, &n), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_iter_next(it, &k, &kl, NULL), HXQ_OK);
+    HXCHECK_EQ_UINT(kl, 3);
+    HXCHECK(memcmp(k, "key", 3) == 0);
+    n = 0;
+    HXCHECK_EQ_INT(hxq_iter_value(it, NULL, 0, &n), HXQ_E_TOO_LARGE);
+    HXCHECK_EQ_UINT(n, 5);
+    HXCHECK_EQ_INT(hxq_iter_value(it, buf, 4, &n), HXQ_E_TOO_LARGE);
+    HXCHECK_EQ_INT(hxq_iter_value(it, buf, 5, NULL), HXQ_OK);
+    HXCHECK(memcmp(buf, "hello", 5) == 0);
+    HXCHECK_EQ_INT(hxq_iter_next(it, &k, &kl, &n), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_iter_next(it, &k, &kl, &n), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_iter_value(it, buf, sizeof buf, &n), HXQ_E_INVALID);
+    hxq_iter_close(it);
+    hxq_close(db);
+}
+
+HXTEST(iterator_allocation_failure)
+{
+    counting c;
+    hxq_allocator a = counting_allocator(&c, -1);
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_iter *it = NULL;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.alloc = &a;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    put_s(db, "k", "v");
+
+    c.fail_after = c.calls; /* the very next allocation fails */
+    HXCHECK_EQ_INT(hxq_iter_open(db, &it), HXQ_E_NOMEM);
+    HXCHECK(it == NULL);
+    c.fail_after = -1;
+    HXCHECK_EQ_INT(put_s(db, "k", "w"), HXQ_OK); /* no iterator was counted */
+    HXCHECK_EQ_STR(iter_all(db), "k=w;");
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_UINT(c.live, 0);
+}
+
+HXTEST(iterator_checks_crcs_and_reports_read_errors)
+{
+    hxq_db *db = NULL;
+    hxq_iter *it = NULL;
+    const void *k;
+    faulty f;
+    hxq_storage st;
+    long r;
+
+    /* A value byte rots after open: the rebuild passed, next must not. */
+    st = faulty_storage(&f);
+    db = open_faulty(&f, &st);
+    HXREQUIRE(db != NULL);
+    put_s(db, "a", "apple");
+    put_s(db, "b", "banana");
+    f.flip_at = (long)inner_size(&f) - 1; /* the last byte of "banana" */
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &it), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_iter_next(it, &k, NULL, NULL), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_iter_next(it, &k, NULL, NULL), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq_iter_next(it, &k, NULL, NULL), HXQ_E_CORRUPT);
+    hxq_iter_close(it);
+    hxq_close(db);
+    f.inner.close(f.inner.ctx);
+
+    /* Each read the walk makes, failed in turn. */
+    for (r = 0;; r++) {
+        hxq_status s;
+        int entries = 0;
+        st = faulty_storage(&f);
+        db = open_faulty(&f, &st);
+        HXREQUIRE(db != NULL);
+        put_s(db, "a", "1");
+        put_s(db, "b", "2");
+        HXCHECK_EQ_INT(hxq_delete(db, "a", 1), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_iter_open(db, &it), HXQ_OK);
+        f.fail_read = f.reads + r;
+        while ((s = hxq_iter_next(it, NULL, NULL, NULL)) == HXQ_OK)
+            entries++;
+        hxq_iter_close(it);
+        hxq_close(db);
+        f.inner.close(f.inner.ctx);
+        if (s == HXQ_NOT_FOUND) {
+            HXCHECK_EQ_INT(entries, 1);
+            break;
+        }
+        HXCHECK_EQ_INT(s, HXQ_E_IO);
+        HXREQUIRE(r < 50);
+    }
+    HXCHECK(r > 3);
+}
+
 /* ---- a random run against a model ---------------------------------------------- */
 
 #define MK 97      /* keys */
@@ -638,6 +848,51 @@ static uint32_t model_key(int i, char *k)
     return (uint32_t)(300 + sprintf(k + 300, "%d", i));
 }
 
+/* model_key's i back from a key: its trailing digits. */
+static int model_index(const uint8_t *k, uint32_t kl)
+{
+    int i = 0, mul = 1;
+    while (kl && k[kl - 1] >= '0' && k[kl - 1] <= '9') {
+        i += (k[kl - 1] - '0') * mul;
+        mul *= 10;
+        kl--;
+    }
+    return i;
+}
+
+/* Iterating gives every present key exactly once, with its value. */
+static void check_iteration(hxq_db *db, const slot *m, uint64_t live)
+{
+    static uint8_t buf[MV];
+    static char seen[MK];
+    char k[400];
+    hxq_iter *it = NULL;
+    const void *key;
+    uint32_t kl, vl, n;
+    uint64_t got = 0;
+    hxq_status s;
+
+    memset(seen, 0, sizeof seen);
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &it), HXQ_OK);
+    while ((s = hxq_iter_next(it, &key, &kl, &vl)) == HXQ_OK) {
+        int i = model_index((const uint8_t *)key, kl);
+        HXREQUIRE(i >= 0 && i < MK);
+        HXCHECK_EQ_UINT(model_key(i, k), kl);
+        HXCHECK(memcmp(k, key, kl) == 0);
+        HXCHECK(m[i].present);
+        HXCHECK(!seen[i]);
+        seen[i] = 1;
+        HXCHECK_EQ_UINT(vl, m[i].len);
+        HXCHECK_EQ_INT(hxq_iter_value(it, buf, sizeof buf, &n), HXQ_OK);
+        HXCHECK_EQ_UINT(n, m[i].len);
+        HXCHECK(memcmp(buf, m[i].v, n) == 0);
+        got++;
+    }
+    HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+    HXCHECK_EQ_UINT(got, live);
+    hxq_iter_close(it);
+}
+
 static void check_model(hxq_db *db, const slot *m)
 {
     char k[400];
@@ -657,6 +912,7 @@ static void check_model(hxq_db *db, const slot *m)
         }
     }
     HXCHECK_EQ_UINT(hxq_count(db), live);
+    check_iteration(db, m, live);
 }
 
 static void random_run(const char *path, uint32_t seed)
