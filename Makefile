@@ -61,7 +61,7 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow
-TEST_SUITES := core format index storage kv nomem crash
+TEST_SUITES := core format index storage kv nomem crash lockfcntl
 
 SRC_core   := tests/core.c $(CORE)
 SRC_format := tests/format.c $(CORE)
@@ -70,6 +70,9 @@ SRC_storage := tests/storage.c $(CORE)
 SRC_kv      := tests/kv.c $(CORE)
 SRC_nomem   := tests/nomem.c $(CORE)
 SRC_crash   := tests/crash.c $(CORE)
+# storage.c again, with the POSIX file lock forced onto fcntl record locks
+SRC_lockfcntl  := tests/storage.c $(CORE)
+DEFS_lockfcntl := -DHXQ_NO_OFD_LOCKS
 
 # hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
 # depfiles name every test binary)
@@ -89,7 +92,7 @@ $(T)/obj/hxds/%.o: $(HXDS)/src/%.c
 .SECONDEXPANSION:
 $(T)/obj/%.o: $$(call obj_source,$$@)
 	@mkdir -p $(@D)
-	$(CC) $(TWARN) $(SAN) $(TINC) -MD -MP -MT $@ -MT $(T)/run_tests_$(call obj_suite,$@) -c $< -o $@
+	$(CC) $(TWARN) $(SAN) $(TINC) $(DEFS_$(call obj_suite,$@)) -MD -MP -MT $@ -MT $(T)/run_tests_$(call obj_suite,$@) -c $< -o $@
 
 -include $(sort $(foreach t,$(TEST_SUITES),$(patsubst %.o,%.d,$(call test_objs,$(t)))))
 
@@ -113,8 +116,9 @@ WIN_HXDS := $(HXDS_NAMES:%=$(HXDS)/src/%.c)
 $(WT)/run_tests_%.exe: tests/%.c $(CORE) $(WIN_HXDS) $(wildcard include/*.h src/*.h tests/*.h)
 	@mkdir -p $(@D)
 	$(WIN_CC) $(TWARN) -O1 -g $(TINC) tests/$*.c $(CORE) $(WIN_HXDS) -o $@
-test-win: $(TEST_SUITES:%=$(WT)/run_tests_%.exe)
-	@for t in $(TEST_SUITES); do echo "== $$t (windows)"; $(WINE) $(WT)/run_tests_$$t.exe || exit 1; done
+WIN_SUITES := $(filter-out lockfcntl,$(TEST_SUITES)) # POSIX-only variant
+test-win: $(WIN_SUITES:%=$(WT)/run_tests_%.exe)
+	@for t in $(WIN_SUITES); do echo "== $$t (windows)"; $(WINE) $(WT)/run_tests_$$t.exe || exit 1; done
 
 clean:
 	rm -rf $(B)

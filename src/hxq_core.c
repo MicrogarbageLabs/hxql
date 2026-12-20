@@ -1,6 +1,5 @@
 /*
- * hxq_core.c - options, status names, allocator hooks. (open/put/get/...
- * arrive with milestone 5.)
+ * hxq_core.c - options, status names, allocator hooks.
  *
  * Public domain (CC0). No warranty.
  */
@@ -22,6 +21,7 @@ static const char *const status_names[HXQ_STATUS_COUNT_] = {
     "unsupported format version",
     "read-only",
     "busy (iterator open)",
+    "locked (open elsewhere)",
 };
 
 const char *hxq_status_str(hxq_status s)
@@ -48,7 +48,7 @@ hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out)
     r = *in;
 
     if (r.flags & ~(HXQ_OPEN_CREATE | HXQ_OPEN_READONLY | HXQ_OPEN_RAM |
-                    HXQ_OPEN_SYNC_WRITES))
+                    HXQ_OPEN_SYNC_WRITES | HXQ_OPEN_NOLOCK))
         return HXQ_E_INVALID;
     if ((r.flags & HXQ_OPEN_RAM) &&
         ((r.flags & HXQ_OPEN_READONLY) || r.storage))

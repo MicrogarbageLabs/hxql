@@ -368,7 +368,8 @@ static hxq_status open_storage(const char *path, const hxq_options *o,
         return hxq_storage_ram(o->alloc, st);
     if (!path)
         return HXQ_E_INVALID;
-    return hxq_storage_file(path, o->flags & (HXQ_OPEN_CREATE | HXQ_OPEN_READONLY),
+    return hxq_storage_file(path, o->flags & (HXQ_OPEN_CREATE | HXQ_OPEN_READONLY |
+                                              HXQ_OPEN_NOLOCK),
                             o->alloc, st);
 }
 

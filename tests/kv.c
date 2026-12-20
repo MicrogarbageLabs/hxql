@@ -1240,6 +1240,43 @@ HXTEST(format_1_files_are_read_and_written_as_1)
     HXCHECK_EQ_UINT(img[8], 1);
 }
 
+/* ---- locking, through hxq_open ------------------------------------------------- */
+
+HXTEST(a_second_writer_is_locked_out)
+{
+#if defined(__linux__) || defined(_WIN32)
+    const char *p = test_path("locked.db");
+    hxq_db *a = NULL, *b = (hxq_db *)&b;
+    counting c;
+    hxq_allocator al = counting_allocator(&c, -1);
+    hxq_options o;
+
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_CREATE, &a), HXQ_OK);
+    put_s(a, "k", "v");
+    hxq_options_init(&o);
+    o.alloc = &al;
+    HXCHECK_EQ_INT(hxq_open(p, &o, &b), HXQ_E_LOCKED);
+    HXCHECK(b == NULL);
+    o.flags = HXQ_OPEN_READONLY;
+    HXCHECK_EQ_INT(hxq_open(p, &o, &b), HXQ_E_LOCKED);
+    HXCHECK_EQ_INT(c.live, 0); /* a refused open keeps nothing */
+    HXCHECK_EQ_STR(hxq_status_str(HXQ_E_LOCKED), "locked (open elsewhere)");
+    HXCHECK_EQ_INT(hxq_close(a), HXQ_OK);
+
+    /* Readers together, then a writer once they are gone. */
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &a), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &b), HXQ_OK);
+    HXCHECK_EQ_STR(get_s(b, "k"), "v");
+    hxq_close(a);
+    HXCHECK_EQ_INT(open_file(p, 0, &a), HXQ_E_LOCKED);
+    hxq_close(b);
+    HXREQUIRE_EQ_INT(open_file(p, 0, &a), HXQ_OK);
+    hxq_close(a);
+#else
+    hxtests_note("locks here are per process (tests/storage.c forks)");
+#endif
+}
+
 /* ---- a random run against a model ---------------------------------------------- */
 
 #define MK 97      /* keys */

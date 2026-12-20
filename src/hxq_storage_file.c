@@ -2,6 +2,12 @@
  * hxq_storage_file.c - the file storage adapter, POSIX and Win32. The only
  * source besides tests that includes OS headers.
  *
+ * The file is locked while open (see hxq_storage_file in hxql.h): POSIX
+ * open file description locks where the system has them, else fcntl
+ * record locks (or always, built with -DHXQ_NO_OFD_LOCKS: how the tests
+ * reach that path on Linux); Windows LockFileEx on one byte far past any data, so the
+ * lock never blocks a read.
+ *
  * A file the adapter creates has its directory synced too (POSIX), so its
  * name survives a crash. Appends go at the size this adapter tracks (single
  * writer), written in a loop until complete; if an append fails part-way the file is truncated
@@ -11,6 +17,9 @@
  * Public domain (CC0). No warranty.
  */
 #ifndef _WIN32
+#  if defined(__linux__) && !defined(_GNU_SOURCE)
+#    define _GNU_SOURCE /* glibc declares F_OFD_SETLK only with it */
+#  endif
 #  ifndef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
 #  endif
@@ -43,6 +52,7 @@ typedef struct file
     fd_t fd;
     uint64_t size;
     int readonly;
+    int locked;
 } file;
 
 /* Bytes per OS call: below every platform's per-call limit (Win32 DWORD,
@@ -114,6 +124,36 @@ static int os_truncate(fd_t fd, uint64_t size)
     return 0;
 }
 
+/* The locked byte: far past any real data, so mandatory Windows locks
+ * never block a read or write of the file itself. */
+#define LOCK_LOW  0xFFFFFFFEu
+#define LOCK_HIGH 0x7FFFFFFFu
+
+static hxq_status os_lock(fd_t fd, int exclusive)
+{
+    OVERLAPPED ov;
+    DWORD err;
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = LOCK_LOW;
+    ov.OffsetHigh = LOCK_HIGH;
+    if (LockFileEx(fd, LOCKFILE_FAIL_IMMEDIATELY |
+                           (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0),
+                   0, 1, 0, &ov))
+        return HXQ_OK;
+    err = GetLastError();
+    return (err == ERROR_LOCK_VIOLATION || err == ERROR_IO_PENDING)
+               ? HXQ_E_LOCKED : HXQ_E_IO;
+}
+
+static void os_unlock(fd_t fd)
+{
+    OVERLAPPED ov;
+    memset(&ov, 0, sizeof ov);
+    ov.Offset = LOCK_LOW;
+    ov.OffsetHigh = LOCK_HIGH;
+    UnlockFileEx(fd, 0, 1, 0, &ov); /* closing would too, but later */
+}
+
 static void os_close(fd_t fd)
 {
     CloseHandle(fd);
@@ -138,14 +178,18 @@ static hxq_status os_open(hxq_mem *mem, const char *path, uint32_t flags,
     h = CreateFileW(wpath,
                     (flags & HXQ_OPEN_READONLY) ? GENERIC_READ
                                                 : GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_READ, NULL,
+                    /* sharing is for the lock to decide (and DELETE lets a
+                       compaction rename over the file) */
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL,
                     (flags & HXQ_OPEN_CREATE) ? OPEN_ALWAYS : OPEN_EXISTING,
                     FILE_ATTRIBUTE_NORMAL, NULL);
     err = GetLastError();
     hxq__free(mem, wpath, (size_t)wn * sizeof *wpath);
     if (h == INVALID_HANDLE_VALUE)
         return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
-                   ? HXQ_NOT_FOUND : HXQ_E_IO;
+                   ? HXQ_NOT_FOUND
+                   : err == ERROR_SHARING_VIOLATION ? HXQ_E_LOCKED : HXQ_E_IO;
     *out = h;
     return HXQ_OK;
 }
@@ -224,6 +268,43 @@ static int os_truncate(fd_t fd, uint64_t size)
 static void os_close(fd_t fd)
 {
     close(fd);
+}
+
+/* The whole file, shared or exclusive. Open file description locks
+ * (Linux) belong to this open, so a second open in the same process
+ * conflicts; where they are missing (or the kernel says EINVAL), fcntl
+ * record locks, which belong to the process. */
+static int os_fcntl_lock(fd_t fd, int cmd, struct flock *fl)
+{
+    int r;
+    do
+        r = fcntl(fd, cmd, fl);
+    while (r != 0 && errno == EINTR);
+    return r;
+}
+
+static hxq_status os_lock(fd_t fd, int exclusive)
+{
+    struct flock fl;
+    int r;
+    memset(&fl, 0, sizeof fl); /* l_pid 0, as OFD locks require */
+    fl.l_type = exclusive ? F_WRLCK : F_RDLCK;
+    fl.l_whence = SEEK_SET; /* l_start 0, l_len 0: the whole file */
+#if defined(F_OFD_SETLK) && !defined(HXQ_NO_OFD_LOCKS)
+    r = os_fcntl_lock(fd, F_OFD_SETLK, &fl);
+    if (r != 0 && errno == EINVAL) /* a kernel without them */
+        r = os_fcntl_lock(fd, F_SETLK, &fl);
+#else
+    r = os_fcntl_lock(fd, F_SETLK, &fl);
+#endif
+    if (r == 0)
+        return HXQ_OK;
+    return (errno == EACCES || errno == EAGAIN) ? HXQ_E_LOCKED : HXQ_E_IO;
+}
+
+static void os_unlock(fd_t fd)
+{
+    (void)fd; /* closing the descriptor lets the lock go */
 }
 
 static int os_open_raw(const char *path, int oflags)
@@ -351,6 +432,8 @@ static void file_close(void *ctx)
 {
     file *f = (file *)ctx;
     hxq_mem mem = f->mem;
+    if (f->locked)
+        os_unlock(f->fd);
     os_close(f->fd);
     hxq__free(&mem, f, sizeof *f);
 }
@@ -364,7 +447,7 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
     hxq_status s;
 
     if (!path || !*path || !out ||
-        (flags & ~(HXQ_OPEN_CREATE | HXQ_OPEN_READONLY)) ||
+        (flags & ~(HXQ_OPEN_CREATE | HXQ_OPEN_READONLY | HXQ_OPEN_NOLOCK)) ||
         ((flags & HXQ_OPEN_CREATE) && (flags & HXQ_OPEN_READONLY)))
         return HXQ_E_INVALID;
     s = hxq__mem_init(&mem, alloc);
@@ -374,6 +457,11 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
     if (!f)
         return HXQ_E_NOMEM;
     s = os_open(&mem, path, flags, &fd);
+    if (s == HXQ_OK && !(flags & HXQ_OPEN_NOLOCK)) {
+        s = os_lock(fd, !(flags & HXQ_OPEN_READONLY));
+        if (s != HXQ_OK)
+            os_close(fd);
+    }
     if (s != HXQ_OK) {
         hxq__free(&mem, f, sizeof *f);
         return s;
@@ -382,7 +470,10 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
     f->mem = mem;
     f->fd = fd;
     f->readonly = (flags & HXQ_OPEN_READONLY) != 0;
+    f->locked = !(flags & HXQ_OPEN_NOLOCK);
     if (os_size(fd, &f->size) != 0) {
+        if (f->locked)
+            os_unlock(fd);
         os_close(fd);
         hxq__free(&mem, f, sizeof *f);
         return HXQ_E_IO;

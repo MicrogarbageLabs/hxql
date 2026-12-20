@@ -4,10 +4,11 @@
  * global mutable state, no threads.
  *
  * One hxq_db is single-writer, single-process: do not use one handle from
- * two threads at once. (Documented, not enforced.)
+ * two threads at once (documented, not enforced). Files are locked: one
+ * writer or many readers, across processes (see hxq_storage_file).
  *
- * This is the Phase 1 API. The on-disk format is specified in
- * docs/FORMAT.md; the plan for later phases is in docs/PLAN.md.
+ * The on-disk format is specified in docs/FORMAT.md; the plan, with what
+ * is still to come, in docs/PLAN.md.
  *
  * Public domain (CC0). No warranty.
  */
@@ -35,6 +36,8 @@ typedef enum hxq_status
     HXQ_E_FORMAT,    /* a file of a newer, unknown format major */
     HXQ_E_READONLY,  /* a write on a handle opened read-only */
     HXQ_E_BUSY,      /* a write while an iterator is open */
+    HXQ_E_LOCKED,    /* the file is open elsewhere (another writer, or a
+                        writer while readers have it) */
     HXQ_STATUS_COUNT_
 } hxq_status;
 
@@ -44,6 +47,9 @@ typedef enum hxq_status
 #define HXQ_OPEN_RAM      0x4u /* a growable RAM buffer; `path` is ignored */
 #define HXQ_OPEN_SYNC_WRITES 0x8u /* every put and delete is synced before it
                                      returns (see hxq_sync) */
+#define HXQ_OPEN_NOLOCK   0x10u /* the file adapter takes no lock: for file
+                                   systems without locks; you keep writers
+                                   apart yourself */
 
 /* Limits. The defaults apply when an option is 0; the caps are hard. */
 #define HXQ_DEFAULT_MAX_KEY   (1u << 10) /* 1 KiB */
@@ -89,8 +95,17 @@ hxq_status hxq_storage_ram(const hxq_allocator *alloc, hxq_storage *out);
 /*
  * A file. flags: HXQ_OPEN_CREATE creates it if missing (otherwise a missing
  * file is HXQ_NOT_FOUND); HXQ_OPEN_READONLY opens it read-only: append and
- * truncate then fail, and sync does nothing. Other flags are HXQ_E_INVALID. `path` is
- * UTF-8 on every platform. sync is fsync / FlushFileBuffers.
+ * truncate then fail, and sync does nothing; HXQ_OPEN_NOLOCK takes no lock.
+ * Other flags are HXQ_E_INVALID. `path` is UTF-8 on every platform. sync
+ * is fsync / FlushFileBuffers.
+ *
+ * Locking: a writable open takes an exclusive lock on the file, a read-only
+ * one a shared lock, held until close; a conflict is HXQ_E_LOCKED. So one
+ * writer, or any number of readers. A process that dies lets its locks go.
+ * Linux and Windows: two opens in one process conflict too. Other POSIX
+ * systems use fcntl record locks, which only keep other processes out, and
+ * which a process loses when it closes any descriptor of that file: do not
+ * open one database twice in one process there.
  */
 hxq_status hxq_storage_file(const char *path, uint32_t flags,
                             const hxq_allocator *alloc, hxq_storage *out);
@@ -102,7 +117,8 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
  * exist). Storage, in order: o->storage if set (the handle takes it over on
  * success and closes it at hxq_close; on failure it is left to you), a RAM
  * buffer for HXQ_OPEN_RAM (`path` ignored), else the file at `path` with
- * o->flags' HXQ_OPEN_CREATE / HXQ_OPEN_READONLY.
+ * o->flags' HXQ_OPEN_CREATE / HXQ_OPEN_READONLY / HXQ_OPEN_NOLOCK (see
+ * hxq_storage_file: HXQ_E_LOCKED if another handle has it).
  *
  * An empty storage becomes a new database (its header is written), except
  * read-only, where it is HXQ_E_CORRUPT; so does an unfinished one (at most

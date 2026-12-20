@@ -15,7 +15,7 @@ application
 
 * Pure C99, no third-party dependencies, no global mutable state, no threads.
 * Every allocation goes through the allocator hooks on the handle. Every byte of I/O goes through the storage vtable, so the core never includes `<stdio.h>` or OS headers.
-* Single writer, single process. One `hxq_db*` must not be used from two threads at once; this is documented, not enforced (locking is Phase 2).
+* Single writer, single process. One `hxq_db*` must not be used from two threads at once; this is documented, not enforced. Files are locked (Phase 2, milestone 10): one writer or many readers.
 * The KV engine is fully usable without the document layer.
 
 ## 2. File layout
@@ -206,5 +206,5 @@ The file adapter locks the file: exclusive for a writable open, shared for read-
 
 8. Format 2.0 and sync markers: encode/decode, new databases as 2.0, 1.x still read and written; markers from `hxq_sync`/`hxq_close`; `HXQ_OPEN_SYNC_WRITES`; failed sync fails the handle; directory sync on create; FORMAT.md 2.0. Done. A put now reserves its index slot before appending (`hxq__index_reserve`), so after the append nothing can fail for memory; with `HXQ_OPEN_SYNC_WRITES` the record and its marker are synced before the index changes, and a marker that cannot be appended takes its record with it.
 9. Recovery: the marker search; truncate or ignore the unsynced tail; `hxq_stats` (first fields). Tested with a storage that simulates power cuts: the unsynced tail cut short, zeroed, or with pieces dropped, at every point of a script, checked against a model that allows exactly the prefixes from the last sync on. Done, with two additions: an unfinished new database (at most 32 bytes, each the header's or zero) is started again by a writable open; and 1.x files, which have no markers, drop a tail that is plainly a write cut short (under a record header left, a last record reaching or running past the end, or zeros), so a crash cannot leave one unopenable. A record over the handle's limits whose CRC fails counts as damage (garbage can look like a huge record). The stats call is `hxq_get_stats(db, &st)` (a function cannot share the `hxq_stats` type's name). `tests/crash.c` runs 3000 simulated power cuts.
-10. Locking: `HXQ_E_LOCKED`, `HXQ_OPEN_NOLOCK`, POSIX and Windows (under wine).
+10. Locking: `HXQ_E_LOCKED`, `HXQ_OPEN_NOLOCK`, POSIX and Windows (under wine). Done. The Windows adapter now opens with every share mode (the lock decides; `FILE_SHARE_DELETE` is there for milestone 11's rename) and maps a sharing violation to `HXQ_E_LOCKED`. Tests: two handles in one process (Linux, Windows), a forked process, a process that dies holding the lock; `tests/storage.c` is also built as the suite `lockfcntl` with `-DHXQ_NO_OFD_LOCKS`, so the fcntl record-lock fallback (macOS, BSDs) runs on Linux too.
 11. Compaction: `hxq_compact`, `hxq_compact_to`, `hxq_stats` live bytes (the index entry keeps the value length); the atomic replace in the file adapter; failure injection at every step, and the `nomem` script extended.

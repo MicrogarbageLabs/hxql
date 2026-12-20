@@ -10,8 +10,8 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 put, get, get_alloc, delete, exists, count, iteration, sync and close, on
 the RAM or file storage adapters (POSIX and Win32) or your own, with every
 allocation failed in turn by the tests. Phase 2 is under way: milestones
-8 and 9 (format 2.0 with sync markers, crash recovery) are done; file
-locking and compaction come next. The plan and API are in
+8-10 (format 2.0 with sync markers, crash recovery, file locking) are
+done; compaction comes next. The plan and API are in
 [docs/PLAN.md](docs/PLAN.md); the on-disk format is specified in
 [docs/FORMAT.md](docs/FORMAT.md).
 
@@ -60,8 +60,11 @@ one.
   `hxq_close` return `HXQ_E_BUSY`; reads still work.
 * **The log only grows.** Overwrites and deletes add records; there is no
   compaction yet (Phase 2). The index is rebuilt in memory on every open.
-* **One handle, one thread.** A handle is not thread-safe, and nothing
-  stops two processes opening the same file; don't.
+* **One writer, or many readers.** A file is locked while open: a second
+  writer, or a writer while readers have it, gets `HXQ_E_LOCKED`, in this
+  process or another (on Linux and Windows; elsewhere on POSIX, only other
+  processes are kept out). `HXQ_OPEN_NOLOCK` skips the lock. A handle is
+  not thread-safe: one thread at a time.
 
 ## Using it
 

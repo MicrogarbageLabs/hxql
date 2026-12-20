@@ -1,9 +1,14 @@
 /*
  * storage: the RAM and file adapters. The conformance tests run the same
- * checks against both; the rest are adapter-specific.
+ * checks against both; the rest are adapter-specific. The Makefile builds
+ * this file twice: as the suite "storage", and as "lockfcntl" with
+ * -DHXQ_NO_OFD_LOCKS, so the fcntl record-lock path runs on Linux too.
  *
  * Public domain (CC0). No warranty.
  */
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#  define _POSIX_C_SOURCE 200809L /* fork, waitpid: the cross-process lock test */
+#endif
 #define HXTESTS_IMPLEMENTATION
 #include "hxtests.h"
 
@@ -12,6 +17,20 @@
 
 #include <stdio.h>
 #include <string.h>
+
+#ifndef _WIN32
+#  include <stdlib.h>
+#  include <sys/wait.h>
+#  include <unistd.h>
+#endif
+
+/* Where a second open in this process conflicts with the first (open file
+ * description locks, or Windows); elsewhere only other processes do. */
+#if (defined(__linux__) && !defined(HXQ_NO_OFD_LOCKS)) || defined(_WIN32)
+#  define LOCKS_PER_OPEN 1
+#else
+#  define LOCKS_PER_OPEN 0
+#endif
 
 /* ---- adapters under test ------------------------------------------------- */
 
@@ -283,6 +302,7 @@ HXTEST(file_bad_arguments)
     HXCHECK_EQ_INT(hxq_storage_file(p, HXQ_OPEN_CREATE | HXQ_OPEN_READONLY, NULL, &st),
                    HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_storage_file(p, HXQ_OPEN_RAM, NULL, &st), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_storage_file(p, HXQ_OPEN_SYNC_WRITES, NULL, &st), HXQ_E_INVALID);
 }
 
 HXTEST(file_utf8_path)
@@ -314,5 +334,106 @@ HXTEST(file_allocation_failure)
     st.close(st.ctx);
     HXCHECK_EQ_INT(c.live, 0);
 }
+
+/* ---- locking ---------------------------------------------------------------- */
+
+HXTEST(file_lock_one_writer_or_many_readers)
+{
+    const char *p = test_path("lock.db");
+    counting c;
+    hxq_allocator a = counting_allocator(&c, -1);
+    hxq_storage w, w2, r1, r2;
+
+    if (!LOCKS_PER_OPEN) {
+        hxtests_note("locks here are per process: see the fork test");
+        return;
+    }
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, HXQ_OPEN_CREATE, &a, &w), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_storage_file(p, 0, &a, &w2), HXQ_E_LOCKED);
+    HXCHECK_EQ_INT(hxq_storage_file(p, HXQ_OPEN_CREATE, &a, &w2), HXQ_E_LOCKED);
+    HXCHECK_EQ_INT(hxq_storage_file(p, HXQ_OPEN_READONLY, &a, &r1), HXQ_E_LOCKED);
+    HXCHECK_EQ_INT(c.live, 1); /* the refused opens kept nothing */
+
+    /* The writer can still write, and readers wait for its close. */
+    HXCHECK_EQ_INT(w.append(w.ctx, "data", 4, NULL), 0);
+    w.close(w.ctx);
+
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, HXQ_OPEN_READONLY, &a, &r1), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, HXQ_OPEN_READONLY, &a, &r2), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_storage_file(p, 0, &a, &w), HXQ_E_LOCKED);
+    r1.close(r1.ctx);
+    HXCHECK_EQ_INT(hxq_storage_file(p, 0, &a, &w), HXQ_E_LOCKED); /* r2 still */
+    r2.close(r2.ctx);
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, 0, &a, &w), HXQ_OK);
+
+    /* HXQ_OPEN_NOLOCK neither takes nor checks one. */
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, HXQ_OPEN_NOLOCK, &a, &w2), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, HXQ_OPEN_READONLY | HXQ_OPEN_NOLOCK, &a,
+                                      &r1), HXQ_OK);
+    r1.close(r1.ctx);
+    w2.close(w2.ctx);
+    w.close(w.ctx);
+    HXCHECK_EQ_INT(c.live, 0);
+}
+
+#ifndef _WIN32
+/* Run hxq_storage_file(p, flags) in a child process: its status. */
+static int open_in_child(const char *p, uint32_t flags)
+{
+    int st = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        hxq_storage s;
+        hxq_status r = hxq_storage_file(p, flags, NULL, &s);
+        if (r == HXQ_OK)
+            s.close(s.ctx);
+        _exit((int)r);
+    }
+    HXREQUIRE(pid > 0);
+    HXREQUIRE(waitpid(pid, &st, 0) == pid);
+    HXREQUIRE(WIFEXITED(st));
+    return WEXITSTATUS(st);
+}
+
+HXTEST(file_lock_keeps_other_processes_out)
+{
+    const char *p = test_path("lockproc.db");
+    hxq_storage w, r;
+
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, HXQ_OPEN_CREATE, NULL, &w), HXQ_OK);
+    HXCHECK_EQ_INT(open_in_child(p, 0), HXQ_E_LOCKED);
+    HXCHECK_EQ_INT(open_in_child(p, HXQ_OPEN_READONLY), HXQ_E_LOCKED);
+    HXCHECK_EQ_INT(open_in_child(p, HXQ_OPEN_NOLOCK), HXQ_OK);
+    w.close(w.ctx);
+    HXCHECK_EQ_INT(open_in_child(p, 0), HXQ_OK); /* closing let it go */
+
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, HXQ_OPEN_READONLY, NULL, &r), HXQ_OK);
+    HXCHECK_EQ_INT(open_in_child(p, HXQ_OPEN_READONLY), HXQ_OK);
+    HXCHECK_EQ_INT(open_in_child(p, 0), HXQ_E_LOCKED);
+    r.close(r.ctx);
+}
+
+HXTEST(a_dead_process_lets_its_lock_go)
+{
+    const char *p = test_path("lockdead.db");
+    hxq_storage w;
+    int st = 0;
+    pid_t pid;
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, HXQ_OPEN_CREATE, NULL, &w), HXQ_OK);
+    w.close(w.ctx);
+    pid = fork();
+    if (pid == 0) { /* lock it, then die without closing */
+        hxq_storage s;
+        if (hxq_storage_file(p, 0, NULL, &s) != HXQ_OK)
+            _exit(1);
+        _exit(0);
+    }
+    HXREQUIRE(pid > 0);
+    HXREQUIRE(waitpid(pid, &st, 0) == pid);
+    HXREQUIRE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    HXREQUIRE_EQ_INT(hxq_storage_file(p, 0, NULL, &w), HXQ_OK);
+    w.close(w.ctx);
+}
+#endif
 
 HXTESTS_MAIN()
