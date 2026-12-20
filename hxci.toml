@@ -1,0 +1,8 @@
+# hxci (../hxci, or HXCI=path): the test runner. make test builds the tests and runs
+# them through it; tests run from this folder. The depfiles name the binary each
+# object goes into, so `hxci run --affected` reaches only the binaries a change does.
+temp = "build"
+
+[[binaries]]
+glob = "build/tests/run_tests*"
+depfiles = "build/tests/obj/**/*.d"

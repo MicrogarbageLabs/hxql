@@ -1,0 +1,79 @@
+# hxql -- nothing here is needed to use it: add include/ to your include path
+# and compile src/*.c. This builds the tests and runs them.
+#
+#   make            the tests
+#   make test       every suite, sanitized, run by hxci (HXCI=../hxci: built into
+#                   build/hxci). HXCI_ARGS adds options: --affected (only what changed
+#                   files reach, from the compilers' depfiles), -j N, --junit FILE
+#   make test-alone the same test binaries without hxci: each runs its tests in one
+#                   process, in order. Any build/tests/run_tests_* also runs alone:
+#                   --list, or test names to run just those
+#   make lib        build/libhxql.a, -O2, no sanitizers
+
+CC     ?= cc
+CFLAGS ?= -O2
+WARN   := -std=c99 -Wall -Wextra -Wshadow -Wpedantic
+INC    := -Iinclude
+B      := build
+CORE   := src/hxq_core.c
+SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
+HXCI   ?= ../hxci
+TINC   := $(INC) -Isrc -I$(HXCI)/include
+
+all: test
+
+$(B):
+	mkdir -p $(B)
+
+# ---- the library ------------------------------------------------------------------------
+LIBOBJ := $(CORE:src/%.c=$(B)/lib/%.o)
+$(B)/lib/%.o: src/%.c
+	@mkdir -p $(@D)
+	$(CC) $(WARN) $(CFLAGS) $(INC) -MD -MP -c $< -o $@
+$(B)/libhxql.a: $(LIBOBJ)
+	$(AR) rcs $@ $^
+lib: $(B)/libhxql.a
+-include $(LIBOBJ:.o=.d)
+
+# ---- the tests: hxtests binaries (hxci's harness), build/tests/run_tests_<suite> ---------
+# Each suite's objects go in build/tests/obj/<suite>/, compiled with -MD: each depfile names
+# its object and its test binary, so `hxci run --affected` knows which sources reach which
+# binary, and make which objects to rebuild. The harness itself is C99 but not -Wpedantic
+# clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
+T           := $(B)/tests
+TWARN       := -std=c99 -Wall -Wextra -Wshadow
+TEST_SUITES := core
+
+SRC_core := tests/core.c $(CORE)
+
+test_objs  = $(patsubst %.c,$(T)/obj/$1/%.o,$(SRC_$1))
+obj_suite  = $(firstword $(subst /, ,$(patsubst $(T)/obj/%,%,$1)))
+obj_source = $(patsubst $(T)/obj/$(call obj_suite,$1)/%.o,%.c,$1)
+
+$(foreach t,$(TEST_SUITES),$(eval $(T)/run_tests_$(t): $(call test_objs,$(t))))
+$(T)/run_tests_%:
+	$(CC) $(SAN) $(filter %.o,$^) -o $@
+
+.SECONDEXPANSION:
+$(T)/obj/%.o: $$(call obj_source,$$@)
+	@mkdir -p $(@D)
+	$(CC) $(TWARN) $(SAN) $(TINC) -MD -MP -MT $@ -MT $(T)/run_tests_$(call obj_suite,$@) -c $< -o $@
+
+-include $(foreach t,$(TEST_SUITES),$(patsubst %.o,%.d,$(call test_objs,$(t))))
+
+# hxci itself, from its sources (its own ./build.sh also runs its self-tests)
+HXCI_SRC := $(filter-out $(HXCI)/src/plat_win32.c,$(wildcard $(HXCI)/src/*.c))
+$(B)/hxci: $(HXCI_SRC) | $(B)
+	@test -n "$(HXCI_SRC)" || { echo "hxci not found at $(HXCI): clone it there, or set HXCI=path (make test-alone runs without it)"; exit 1; }
+	$(CC) -std=c99 -O2 -I$(HXCI)/include $(HXCI_SRC) -pthread -o $@
+
+test: $(TEST_SUITES:%=$(T)/run_tests_%) $(B)/hxci
+	$(B)/hxci run $(TEST_SUITES:%=%/) $(HXCI_ARGS)
+
+test-alone: $(TEST_SUITES:%=$(T)/run_tests_%)
+	@for t in $(TEST_SUITES); do echo "== $$t"; $(T)/run_tests_$$t || exit 1; done
+
+clean:
+	rm -rf $(B)
+
+.PHONY: all lib test test-alone clean

@@ -1,0 +1,10 @@
+hxql is dedicated to the public domain under CC0 1.0 Universal.
+
+To the extent possible under law, the authors have waived all copyright
+and related or neighboring rights to this work. This applies to every file
+in this repository, including tests/ref/mix_ref.c, which is the CC0 HX-422
+mixer model it was ported from (see PROVENANCE.md).
+
+https://creativecommons.org/publicdomain/zero/1.0/
+
+No warranty.
