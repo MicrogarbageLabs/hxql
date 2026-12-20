@@ -122,7 +122,7 @@ hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
 
 /*
  * A query is a filter tree with an order, a limit and an offset, built
- * here in C (the text QL compiles to the same tree). It belongs to the
+ * here in C or parsed from text (hxq_query_parse, below). It belongs to the
  * docs handle it was made with, and can be run any number of times.
  *
  *   hxq_query *q;
@@ -249,6 +249,21 @@ hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v);
  */
 hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
                           hxq_cursor **out);
+
+/*
+ * Parse a query in the QL (docs/QUERY.md) into a new query, the same one
+ * the builders would make:
+ *
+ *   age >= 30 and (name = ? or tags[0] in ["a", "b"]) order by age desc limit 10
+ *
+ * text[0..len) need not be NUL-terminated. Then bind its parameters and
+ * open it as any other. HXQ_E_SYNTAX if it does not parse: *err_at (if
+ * not NULL) is the offset of the byte where it went wrong, and *err_msg
+ * (if not NULL) a short message (static); no query is made.
+ */
+hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
+                           hxq_query **out, size_t *err_at,
+                           const char **err_msg);
 
 /* ---- cursors -------------------------------------------------------------------------- */
 

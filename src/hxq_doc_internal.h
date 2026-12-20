@@ -195,6 +195,20 @@ hxq_status hxq__docs_coll(hxq_docs *d, const char *name,
 int hxq__docs_in_coll(const uint8_t *k, uint32_t kl, const char *name,
                       uint32_t nlen);
 
+/* ---- the builders, for the QL (hxq_ql.c) ------------------------------------------ */
+
+enum { HXQ__Q_CMP, HXQ__Q_IN, HXQ__Q_EXISTS };
+
+/* hxq_q_cmp / hxq_q_in / hxq_q_exists (kind) with the path as text[0..plen);
+ * a bad path is kept as HXQ_E_INVALID, and *path_err (if not NULL) gets
+ * the offending byte. */
+hxq_qn hxq__q_leaf(hxq_query *q, int kind, hxq_op op, const char *path,
+                  size_t plen, const hxq_value *v, uint32_t n, size_t *path_err);
+
+/* hxq_query_order with the path as text[0..plen). */
+hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,
+                              int desc, size_t *path_err);
+
 #endif /* HXQ_ENABLE_DOCS */
 
 #endif /* HXQ_DOC_INTERNAL_H */

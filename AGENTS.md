@@ -37,9 +37,11 @@ its milestones in order, one commit each.
   without it, and `make test DOCS=0` must keep passing. `tests/doc_gen.h`
   makes random documents, each in two encodings. Its allocation sweeps
   live in its own suites (`tests/docs.c`, `tests/query.c`), not nomem.c.
-- `tests/query.c` checks random filters and orders against a model of
-  the semantics written in the test; a change to the semantics changes
-  both.
+- `docs/QUERY.md` is normative for the query language and the meaning of
+  queries. `tests/query.c` checks random filters and orders against a
+  model of those rules written in the test, and each one again written in
+  the QL; `tests/ql.c` checks the grammar and the errors. A change to the
+  rules changes QUERY.md, the model and the code together.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

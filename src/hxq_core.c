@@ -22,6 +22,7 @@ static const char *const status_names[HXQ_STATUS_COUNT_] = {
     "read-only",
     "busy (iterator open)",
     "locked (open elsewhere)",
+    "syntax error",
 };
 
 const char *hxq_status_str(hxq_status s)

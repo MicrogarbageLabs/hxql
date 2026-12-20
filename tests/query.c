@@ -3,7 +3,8 @@
  * class rules, exact number comparison, paths, parameters, the builder's
  * errors and limits, order by / limit / offset, the busy rules, malformed
  * documents, random documents and filters against a model written here
- * independently, and allocation failure at every step.
+ * independently (and each written in the QL too, which must give the same
+ * results), and allocation failure at every step.
  *
  * Public domain (CC0). No warranty.
  */
@@ -426,6 +427,19 @@ HXTEST(parameters)
     HXCHECK_EQ_STR(run(d, "t", q, 1), "by,nu,tr"); /* unchanged by those */
     HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
 
+    /* parameters are kept by number: a high one costs no more than 1 */
+    q = nq(d);
+    HXREQUIRE_EQ_INT(hxq_query_where(q, hxq_q_or(q,
+        hxq_q_cmp(q, "x", HXQ_EQ, hxq_v_param(0x7FFFFFFF)),
+        hxq_q_cmp(q, "x", HXQ_EQ, hxq_v_param(1000000)))), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_bind(q, 0x7FFFFFFF, hxq_v_text("1")), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_bind(q, 1000000, hxq_v_null()), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_bind(q, 999999, hxq_v_null()), HXQ_E_INVALID);
+    HXCHECK_EQ_STR(run(d, "t", q, 1), "nu,s1");
+    HXCHECK(hxq_q_exists(q, "x") >= 0);
+    HXCHECK(hxq_q_cmp(q, "x", HXQ_EQ, hxq_v_param(0x80000000u)) == HXQ_QN_ERROR);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+
     /* parameter 3 used, 1 and 2 not: only 3 needs a value */
     q = nq(d);
     HXREQUIRE_EQ_INT(hxq_query_where(q, hxq_q_cmp(q, "x", HXQ_GE, hxq_v_param(3))), HXQ_OK);
@@ -839,6 +853,16 @@ static const pv pool[] = {
 #define NPOOL ((int)(sizeof pool / sizeof pool[0]))
 #define NOPERAND 30 /* the first 30 can be operands (not arrays, maps) */
 
+/* The operands as the QL writes them. */
+static const char *const pool_ql[NOPERAND] = {
+    "null", "false", "TRUE", "-1e300", "-9223372036854775808",
+    "-9223372036854775808.0", "-1", "-0.5", "0", "-0.0", "0.5", "1", "1.0", "1",
+    "9007199254740992", "9007199254740992.0", "9007199254740993",
+    "18446744073709551615", "18446744073709551616", "inf", "NaN",
+    "\"\"", "\"a\"", "\"ab\"", "\"\\u0062\"", "\"\\u00e9\"",
+    "h\"\"", "h\"00\"", "h\"0001\"", "H\"01\"",
+};
+
 static int pv_class(int k)
 {
     switch (pool[k].t) {
@@ -1013,6 +1037,7 @@ typedef struct mnode
 } mnode;
 
 static mnode mn[4096];
+static int param_of[4096][3]; /* node, operand: its parameter, or 0 */
 static int nmn;
 static int binds[64]; /* parameter i: pool index */
 static int nbind;
@@ -1035,14 +1060,18 @@ static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
     mnode *x = &mn[*m = nmn++];
     int r = (int)(rnd() % 10), i, p;
     memset(x, 0, sizeof *x);
+    memset(param_of[*m], 0, sizeof param_of[*m]);
     if (depth == 0 || r < 4) {
         x->path = (int)(rnd() % NPATH);
         r = (int)(rnd() % 8);
         if (r < 5) {
+            hxq_value v;
             x->kind = M_CMP;
             x->op = (int)(rnd() % 6);
             x->v[0] = (int)(rnd() % NOPERAND);
-            return hxq_q_cmp(q, paths[x->path], (hxq_op)x->op, operand_for(q, x->v[0], &p));
+            v = operand_for(q, x->v[0], &p);
+            param_of[*m][0] = p ? nbind : 0;
+            return hxq_q_cmp(q, paths[x->path], (hxq_op)x->op, v);
         }
         if (r < 7) {
             hxq_value v[3];
@@ -1051,6 +1080,7 @@ static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
             for (i = 0; i < x->nv; i++) {
                 x->v[i] = (int)(rnd() % NOPERAND);
                 v[i] = operand_for(q, x->v[i], &p);
+                param_of[*m][i] = p ? nbind : 0;
             }
             return hxq_q_in(q, paths[x->path], v, (uint32_t)x->nv);
         }
@@ -1079,6 +1109,59 @@ static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
             return kind == M_AND ? hxq_q_and(q, k[0], k[1]) : hxq_q_or(q, k[0], k[1]);
         return kind == M_AND ? hxq_q_all(q, k, (uint32_t)nk) : hxq_q_any(q, k, (uint32_t)nk);
     }
+}
+
+/* The model node as QL text, appended at *at. Parameters as ?N, in the
+ * order gen_filter numbered them. */
+static const char *const op_ql[6] = { "=", "!=", "<", "<=", ">", ">=" };
+
+static void render(int i, char *out, size_t cap, size_t *at)
+{
+    const mnode *x = &mn[i];
+    int k;
+#define PUT(...) (*at += (size_t)snprintf(out + *at, cap - *at, __VA_ARGS__))
+    switch (x->kind) {
+    case M_AND:
+    case M_OR:
+        if (x->nk == 0) {
+            PUT(x->kind == M_AND ? "(exists(a) or not exists(a))"
+                                 : "(exists(a)and not exists(a))");
+            return;
+        }
+        PUT("(");
+        for (k = 0; k < x->nk; k++) {
+            if (k)
+                PUT(x->kind == M_AND ? (k % 2 ? " and " : " AND ") : (k % 2 ? " or\n" : " Or "));
+            render(x->kid[k], out, cap, at);
+        }
+        PUT(")");
+        return;
+    case M_NOT:
+        PUT("not ");
+        render(x->kid[0], out, cap, at);
+        return;
+    case M_EXISTS:
+        PUT("exists( %s )", paths[x->path]);
+        return;
+    case M_IN:
+        PUT("%s in [", paths[x->path]);
+        for (k = 0; k < x->nv; k++) {
+            if (param_of[i][k])
+                PUT("%s?%d", k ? ", " : "", param_of[i][k]);
+            else
+                PUT("%s%s", k ? ", " : "", pool_ql[x->v[k]]);
+        }
+        PUT("]");
+        return;
+    default:
+        PUT("%s%s", paths[x->path], op_ql[x->op]);
+        if (param_of[i][0])
+            PUT(" ?%d", param_of[i][0]);
+        else
+            PUT(" %s", pool_ql[x->v[0]]);
+        return;
+    }
+#undef PUT
 }
 
 static int m_eval(int i, const mdoc *doc)
@@ -1182,7 +1265,7 @@ static void m_set(int m, int negate, char *out, size_t cap)
 HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
 {
     static char want[8200], got[8200];
-    int round, t, checked = 0, nonempty = 0;
+    int round, t, checked = 0, nonempty = 0, parsed = 0;
     for (round = 0; round < 4; round++) {
         hxq_db *db = open_ram();
         hxq_docs *d = docs_of(db);
@@ -1275,12 +1358,45 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
                     HXCHECK_EQ_UINT(cnt, to - from);
                 }
             }
+            /* the same query in the QL gives the same results, in order */
+            {
+                static char text[16384];
+                size_t at = 0, err = 0;
+                const char *msg = NULL;
+                hxq_query *q2 = NULL;
+                hxq_status s;
+                render(m, text, sizeof text, &at);
+                for (i = 0; i < nord; i++)
+                    at += (size_t)snprintf(text + at, sizeof text - at, "%s%s%s",
+                                           i ? ", " : " order by ", paths[ord_path[i]],
+                                           ord_desc[i] ? " desc" : rnd() % 2 ? " asc" : "");
+                if (has_limit)
+                    at += (size_t)snprintf(text + at, sizeof text - at, " limit %llu",
+                                           (unsigned long long)limit);
+                if (offset || rnd() % 2)
+                    at += (size_t)snprintf(text + at, sizeof text - at, " offset %llu",
+                                           (unsigned long long)offset);
+                s = hxq_query_parse(d, text, at, &q2, &err, &msg);
+                HXCHECK_EQ_INT(s, HXQ_OK);
+                if (s != HXQ_OK) {
+                    hxtests_note("%s at %zu: %s", msg ? msg : "?", err, text);
+                    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+                    break;
+                }
+                for (i = 1; i <= nbind; i++)
+                    HXREQUIRE_EQ_INT(hxq_query_bind(q2, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+                snprintf(want, sizeof want, "%s", run(d, "r", q, 0));
+                HXCHECK_EQ_STR(run(d, "r", q2, 0), want);
+                HXCHECK_EQ_INT(hxq_query_free(q2), HXQ_OK);
+                parsed++;
+            }
             HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
         }
         HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
         hxq_close(db);
     }
-    hxtests_note("%d filters checked, %d of them selecting something", checked, nonempty);
+    hxtests_note("%d filters checked, %d of them selecting something; %d parsed from text",
+                 checked, nonempty, parsed);
 }
 
 /* ---- allocation failure ------------------------------------------------------------------------ */

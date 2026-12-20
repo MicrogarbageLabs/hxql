@@ -19,7 +19,8 @@
 
 #include <string.h>
 
-enum { N_CMP, N_IN, N_EXISTS, N_AND, N_OR, N_NOT };
+enum { N_CMP = HXQ__Q_CMP, N_IN = HXQ__Q_IN, N_EXISTS = HXQ__Q_EXISTS,
+       N_AND, N_OR, N_NOT };
 
 typedef struct qnode
 {
@@ -33,7 +34,7 @@ typedef struct qnode
 
 typedef struct qval
 {
-    uint32_t param; /* 0: a literal at pool[off..off+len); else parameter i */
+    uint32_t param; /* 0: a literal at pool[off..off+len); else par[param - 1] */
     uint32_t len;
     size_t off;
 } qval;
@@ -42,7 +43,7 @@ typedef struct qparam
 {
     uint8_t *p; /* the bound value as CBOR (NULL: unbound) */
     size_t n, cap;
-    int used;
+    uint32_t num; /* the parameter's number, as in hxq_v_param */
 } qparam;
 
 typedef struct qorder
@@ -66,8 +67,8 @@ struct hxq_query
     uint32_t npath, cpath;
     qorder *ord;
     uint32_t nord, cord;
-    qparam *par; /* par[i - 1] for parameter i */
-    uint32_t npar, cpar;
+    qparam *par; /* one for each parameter used, in order of first use */
+    uint32_t npar, cpar, max_param;
     hxq_buf pool;
     int32_t root; /* -1: every document */
     uint64_t limit, offset;
@@ -322,8 +323,10 @@ hxq_status hxq_query_status(const hxq_query *q)
     return q ? q->err : HXQ_E_INVALID;
 }
 
-/* Parse path into q->path: *idx. */
-static hxq_status add_path(hxq_query *q, const char *text, uint32_t *idx)
+/* Parse text[0..len) into q->path: *idx. A bad path: HXQ_E_INVALID, and
+ * *err_at (if not NULL) the offending byte. */
+static hxq_status add_path(hxq_query *q, const char *text, size_t len,
+                           uint32_t *idx, size_t *err_at)
 {
     hxq_path *p;
     hxq_status s;
@@ -331,12 +334,26 @@ static hxq_status add_path(hxq_query *q, const char *text, uint32_t *idx)
         return HXQ_E_INVALID;
     if (GROW(q, path, cpath, (uint64_t)q->npath + 1) != 0)
         return HXQ_E_NOMEM;
-    s = hxq__path_parse(q->mem, text, strlen(text), &p, NULL);
+    s = hxq__path_parse(q->mem, text, len, &p, err_at);
     if (s != HXQ_OK)
         return s;
     q->path[q->npath] = p;
     *idx = q->npath++;
     return HXQ_OK;
+}
+
+/* The slot of parameter i, or q->npar if it has none. Parameters numbered
+ * above all the others so far (? after ?, as the QL numbers them) are
+ * new without a search. */
+static uint32_t find_param(const hxq_query *q, uint32_t i)
+{
+    uint32_t k;
+    if (i > q->max_param)
+        return q->npar;
+    for (k = 0; k < q->npar; k++)
+        if (q->par[k].num == i)
+            return k;
+    return q->npar;
 }
 
 /* Append an operand to q->val. */
@@ -347,17 +364,19 @@ static hxq_status add_val(hxq_query *q, const hxq_value *v)
         return HXQ_E_NOMEM;
     qv = &q->val[q->nval];
     if (v->type == HXQ_V_PARAM) {
-        uint32_t i = v->v.param;
+        uint32_t i = v->v.param, k = find_param(q, i);
         if (i == 0 || i > 0x7FFFFFFF)
             return HXQ_E_INVALID;
-        if (i > q->npar) {
-            if (GROW(q, par, cpar, i) != 0)
+        if (k == q->npar) {
+            if (GROW(q, par, cpar, (uint64_t)q->npar + 1) != 0)
                 return HXQ_E_NOMEM;
-            memset(&q->par[q->npar], 0, (size_t)(i - q->npar) * sizeof *q->par);
-            q->npar = i;
+            memset(&q->par[k], 0, sizeof *q->par);
+            q->par[k].num = i;
+            if (i > q->max_param)
+                q->max_param = i;
+            q->npar++;
         }
-        q->par[i - 1].used = 1;
-        qv->param = i;
+        qv->param = k + 1;
         qv->off = 0;
         qv->len = 0;
     } else {
@@ -397,9 +416,8 @@ static int node_ok(const hxq_query *q, hxq_qn k)
     return k >= 0 && (uint32_t)k < q->nnode;
 }
 
-/* A comparison-like leaf: path, then n operands. */
-static hxq_qn leaf(hxq_query *q, uint8_t kind, uint8_t op, const char *path,
-                   const hxq_value *v, uint32_t n)
+hxq_qn hxq__q_leaf(hxq_query *q, int kind, hxq_op op, const char *path,
+                  size_t plen, const hxq_value *v, uint32_t n, size_t *path_err)
 {
     uint32_t pi, first, i;
     hxq_status s;
@@ -407,7 +425,7 @@ static hxq_qn leaf(hxq_query *q, uint8_t kind, uint8_t op, const char *path,
         return HXQ_QN_ERROR;
     if (n && !v)
         return fail(q, HXQ_E_INVALID);
-    s = add_path(q, path, &pi);
+    s = add_path(q, path, plen, &pi, path_err);
     if (s != HXQ_OK)
         return fail(q, s);
     first = q->nval;
@@ -416,7 +434,16 @@ static hxq_qn leaf(hxq_query *q, uint8_t kind, uint8_t op, const char *path,
         if (s != HXQ_OK)
             return fail(q, s);
     }
-    return add_node(q, kind, op, pi, first, n, 1);
+    return add_node(q, (uint8_t)kind, (uint8_t)op, pi, first, n, 1);
+}
+
+/* A comparison-like leaf: path (a C string), then n operands. */
+static hxq_qn leaf(hxq_query *q, uint8_t kind, uint8_t op, const char *path,
+                   const hxq_value *v, uint32_t n)
+{
+    if (!path)
+        return fail(q, HXQ_E_INVALID);
+    return hxq__q_leaf(q, kind, (hxq_op)op, path, strlen(path), v, n, NULL);
 }
 
 hxq_qn hxq_q_cmp(hxq_query *q, const char *path, hxq_op op, hxq_value v)
@@ -540,7 +567,8 @@ hxq_status hxq_query_where(hxq_query *q, hxq_qn node)
     return HXQ_OK;
 }
 
-hxq_status hxq_query_order(hxq_query *q, const char *path, int desc)
+hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,
+                              int desc, size_t *path_err)
 {
     uint32_t pi;
     hxq_status s;
@@ -550,13 +578,20 @@ hxq_status hxq_query_order(hxq_query *q, const char *path, int desc)
         return HXQ_E_BUSY;
     if (GROW(q, ord, cord, (uint64_t)q->nord + 1) != 0)
         return HXQ_E_NOMEM;
-    s = add_path(q, path, &pi);
+    s = add_path(q, path, plen, &pi, path_err);
     if (s != HXQ_OK)
         return s;
     q->ord[q->nord].path = pi;
     q->ord[q->nord].desc = desc != 0;
     q->nord++;
     return HXQ_OK;
+}
+
+hxq_status hxq_query_order(hxq_query *q, const char *path, int desc)
+{
+    if (!path)
+        return HXQ_E_INVALID;
+    return hxq__query_order_n(q, path, strlen(path), desc, NULL);
 }
 
 hxq_status hxq_query_limit(hxq_query *q, uint64_t limit)
@@ -585,11 +620,13 @@ hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v)
     hxq_buf b;
     hxq_status s;
     qparam *p;
+    uint32_t k;
     if (!q)
         return HXQ_E_INVALID;
     if (q->cursors)
         return HXQ_E_BUSY;
-    if (i == 0 || i > q->npar || !q->par[i - 1].used || v.type == HXQ_V_PARAM)
+    k = find_param(q, i);
+    if (i == 0 || k == q->npar || v.type == HXQ_V_PARAM)
         return HXQ_E_INVALID;
     hxq__buf_init(&b, q->mem);
     s = encode(&b, &v);
@@ -597,7 +634,7 @@ hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v)
         hxq__buf_free(&b);
         return s;
     }
-    p = &q->par[i - 1];
+    p = &q->par[k];
     hxq__free(q->mem, p->p, p->cap);
     p->p = b.p;
     p->n = b.n;
@@ -949,7 +986,7 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
         if (q->err != HXQ_OK)
             return q->err;
         for (i = 0; i < q->npar; i++)
-            if (q->par[i].used && !q->par[i].p)
+            if (!q->par[i].p)
                 return HXQ_E_INVALID;
     }
     s = hxq__docs_coll(docs, coll, &col);

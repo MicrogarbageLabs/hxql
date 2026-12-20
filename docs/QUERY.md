@@ -1,0 +1,224 @@
+# hxql queries
+
+This document defines hxql's query language (the QL) and the meaning of a
+query, whether it is written in the QL or built in C. It is normative: the
+code (`src/hxq_query.c`, `src/hxq_ql.c`) and the tests (`tests/query.c`,
+`tests/ql.c`) follow it.
+
+A query selects documents of one collection, and optionally orders them and
+takes a slice of them:
+
+```
+age >= 30 and (name = ? or tags[0] in ["a", "b"]) order by age desc limit 10
+```
+
+```c
+hxq_query *q;
+hxq_cursor *cur;
+size_t at;
+const char *msg;
+if (hxq_query_parse(docs, text, strlen(text), &q, &at, &msg) == HXQ_E_SYNTAX)
+    printf("at byte %zu: %s\n", at, msg);
+hxq_query_bind(q, 1, hxq_v_text("Ann"));
+hxq_query_open(docs, "people", q, &cur);
+```
+
+## 1. Text
+
+A query is a sequence of bytes, of a given length (a NUL is just a byte,
+and never ends the text). It is not required to be UTF-8, except inside
+string literals, where JSON's rules apply.
+
+**Blanks** are space, tab, CR and LF. They may appear between any two
+tokens and are needed only where two tokens would otherwise run together:
+between two words, and between a number and a word (`x = 1or y = 2` is a
+bad number, `1or`).
+
+**Keywords** are matched without regard to ASCII case (`and`, `AND`,
+`And`). A keyword is a whole word: `nota` and `orders` are names. These
+keywords are **reserved**, and cannot begin a path unquoted:
+
+```
+and  or  not  in  exists  order  by  asc  desc  limit  offset
+```
+
+The value words `true`, `false`, `null`, `nan`, `inf` are keywords only
+where a value is expected; elsewhere they are names (`null = 1` compares
+the field called `null`).
+
+A **name byte** is an ASCII letter or digit, `_`, `$`, `-`, or any byte
+from 0x80 up.
+
+## 2. Grammar
+
+```
+query      = blanks [ filter ] { clause }                      (each clause at most once)
+clause     = "order" "by" key { "," key }
+           | "limit" count
+           | "offset" count
+key        = path [ "asc" | "desc" ]
+
+filter     = and-expr { "or" and-expr }
+and-expr   = not-expr { "and" not-expr }
+not-expr   = "not" not-expr | primary
+primary    = "(" filter ")"
+           | "exists" "(" path ")"
+           | path "in" "[" [ value { "," value } ] "]"
+           | path op value
+op         = "=" | "!=" | "<" | "<=" | ">" | ">="
+
+value      = string | number | bytes | "true" | "false" | "null"
+           | "nan" | "inf" | "-inf" | param
+param      = "?" | "?" digit1-9 { digit }
+count      = digit { digit }                               (at most 2^64 - 1)
+```
+
+`not` binds tighter than `and`, and `and` tighter than `or`; both are
+left-associative and their order does not change the result. The clauses
+may come in any order, but only after the filter: `limit 3 order by a` is
+the same as `order by a limit 3`. A query that is empty or only blanks
+selects every document.
+
+### Paths
+
+A path names a value inside a document, the same way everywhere in hxql:
+
+```
+path     = segment { "." segment | "[" index "]" } | "[" index "]" { ... }
+segment  = name-byte { name-byte } | quoted
+quoted   = '"' { any byte but '"' and '\', or '\"', or '\\' } '"'
+index    = "0" | digit1-9 { digit }                        (at most 2^32 - 1)
+```
+
+`a.b.c`, `items[2]`, `items[0].name`, `"odd.name".x`, `"order"`. No blanks
+inside a path. A quoted segment takes any bytes (it is how a reserved word,
+or a name with `.` or blanks in it, is written); only `\"` and `\\` are
+escapes there.
+
+### Literals
+
+* **Strings** are JSON strings (RFC 8259): `"Ann"`, `"café"`, with
+  JSON's escapes, and must be valid UTF-8.
+* **Numbers** are JSON numbers, read as a document's numbers are: a number
+  without fraction or exponent that fits int64 (or uint64, when not
+  negative) is an integer; any other is a double (`1.0`, `1e3`,
+  `18446744073709551616`). A number too large for a double is an error.
+  `-0` is the double -0.0 (which equals 0). `nan`, `inf` and `-inf` are
+  those doubles.
+* **Bytes** are `h"..."` (or `H"..."`) with an even number of hex digits:
+  `h""`, `h"00ff"`.
+* **Parameters**: `?N` is parameter N (N from 1 to 2^31 - 1); a bare `?` is
+  one more than the highest parameter before it (so `? ? ?` are 1, 2, 3,
+  and `?5 ?` are 5, 6). Each is given a value with `hxq_query_bind` before
+  the query runs; running it with one unbound is `HXQ_E_INVALID`.
+
+Arrays and maps are not values: a comparison has a scalar on its right.
+
+## 3. Meaning
+
+### Values and classes
+
+Every value in a document has a **class**, and the classes are ordered:
+
+| order | class    | values                                                   |
+|-------|----------|----------------------------------------------------------|
+| 1     | null     | `null`                                                   |
+| 2     | boolean  | `false` < `true`                                         |
+| 3     | number   | integers and floats together, by their exact value       |
+| 4     | text     | by UTF-8 bytes (which is code point order), then length  |
+| 5     | bytes    | by bytes, then length                                    |
+| 6     | array    | element by element, then by length                       |
+| 7     | map      | entry by entry (key as text, then value), then by count  |
+
+Numbers compare by exact mathematical value, whatever their encoding:
+`1 = 1.0`, `9007199254740993 > 9007199254740992.0`, `18446744073709551615
+< 18446744073709551616.0`. `-0.0 = 0`. **NaN equals NaN and is greater
+than every other number**, including infinity. These rules give a total
+order on all values, which `order by` uses.
+
+### Filters
+
+A path that leads nowhere (a field that is not there, an index past the
+end, a step into something that is not a map or an array) is **missing**.
+Arrays are never searched: `tags = "a"` compares the whole `tags` value,
+and `tags[0] = "a"` its first element.
+
+* `path op value` is true when the value at `path` is present, has the
+  same class as `value`, and compares as `op` says. Otherwise it is false.
+  So `age > 30` is false for `"age": "old"`, and `x < 5` is false for
+  `x: null`.
+* `path != value` is exactly `not (path = value)`: true also when `path`
+  is missing or of another class.
+* `path in [v1, v2, ...]` is `path = v1 or path = v2 or ...`; `in []` is
+  false.
+* `exists(path)` is true when `path` is present (with any value,
+  `null` included).
+* `and`, `or`, `not` are the usual two-valued logic: for any filter `f`,
+  `f and not f` selects nothing and `f or not f` everything.
+
+### Order, limit, offset
+
+Without `order by`, results come in no defined order.
+
+With `order by k1, k2, ...`, documents are ordered by the value at `k1`,
+then `k2`, ..., then by **id** (bytewise, shorter first on a tie), so the
+order is total. A missing value comes before every present value. `desc`
+reverses one key entirely (missing values then come last); ids still break
+ties in ascending order.
+
+`offset n` skips the first n results and `limit n` returns at most n of
+the rest. They apply after ordering; without an order they apply to the
+unordered results.
+
+### Nesting
+
+A filter is a tree. A comparison, `in` or `exists` is one level; each `not`
+adds one, and so does each `and` inside an `or` or `or` inside an `and`.
+Brackets add nothing, and neither does a chain: `a and b and c and ...` is
+one level above its parts however long it is. A tree deeper than 64 levels
+is refused (`HXQ_E_SYNTAX`, "nested too deep", from the QL;
+`HXQ_E_TOO_LARGE` from the builders). So that a pathological text cannot
+exhaust the stack, the parser also refuses more than 64 brackets or `not`s
+open at once.
+
+## 4. Errors
+
+`hxq_query_parse` returns `HXQ_E_SYNTAX` for text that does not follow
+this grammar, with the byte offset where it went wrong and a short message;
+no query is made. The offset is the start of the token that could not be
+taken (or the length of the text, at its end), except:
+
+* inside a string or number, the byte JSON's reader stopped at (a string
+  with bad UTF-8 is reported at its opening quote);
+* inside a path, the offending byte of the path (an index too large: its
+  last digit);
+* an unterminated string, name, index or bytes literal: where it began;
+* a tree too deep: the `not`, `and` or `or` that made it too deep.
+
+Other statuses: `HXQ_E_INVALID` for bad arguments (no output pointer, no
+docs handle, NULL text with a length); `HXQ_E_NOMEM`. Running a query is
+described with `hxq_query_open` in `include/hxq_doc.h`: `HXQ_NOT_FOUND`
+for a collection that is not there, `HXQ_E_INVALID` for an unbound
+parameter, `HXQ_E_CORRUPT` for a stored document that is not well formed.
+
+## 5. The same query in C
+
+Every QL query is a call sequence on the builders, and the two give
+identical results (the tests check this on random queries):
+
+| QL                                  | C                                                          |
+|-------------------------------------|------------------------------------------------------------|
+| `a.b >= 30`                         | `hxq_q_cmp(q, "a.b", HXQ_GE, hxq_v_int(30))`               |
+| `name = "Ann"`                      | `hxq_q_cmp(q, "name", HXQ_EQ, hxq_v_text("Ann"))`          |
+| `x = 1.5`, `x = h"00ff"`            | `hxq_v_float(1.5)`, `hxq_v_bytes("\x00\xff", 2)`           |
+| `x = true`, `x = null`              | `hxq_v_bool(1)`, `hxq_v_null()`                            |
+| `x = ?2`                            | `hxq_v_param(2)`                                           |
+| `x in [1, "a"]`                     | `hxq_q_in(q, "x", (hxq_value[]){...}, 2)`                  |
+| `exists(x)`                         | `hxq_q_exists(q, "x")`                                     |
+| `f and g`, `f or g`, `not f`        | `hxq_q_and(q, f, g)`, `hxq_q_or(q, f, g)`, `hxq_q_not(q, f)` |
+| *(the whole filter)*                | `hxq_query_where(q, node)`                                 |
+| `order by a desc, b`                | `hxq_query_order(q, "a", 1); hxq_query_order(q, "b", 0)`   |
+| `limit 10 offset 20`                | `hxq_query_limit(q, 10); hxq_query_offset(q, 20)`          |
+
+The builders also have `hxq_q_all` / `hxq_q_any` (an and / or of a list,
+true / false when it is empty), which the QL writes as a chain.

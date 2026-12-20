@@ -1,0 +1,614 @@
+/*
+ * ql: the query language (hxq_ql.c): every grammar rule against known
+ * results, literals, parameters, keywords and blanks, every error with
+ * its position and message, random bytes and random token soup parsed
+ * without a crash or a leak, and allocation failure at every step. (That
+ * text and builder forms agree on random queries is checked in query.c.)
+ *
+ * Public domain (CC0). No warranty.
+ */
+#define HXTESTS_IMPLEMENTATION
+#include "hxtests.h"
+
+#include "hxq_doc.h"
+#include "hxq_doc_internal.h"
+#include "test_alloc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- helpers ----------------------------------------------------------------------- */
+
+static hxq_db *open_ram(void)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    return db;
+}
+
+static hxq_docs *docs_of(hxq_db *db)
+{
+    hxq_docs *d = NULL;
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    return d;
+}
+
+static void putj(hxq_docs *d, const char *coll, const char *id, const char *json)
+{
+    HXREQUIRE_EQ_INT(hxq_doc_put_json(d, coll, id, (uint32_t)strlen(id), json,
+                                      strlen(json), NULL), HXQ_OK);
+}
+
+static void puthex(hxq_docs *d, const char *coll, const char *id, const char *hex)
+{
+    uint8_t b[256];
+    size_t n = 0;
+    while (*hex) {
+        unsigned v;
+        if (*hex == ' ') {
+            hex++;
+            continue;
+        }
+        sscanf(hex, "%2x", &v);
+        b[n++] = (uint8_t)v;
+        hex += 2;
+    }
+    HXREQUIRE_EQ_INT(hxq_doc_put(d, coll, id, (uint32_t)strlen(id), b, n), HXQ_OK);
+}
+
+static int str_cmp(const void *a, const void *b)
+{
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static char result[8192];
+
+/* Run q: the ids "a,b,c" (sorted here when `sort`), or "<status>". */
+static const char *run(hxq_docs *d, const char *coll, hxq_query *q, int sort)
+{
+    hxq_cursor *cur = NULL;
+    const void *id;
+    uint32_t idlen;
+    char *ids[512];
+    size_t n = 0, i, at = 0;
+    hxq_status s = hxq_query_open(d, coll, q, &cur);
+    result[0] = 0;
+    if (s != HXQ_OK) {
+        snprintf(result, sizeof result, "<%s>", hxq_status_str(s));
+        return result;
+    }
+    while ((s = hxq_cursor_next(cur, &id, &idlen, NULL, NULL)) == HXQ_OK && n < 512) {
+        ids[n] = (char *)malloc(idlen + 1);
+        memcpy(ids[n], id, idlen);
+        ids[n++][idlen] = 0;
+    }
+    hxq_cursor_close(cur);
+    if (sort)
+        qsort(ids, n, sizeof *ids, str_cmp);
+    for (i = 0; i < n; i++) {
+        at += (size_t)snprintf(result + at, sizeof result - at, "%s%s", i ? "," : "", ids[i]);
+        free(ids[i]);
+    }
+    if (s != HXQ_NOT_FOUND)
+        snprintf(result, sizeof result, "<%s>", hxq_status_str(s));
+    return result;
+}
+
+/* Parse text and run it: the result (sorted unless the text orders it),
+ * or "syntax error at N: message". */
+static const char *ql(hxq_docs *d, const char *coll, const char *text)
+{
+    hxq_query *q = NULL;
+    size_t at = 99999;
+    const char *msg = "?";
+    hxq_status s = hxq_query_parse(d, text, strlen(text), &q, &at, &msg);
+    if (s == HXQ_E_SYNTAX) {
+        HXCHECK(q == NULL);
+        snprintf(result, sizeof result, "syntax error at %zu: %s", at, msg);
+        return result;
+    }
+    if (s != HXQ_OK) {
+        snprintf(result, sizeof result, "<%s>", hxq_status_str(s));
+        return result;
+    }
+    run(d, coll, q, strstr(text, "order") == NULL && strstr(text, "ORDER") == NULL);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    return result;
+}
+
+static void class_docs(hxq_docs *d)
+{
+    putj(d, "t", "i1", "{\"x\":1}");
+    putj(d, "t", "f1", "{\"x\":1.0}");
+    putj(d, "t", "f15", "{\"x\":1.5}");
+    putj(d, "t", "s1", "{\"x\":\"1\"}");
+    putj(d, "t", "tr", "{\"x\":true}");
+    putj(d, "t", "fa", "{\"x\":false}");
+    putj(d, "t", "nu", "{\"x\":null}");
+    putj(d, "t", "ar", "{\"x\":[1]}");
+    putj(d, "t", "mp", "{\"x\":{\"a\":1}}");
+    putj(d, "t", "no", "{\"y\":1,\"order\":2,\"odd.name\":3,\"\xc3\xa9t\xc3\xa9\":4}");
+    puthex(d, "t", "by", "a1 61 78 41 31"); /* {"x": h'31'} */
+}
+
+#define ALL "ar,by,f1,f15,fa,i1,mp,no,nu,s1,tr"
+
+/* ---- the grammar ---------------------------------------------------------------------- */
+
+HXTEST(comparisons_and_values)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    class_docs(d);
+
+    HXCHECK_EQ_STR(ql(d, "t", ""), ALL);
+    HXCHECK_EQ_STR(ql(d, "t", "  \t\r\n "), ALL);
+    HXCHECK_EQ_STR(ql(d, "t", "x = 1"), "f1,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x=1"), "f1,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x != 1"), "ar,by,f15,fa,mp,no,nu,s1,tr");
+    HXCHECK_EQ_STR(ql(d, "t", "x < 1.5"), "f1,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x <= 1.5"), "f1,f15,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x > 1"), "f15");
+    HXCHECK_EQ_STR(ql(d, "t", "x>=1"), "f1,f15,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x>-100"), "f1,f15,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x = 1e0"), "f1,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x = 15E-1"), "f15");
+    HXCHECK_EQ_STR(ql(d, "t", "x = \"1\""), "s1");
+    HXCHECK_EQ_STR(ql(d, "t", "x = \"\\u0031\""), "s1");
+    HXCHECK_EQ_STR(ql(d, "t", "x = h\"31\""), "by");
+    HXCHECK_EQ_STR(ql(d, "t", "x >= H\"\""), "by");
+    HXCHECK_EQ_STR(ql(d, "t", "x = true"), "tr");
+    HXCHECK_EQ_STR(ql(d, "t", "x = FALSE"), "fa");
+    HXCHECK_EQ_STR(ql(d, "t", "x = Null"), "nu");
+    HXCHECK_EQ_STR(ql(d, "t", "x < inf"), "f1,f15,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x > -inf"), "f1,f15,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x < nan"), "f1,f15,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x = [1]"), "syntax error at 4: expected a value");
+    /* paths */
+    HXCHECK_EQ_STR(ql(d, "t", "x.a = 1"), "mp");
+    HXCHECK_EQ_STR(ql(d, "t", "x[0] = 1"), "ar");
+    HXCHECK_EQ_STR(ql(d, "t", "\"order\" = 2"), "no");
+    HXCHECK_EQ_STR(ql(d, "t", "\"odd.name\" = 3"), "no");
+    HXCHECK_EQ_STR(ql(d, "t", "\xc3\xa9t\xc3\xa9 = 4"), "no");
+    HXCHECK_EQ_STR(ql(d, "t", "null = 1"), "");      /* value words name fields */
+    HXCHECK_EQ_STR(ql(d, "t", "y-z = 1"), "");       /* '-' is a name byte */
+    HXCHECK_EQ_STR(ql(d, "t", "y = -1"), "");
+    HXCHECK_EQ_STR(ql(d, "t", "y=1"), "no");
+
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+HXTEST(numbers_as_json_reads_them)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    puthex(d, "n", "big", "a1 61 78 1b 00 20 00 00 00 00 00 01");   /* 2^53 + 1 */
+    puthex(d, "n", "bigf", "a1 61 78 fa 5a 00 00 00");              /* 2^53 float */
+    puthex(d, "n", "umax", "a1 61 78 1b ff ff ff ff ff ff ff ff");
+    puthex(d, "n", "two64", "a1 61 78 fa 5f 80 00 00");
+    puthex(d, "n", "imin", "a1 61 78 3b 7f ff ff ff ff ff ff ff");
+    puthex(d, "n", "nan", "a1 61 78 f9 7e 00");
+    puthex(d, "n", "inf", "a1 61 78 f9 7c 00");
+    puthex(d, "n", "ninf", "a1 61 78 f9 fc 00");
+    puthex(d, "n", "nz", "a1 61 78 f9 80 00");
+
+    HXCHECK_EQ_STR(ql(d, "n", "x = 9007199254740993"), "big");
+    HXCHECK_EQ_STR(ql(d, "n", "x = 9007199254740993.0"), "bigf"); /* a double: 2^53 */
+    HXCHECK_EQ_STR(ql(d, "n", "x = 18446744073709551615"), "umax");
+    HXCHECK_EQ_STR(ql(d, "n", "x = 18446744073709551616"), "two64"); /* past uint64 */
+    HXCHECK_EQ_STR(ql(d, "n", "x = -9223372036854775808"), "imin");
+    HXCHECK_EQ_STR(ql(d, "n", "x < -9223372036854775808"), "ninf");
+    HXCHECK_EQ_STR(ql(d, "n", "x = nan"), "nan");
+    HXCHECK_EQ_STR(ql(d, "n", "x = inf"), "inf");
+    HXCHECK_EQ_STR(ql(d, "n", "x = -inf"), "ninf");
+    HXCHECK_EQ_STR(ql(d, "n", "x = 0"), "nz");
+    HXCHECK_EQ_STR(ql(d, "n", "x = -0"), "nz");
+    HXCHECK_EQ_STR(ql(d, "n", "x = -0.0"), "nz");
+    HXCHECK_EQ_STR(ql(d, "n", "x = 1e400"), "syntax error at 4: bad number");
+
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+HXTEST(logic_precedence_and_keywords)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    static char deep[8192];
+    int i, at;
+    class_docs(d);
+
+    HXCHECK_EQ_STR(ql(d, "t", "x = true or x = 1 and x = 1.0"), "f1,i1,tr");
+    HXCHECK_EQ_STR(ql(d, "t", "(x = true or x = 1) and x = 1.0"), "f1,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x = true OR x=1 AnD x=1.0"), "f1,i1,tr");
+    HXCHECK_EQ_STR(ql(d, "t", "not x = 1"), "ar,by,f15,fa,mp,no,nu,s1,tr");
+    HXCHECK_EQ_STR(ql(d, "t", "not not x = 1"), "f1,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "NOT(x = 1) and exists(x)"), "ar,by,f15,fa,mp,nu,s1,tr");
+    HXCHECK_EQ_STR(ql(d, "t", "not x = 1 and not x = true"), "ar,by,f15,fa,mp,no,nu,s1");
+    HXCHECK_EQ_STR(ql(d, "t", "x=true or(x>1)"), "f15,tr");
+    HXCHECK_EQ_STR(ql(d, "t", "((((x = null))))"), "nu");
+    HXCHECK_EQ_STR(ql(d, "t", "exists(x.a)"), "mp");
+    HXCHECK_EQ_STR(ql(d, "t", "exists ( x[0] )"), "ar");
+    HXCHECK_EQ_STR(ql(d, "t", "not exists(x)"), "no");
+    HXCHECK_EQ_STR(ql(d, "t", "x in [1, \"1\", null]"), "f1,i1,nu,s1");
+    HXCHECK_EQ_STR(ql(d, "t", "x in[1]"), "f1,i1");
+    HXCHECK_EQ_STR(ql(d, "t", "x IN [ ]"), "");
+    HXCHECK_EQ_STR(ql(d, "t", "not x in []"), ALL);
+    /* keywords need a boundary: these are field names */
+    HXCHECK_EQ_STR(ql(d, "t", "nota = 1 or orx = 1 or andy = 1"), "");
+    HXCHECK_EQ_STR(ql(d, "t", "x = 1or x = 2"), "syntax error at 5: bad number");
+
+    /* 64 levels of brackets or nots are fine, 65 are too deep */
+    for (i = 0; i < 64; i++)
+        deep[i] = '(';
+    strcpy(deep + 64, "x = 1");
+    for (i = 0; i < 64; i++)
+        strcat(deep, ")");
+    HXCHECK_EQ_STR(ql(d, "t", deep), "f1,i1");
+    memmove(deep + 1, deep, strlen(deep) + 1);
+    strcat(deep, ")");
+    HXCHECK_EQ_STR(ql(d, "t", deep), "syntax error at 64: nested too deep");
+    /* a comparison is a level of the tree, and each not one more: 63 nots
+     * make 64; the not that makes 65 is the outermost */
+    for (at = 0, i = 0; i < 63; i++)
+        at += snprintf(deep + at, sizeof deep - at, "not ");
+    snprintf(deep + at, sizeof deep - at, "x = 1");
+    HXCHECK_EQ_STR(ql(d, "t", deep), "ar,by,f15,fa,mp,no,nu,s1,tr");
+    memmove(deep + 4, deep, strlen(deep) + 1);
+    memcpy(deep, "not ", 4);
+    HXCHECK_EQ_STR(ql(d, "t", deep), "syntax error at 0: nested too deep");
+    /* the parser stops a long run of nots before it builds anything */
+    for (at = 0, i = 0; i < 1000; i++)
+        at += snprintf(deep + at, sizeof deep - at, "not ");
+    snprintf(deep + at, sizeof deep - at, "x = 1");
+    HXCHECK_EQ_STR(ql(d, "t", deep), "syntax error at 256: nested too deep");
+    /* alternating and / or in brackets: each level counts in the tree too */
+    for (at = 0, i = 0; i < 70; i++)
+        at += snprintf(deep + at, sizeof deep - at, "(x = %d %s ", i, i % 2 ? "and" : "or");
+    at += snprintf(deep + at, sizeof deep - at, "x = 1");
+    for (i = 0; i < 70; i++)
+        at += snprintf(deep + at, sizeof deep - at, ")");
+    HXCHECK(strstr(ql(d, "t", deep), "nested too deep") != NULL);
+    /* long flat chains are not deep */
+    for (at = 0, i = 0; i < 100; i++)
+        at += snprintf(deep + at, sizeof deep - at, "%sx != %d", i ? " and " : "", i + 2);
+    HXCHECK_EQ_STR(ql(d, "t", deep), ALL);
+
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+HXTEST(order_limit_offset_clauses)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    putj(d, "o", "a", "{\"n\":3,\"s\":\"x\"}");
+    putj(d, "o", "b", "{\"n\":1,\"s\":\"y\"}");
+    putj(d, "o", "c", "{\"n\":2.5,\"s\":\"x\"}");
+    putj(d, "o", "d", "{\"s\":\"y\"}");
+    putj(d, "o", "e", "{\"n\":\"text\",\"s\":\"x\"}");
+    putj(d, "o", "j", "{\"n\":1.0,\"s\":\"x\"}");
+
+    HXCHECK_EQ_STR(ql(d, "o", "order by n"), "d,b,j,c,a,e");
+    HXCHECK_EQ_STR(ql(d, "o", "order by n asc"), "d,b,j,c,a,e");
+    HXCHECK_EQ_STR(ql(d, "o", "ORDER BY n DESC"), "e,a,c,b,j,d");
+    HXCHECK_EQ_STR(ql(d, "o", "order by s, n desc"), "e,a,c,j,b,d");
+    HXCHECK_EQ_STR(ql(d, "o", "order by s asc,n desc limit 2 offset 3"), "j,b");
+    HXCHECK_EQ_STR(ql(d, "o", "offset 3 limit 2 order by s asc, n desc"), "j,b");
+    HXCHECK_EQ_STR(ql(d, "o", "exists(n) order by n desc limit 3"), "e,a,c");
+    HXCHECK_EQ_STR(ql(d, "o", "n > 1 order by n limit 0"), "");
+    HXCHECK_EQ_STR(ql(d, "o", "s = \"x\" order by n offset 18446744073709551615"), "");
+    HXCHECK_EQ_STR(ql(d, "o", "s = \"x\" limit 18446744073709551615 order by n"), "j,c,a,e");
+    HXCHECK_EQ_STR(ql(d, "o", "s = \"y\" limit 5"), "b,d");
+    HXCHECK_EQ_STR(ql(d, "o", "order by \"n\""), "d,b,j,c,a,e");
+
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+HXTEST(parameters)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    hxq_query *q;
+    class_docs(d);
+
+    /* ? counts on from the highest so far */
+    HXREQUIRE_EQ_INT(hxq_query_parse(d, "x = ? or x in [?, null]", 23, &q, NULL, NULL), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "t", q, 1), "<invalid argument>");
+    HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_bool(1)), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_bind(q, 2, hxq_v_text("1")), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_bind(q, 3, hxq_v_int(1)), HXQ_E_INVALID);
+    HXCHECK_EQ_STR(run(d, "t", q, 1), "nu,s1,tr");
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+
+    HXREQUIRE_EQ_INT(hxq_query_parse(d, "x = ?3 or x = ? or x = ?3", 25, &q, NULL, NULL), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_int(1)), HXQ_E_INVALID); /* unused */
+    HXCHECK_EQ_INT(hxq_query_bind(q, 3, hxq_v_null()), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "t", q, 1), "<invalid argument>");           /* ?4 */
+    HXCHECK_EQ_INT(hxq_query_bind(q, 4, hxq_v_float(1.5)), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "t", q, 1), "f15,nu");
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+
+    HXCHECK_EQ_STR(ql(d, "t", "x = ?2147483647"), "<invalid argument>");
+    HXCHECK_EQ_STR(ql(d, "t", "x = ?2147483648"), "syntax error at 4: parameter number too large");
+    HXCHECK_EQ_STR(ql(d, "t", "x = ?2147483647 or x = ?"),
+                   "syntax error at 23: parameter number too large");
+
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+/* ---- errors ------------------------------------------------------------------------------- */
+
+static const struct
+{
+    const char *text;
+    size_t at;
+    const char *msg;
+} errors[] = {
+    { "a", 1, "expected an operator or 'in'" },
+    { "a ~ 1", 2, "expected an operator or 'in'" },
+    { "a ! 1", 2, "expected an operator or 'in'" },
+    { "a =", 3, "expected a value" },
+    { "a = ", 4, "expected a value" },
+    { "a = b", 4, "expected a value" },
+    { "= 1", 0, "expected a path" },
+    { ")", 0, "expected a path" },
+    { "a = 1 and", 9, "expected a path" },
+    { "a = 1 or ", 9, "expected a path" },
+    { "not", 3, "expected a path" },
+    { "a = 1 and not", 13, "expected a path" },
+    { "a = 1 b = 2", 6, "expected 'and', 'or', 'order by', 'limit' or 'offset'" },
+    { "a = 1)", 5, "expected 'and', 'or', 'order by', 'limit' or 'offset'" },
+    { "(a = 1", 6, "expected ')'" },
+    { "(a = 1 or (b = 2)", 17, "expected ')'" },
+    { "a in 1", 5, "expected '['" },
+    { "a in [1, 2", 10, "expected ',' or ']'" },
+    { "a in [1 2]", 8, "expected ',' or ']'" },
+    { "a in [1,]", 8, "expected a value" },
+    { "a = \"x", 4, "unterminated string" },
+    { "a = \"\\q\"", 5, "bad string" },
+    { "a = \"\xff\"", 4, "bad string" }, /* JSON's reader: at the string */
+    { "a = 01", 5, "bad number" },
+    { "a = 1x", 5, "bad number" },
+    { "a = -", 5, "bad number" },
+    { "a = 1.", 6, "bad number" },
+    { "a = 1e999", 4, "bad number" },
+    { "a = -infinity", 5, "bad number" },
+    { "a = h\"0\"", 7, "bytes need an even number of hex digits" },
+    { "a = h\"zz\"", 6, "not a hex digit" },
+    { "a = h\"00", 4, "unterminated bytes" },
+    { "a = ?0", 4, "parameters are numbered from 1" },
+    { "a = ?x", 4, "bad parameter" },
+    { "a = ?1x", 4, "bad parameter" },
+    { "order = 1", 6, "expected 'by'" }, /* a clause, by its first word */
+    { "\"order\" = 1 or\norder = 1", 15, "a keyword is not a field name: quote it" },
+    { "AND = 1", 0, "a keyword is not a field name: quote it" },
+    { "exists = 1", 0, "a keyword is not a field name: quote it" },
+    { "exists(in)", 7, "a keyword is not a field name: quote it" },
+    { "exists(a", 8, "expected ')'" },
+    { "exists()", 7, "expected a path" },
+    { "a..b = 1", 2, "bad path" },
+    { "a. = 1", 2, "bad path" },
+    { "a[01] = 1", 2, "bad path" },
+    { "a[x] = 1", 2, "bad path" },
+    { "a[4294967296] = 1", 11, "bad path" }, /* the digit too many */
+    { "\"a = 1", 0, "unterminated name" },
+    { "a[0 = 1", 0, "unterminated index" },
+    { "order a", 6, "expected 'by'" },
+    { "order by", 8, "expected a path" },
+    { "order by a,", 11, "expected a path" },
+    { "order by a.. desc", 11, "bad path" },
+    { "order by a sideways", 11, "expected 'order by', 'limit' or 'offset'" },
+    { "order by a order by b", 11, "a second 'order by'" },
+    { "limit", 5, "expected a count" },
+    { "limit x", 6, "expected a count" },
+    { "limit -1", 6, "expected a count" },
+    { "limit 1x", 6, "expected a count" },
+    { "limit 18446744073709551616", 6, "count too large" },
+    { "limit 1 limit 2", 8, "a second 'limit'" },
+    { "offset 1 offset 2", 9, "a second 'offset'" },
+    { "limit 1 a = 1", 8, "expected 'order by', 'limit' or 'offset'" },
+    { "a = 1 limit 1 and b = 2", 14, "expected 'order by', 'limit' or 'offset'" },
+};
+
+HXTEST(errors_say_where)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    hxq_query *q = (hxq_query *)&q;
+    size_t k, at = 7;
+    const char *msg = "x";
+    class_docs(d);
+    for (k = 0; k < sizeof errors / sizeof errors[0]; k++) {
+        char want[256];
+        snprintf(want, sizeof want, "syntax error at %zu: %s", errors[k].at, errors[k].msg);
+        if (strcmp(ql(d, "t", errors[k].text), want) != 0)
+            hxtests_note("for \"%s\"", errors[k].text);
+        HXCHECK_EQ_STR(result, want);
+    }
+    /* arguments */
+    HXCHECK_EQ_INT(hxq_query_parse(d, "a = 1", 5, NULL, &at, &msg), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_parse(NULL, "a = 1", 5, &q, &at, &msg), HXQ_E_INVALID);
+    HXCHECK(q == NULL);
+    HXCHECK(at == 0 && msg == NULL);
+    HXCHECK_EQ_INT(hxq_query_parse(d, NULL, 1, &q, NULL, NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_parse(d, NULL, 0, &q, NULL, NULL), HXQ_OK); /* empty */
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    /* the length is what counts, not a NUL */
+    HXCHECK_EQ_INT(hxq_query_parse(d, "x = 1 and garbage", 5, &q, NULL, NULL), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "t", q, 1), "f1,i1");
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_parse(d, "x = 1\0 and", 9, &q, &at, &msg), HXQ_E_SYNTAX);
+    HXCHECK_EQ_UINT(at, 5);
+    HXCHECK_EQ_INT(hxq_query_parse(d, "x = \"a\0b\"", 9, &q, &at, &msg), HXQ_E_SYNTAX);
+    HXCHECK_EQ_STR(msg, "bad string");
+    /* a failed parse leaves no query behind */
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+/* ---- random input ------------------------------------------------------------------------------ */
+
+static uint32_t rng = 12345;
+static uint32_t rnd(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+}
+
+/* Parse it; it parses or is a syntax error, and either way leaves nothing. */
+static void parse_any(hxq_docs *d, const char *text, size_t len, long *ok, long *bad)
+{
+    hxq_query *q = NULL;
+    size_t at = 0;
+    const char *msg = NULL;
+    hxq_status s = hxq_query_parse(d, text, len, &q, &at, &msg);
+    if (s == HXQ_OK) {
+        (*ok)++;
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    } else {
+        (*bad)++;
+        HXCHECK_EQ_INT(s, HXQ_E_SYNTAX);
+        HXCHECK(at <= len);
+        HXCHECK(msg != NULL);
+        HXCHECK(q == NULL);
+    }
+}
+
+HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
+{
+    static const char *const tok[] = {
+        "a", "b.c", "x[0]", "\"q.x\"", "=", "!=", "<", "<=", ">", ">=", "in", "[", "]",
+        ",", "(", ")", "and", "or", "not", "exists", "order", "by", "asc", "desc",
+        "limit", "offset", "1", "-2.5e3", "\"s\"", "\"\\u00e9\"", "h\"00ff\"", "true",
+        "null", "nan", "-inf", "?", "?2", " ", "  ", "\t", "\"", "\\", "0", "[1]",
+        "1e999", "\xff", "\xc3\xa9", ".", "..", "18446744073709551616",
+    };
+    counting c;
+    hxq_allocator al = counting_allocator(&c, -1);
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d;
+    long ok = 0, bad = 0, n;
+    char text[512];
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.alloc = &al;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    for (n = 0; n < 100000; n++) {
+        size_t len = rnd() % 64, i;
+        for (i = 0; i < len; i++)
+            text[i] = n % 2 ? (char)rnd() : "ab=<>!()[],.\"?h01 -e\\"[rnd() % 21];
+        parse_any(d, text, len, &ok, &bad);
+    }
+    for (n = 0; n < 200000; n++) {
+        size_t at = 0;
+        int k, nt = 1 + (int)(rnd() % 24);
+        for (k = 0; k < nt; k++) {
+            const char *t = tok[rnd() % (sizeof tok / sizeof tok[0])];
+            if (at + strlen(t) + 1 >= sizeof text)
+                break;
+            memcpy(text + at, t, strlen(t));
+            at += strlen(t);
+            if (rnd() % 3)
+                text[at++] = ' ';
+        }
+        parse_any(d, text, at, &ok, &bad);
+    }
+    hxtests_note("%ld parsed, %ld syntax errors", ok, bad);
+    HXCHECK(ok > 1000);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+    HXCHECK_EQ_INT(c.live, 0);
+}
+
+/* ---- allocation failure -------------------------------------------------------------------------- */
+
+static const char big_query[] =
+    "(a >= 3 or b in [\"x\", ?, 2, h\"0102\", null, -inf]) and not exists(n.y) "
+    "and \"pad\" != \"never \\u00e9\" and a != 100 and a != 101 and a != 102 "
+    "and a != 103 and (a != 104 or a = 1.5) and n.x in [0, 1, 2, 3, 2.5, true] "
+    "order by n.x desc, a asc limit 9 offset 2";
+
+static char expected[sizeof result];
+
+static int script(long fail, int once, int record)
+{
+    counting c;
+    hxq_allocator al = counting_allocator(&c, -1);
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    hxq_query *q = NULL;
+    hxq_status s;
+    int nomems = 0, i;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.alloc = &al;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    for (i = 0; i < 30; i++) {
+        char id[16], json[96];
+        snprintf(id, sizeof id, "d%02d", i);
+        snprintf(json, sizeof json, "{\"a\":%d,\"b\":\"%s\",\"n\":{\"x\":%d},\"pad\":\"p\"}",
+                 i % 7, i % 3 ? "x" : "y", i % 4);
+        putj(d, "c", id, json);
+    }
+    c.calls = 0;
+    c.fail_after = fail;
+    c.fail_once = once;
+    s = hxq_query_parse(d, big_query, sizeof big_query - 1, &q, NULL, NULL);
+    if (s == HXQ_E_NOMEM) {
+        nomems++;
+        HXCHECK(q == NULL);
+        if (once) /* again: it works, as if nothing had happened */
+            s = hxq_query_parse(d, big_query, sizeof big_query - 1, &q, NULL, NULL);
+    }
+    if (s == HXQ_OK) {
+        c.paused = 1; /* the parse is what is being tested */
+        HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_text("y")), HXQ_OK);
+        run(d, "c", q, 0);
+        if (record)
+            snprintf(expected, sizeof expected, "%s", result);
+        else
+            HXCHECK_EQ_STR(result, expected);
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    } else {
+        HXCHECK_EQ_INT(s, HXQ_E_NOMEM);
+    }
+    c.paused = 1;
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+    HXCHECK_EQ_INT(c.live, 0);
+    HXCHECK_EQ_UINT(c.bytes, 0);
+    HXCHECK_EQ_INT(nomems, (int)c.failures > 0);
+    return c.failures == 0;
+}
+
+HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
+{
+    long fail;
+    int once;
+    HXREQUIRE(script(-1, 0, 1));
+    HXCHECK(expected[0] != 0 && expected[0] != '<');
+    hxtests_note("results: %s", expected);
+    for (once = 0; once < 2; once++) {
+        for (fail = 0; fail < 5000; fail++)
+            if (script(fail, once, 0))
+                break;
+        HXCHECK(fail < 5000);
+        hxtests_note("%s: %ld allocation points", once ? "once" : "from there on", fail);
+    }
+}
+
+HXTESTS_MAIN()

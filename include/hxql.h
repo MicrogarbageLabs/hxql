@@ -38,6 +38,7 @@ typedef enum hxq_status
     HXQ_E_BUSY,      /* a write while an iterator is open */
     HXQ_E_LOCKED,    /* the file is open elsewhere (another writer, or a
                         writer while readers have it) */
+    HXQ_E_SYNTAX,    /* a query that does not parse (hxq_query_parse) */
     HXQ_STATUS_COUNT_
 } hxq_status;
 
