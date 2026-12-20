@@ -1,6 +1,6 @@
-# hxql: Phase 1 plan
+# hxql: plan
 
-Status: accepted with the decisions in section 6. Milestone 1 (skeleton) is done; the API in section 3 is the target, and `include/hxql.h` declares only what exists so far.
+Status: Phase 1 (sections 1-7) is done: milestones 1-7. Phase 2 (section 8, durability, recovery, locking, compaction) is accepted and in progress, as milestones 8-11. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -158,3 +158,51 @@ Record, 20-byte header then payload:
 * Writes during iteration (blocked with `HXQ_E_BUSY`).
 * Opening a file with a newer format major (refuse with `HXQ_E_FORMAT`).
 * Unbounded log growth until compaction exists (Phase 2); documented.
+* Phase 2 adds: unsynced writes reaching the medium in any order; a failed fsync; two processes opening one file; a crash in the middle of a compaction.
+
+## 8. Phase 2: durability, crash recovery, locking, compaction
+
+Decided (2026-12-20): recovery by **sync markers** (a format change, major 2); compaction is **explicit**, with stats so the application decides when; **OS file locks** on the file adapter.
+
+### Crash model
+
+Writes reach the medium only at a sync, and between syncs in any order: after a power cut, the unsynced part of the log can be cut short, missing pieces, zero-filled, or hold pieces of later records without earlier ones. Everything appended before a sync that returned OK survives. Phase 2's promise: after a crash, open gives the state after some prefix of the writes, at least everything up to the last successful sync; and real damage to synced data is reported (`HXQ_E_CORRUPT`), never silently dropped.
+
+### Format 2.0: sync markers
+
+* New databases are written as major 2. A 1.x file still opens and is written as 1.x (no markers; Phase 1's strict reading), until a compaction rewrites it as 2.0. A 1.0 reader refuses a 2.0 file with `HXQ_E_FORMAT`, as FORMAT.md 1.0 already says.
+* New op 3, SYNC: key length 0, value length 16, the value is the 8 bytes `"HXQLSYNC"` then the u64 offset of the marker itself; flags and txn 0; the usual CRC. Anything else with op 3 is corrupt.
+* `hxq_sync` (and `hxq_close`) append a marker if anything was written since the last one, then sync the storage. A marker names its own offset so that it can be recognised by a byte search, without the record boundaries before it.
+
+### Recovery at open (2.0 files)
+
+The scan stops at the first bad record, at offset X (a malformed header, a length past the end, a CRC mismatch, a bad marker). It then searches [X, end) byte by byte for a valid marker (header, magic, own offset = its position, CRC):
+
+* found: synced data is damaged: `HXQ_E_CORRUPT`, nothing changed (as in Phase 1);
+* not found: [X, end) was never synced: a writable open truncates it (and syncs); a read-only open ignores it. `hxq_stats` reports the bytes dropped.
+
+The valid records before X are kept even if they come after the last marker. A record over the handle's limits stays `HXQ_E_TOO_LARGE`, not damage.
+
+### Durability
+
+* `HXQ_OPEN_SYNC_WRITES`: every put and delete appends a marker and syncs before it returns.
+* A failed storage sync fails the handle (every later call `HXQ_E_IO`): after a failed fsync the page cache's state is unknown, and retrying can falsely succeed.
+* The POSIX file adapter syncs the directory after creating the file (and after a compaction's rename), so the file's name is durable too.
+
+### Locking
+
+The file adapter locks the file: exclusive for a writable open, shared for read-only. A conflict is the new status `HXQ_E_LOCKED`. POSIX: open file description locks (`F_OFD_SETLK`, Linux) where available, so two handles in one process conflict too; else `fcntl` record locks, which only exclude other processes (documented). Windows: `LockFileEx` on a byte range past any real data, so reads are never blocked. `HXQ_OPEN_NOLOCK` skips it (for file systems without locks). Custom storages do their own.
+
+### Compaction and stats
+
+* `hxq_stats(db, &st)`: live keys, live bytes, log bytes, bytes dropped by recovery at open, the format major.
+* `hxq_compact(db)`: rewrite the live records into a new log, ending with a marker, and switch to it atomically. File: a temp file next to the database (`<path>.compact`), synced, renamed over it, directory synced; RAM: a new buffer. The new index is built while copying, so a failure at any point (NOMEM, I/O) leaves the database exactly as it was. Memory: a second index, briefly.
+* `hxq_compact_to(db, dst)`: the same into a caller's empty storage, which the handle then takes over (closing its old one); for custom storages, e.g. the other flash bank.
+* Both are `HXQ_E_BUSY` while an iterator is open, `HXQ_E_READONLY` on a read-only handle. Compaction upgrades a 1.x file to 2.0.
+
+### Milestones (each a separate commit)
+
+8. Format 2.0 and sync markers: encode/decode, new databases as 2.0, 1.x still read and written; markers from `hxq_sync`/`hxq_close`; `HXQ_OPEN_SYNC_WRITES`; failed sync fails the handle; directory sync on create; FORMAT.md 2.0.
+9. Recovery: the marker search; truncate or ignore the unsynced tail; `hxq_stats` (first fields). Tested with a storage that simulates power cuts: the unsynced tail cut short, zeroed, or with pieces dropped, at every point of a script, checked against a model that allows exactly the prefixes from the last sync on.
+10. Locking: `HXQ_E_LOCKED`, `HXQ_OPEN_NOLOCK`, POSIX and Windows (under wine).
+11. Compaction: `hxq_compact`, `hxq_compact_to`, `hxq_stats` live bytes (the index entry keeps the value length); the atomic replace in the file adapter; failure injection at every step, and the `nomem` script extended.
