@@ -1,13 +1,13 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7) and Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) are done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7) and Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) are done. Phase 3 (section 9: documents and queries, milestones 12-16) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
 ```
 application
   -> hxql.h                public API (opaque handles, status codes)
-  -> [hxq_doc / query]    Phase 3, optional, compiled out by HXQ_ENABLE_DOCS
+  -> [hxq_doc / query]    Phase 3, optional, built only with HXQ_ENABLE_DOCS (section 9)
   -> kv engine             append-only log + in-memory hash index
   -> hxq_storage vtable   RAM adapter, file adapter (POSIX / Win32), later flash
   -> hxq_alloc hooks      malloc/realloc/free + user pointer
@@ -210,3 +210,43 @@ The file adapter locks the file: exclusive for a writable open, shared for read-
 11. Compaction: `hxq_compact`, `hxq_compact_to`, `hxq_stats` live bytes (the index entry keeps the value length); the atomic replace in the file adapter; failure injection at every step, and the `nomem` script extended. Done. The database holds its index by pointer, so the copy's index is built beside it and swapped in. Each live record is copied with its header unchanged (the CRC covers no offsets) and CRC-checked on the way; a copy whose live count differs from the index is HXQ_E_CORRUPT. The file adapter keeps its path, the temp's path and (POSIX) the directory's, made at open in the OS's form, so the rename, the delete of a temp and the leftover cleanup allocate nothing. Windows: `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` with the old handle open; if Windows refuses, the old handle is closed and the move tried again, and if that fails too the old file is reopened and relocked (or the handle fails). Under wine the first move always succeeds, so that fallback is unverified until it runs on real Windows. Tests: kv.c (files, RAM, rules, `hxq_compact_to`, 651 failed appends/reads/syncs in turn, rot, no temp file, 1.x upgrade, leftovers), the nomem script compacts on every storage, and the crash simulator compacts onto a second medium in about half its trials.
 
 Phase 2 is complete.
+
+## 9. Phase 3: documents and queries
+
+Decided (2026-12-20): documents are **CBOR** (a deterministic subset); queries are a **text QL compiled to a filter tree** that C can also build directly; queries **scan first**, and declared **secondary indexes** come in a later milestone; documents live in **named collections** inside one database. The smaller choices below marked *(default)* were made while writing this plan; any of them can be overruled before its milestone starts.
+
+### Shape
+
+* Optional: built only with `-DHXQ_ENABLE_DOCS` (the Makefile's test build turns it on). Without it the library is exactly the KV store. New sources `src/hxq_cbor.c`, `src/hxq_json.c`, `src/hxq_doc.c`, `src/hxq_query.c`, `src/hxq_ql.c`, `src/hxq_dindex.c`; one public header, `include/hxq_doc.h`. Same rules as the rest: C99, allocator hooks, no globals, no OS headers.
+* A **docs handle** over an open database: `hxq_docs_open(db, &docs)` scans the store once to learn its collections (and, later, build indexes); `hxq_docs_close`. Document writes go through it, so its in-memory state stays in step. While a docs handle is open, `hxq_compact` on the database is `HXQ_E_BUSY`; `hxq_docs_compact` compacts and rebuilds what depends on record offsets.
+* **Keys** *(default)*: keys starting with byte `0x00` are reserved for hxql. A document is the KV pair `00 'd' <collection> 00 <id>` → CBOR bytes; a collection's metadata (declared indexes) is `00 'm' <collection>`. Collection names are 1..255 bytes of UTF-8 without `00`. From milestone 13 on, `hxq_put` / `hxq_delete` refuse keys starting with `00` (`HXQ_E_INVALID`), on every build, so a database means the same with or without the docs layer. Plain iterators still see every key. FORMAT.md gains a section for this layout (it is a convention over the KV format, not a format change: no new major).
+* **Ids** *(default)*: a document's id is the caller's bytes (`hxq_doc_put(docs, coll, id, idlen, doc, len)`), or `hxq_doc_insert` assigns the next unsigned 64-bit id (8 bytes big-endian, so ids sort in insertion order), one past the largest found at open.
+
+### Documents: a CBOR subset
+
+* Accepted (RFC 8949): unsigned and negative integers (the range of int64, plus uint64 above it), byte strings, UTF-8 text strings (validated), arrays, maps whose keys are text, `false`, `true`, `null`, and floats (half, single, double). Not accepted: tags, `undefined`, simple values other than those, indefinite lengths, duplicate map keys, and nesting deeper than 32 (an option).
+* Stored **deterministically** (RFC 8949 section 4.2.1): shortest integer and length heads, floats in the shortest form that keeps the value exactly, map keys sorted by their encoded bytes. hxql canonicalises what it is given, so two equal documents have equal bytes.
+* **JSON** in and out: `hxq_doc_put_json`, `hxq_doc_to_json`. A JSON number without fraction or exponent that fits int64 is an integer, otherwise a double. CBOR byte strings come out as base64url text *(default)*, so a JSON round trip of a document with bytes is lossy; documented.
+* **Field paths**: `a.b.c`, array elements `a.items[2]`, quoted names for anything else (`"odd.name".x`).
+
+### Queries
+
+* A **filter tree** built in C (`hxq_q_cmp(q, "age", HXQ_GE, hxq_v_int(30))`, `hxq_q_and`, ...) or compiled from text: `age >= 30 and name = "Ann" order by age desc limit 10`. Operators: `= != < <= > >=`, `and or not`, parentheses, `exists(path)`, `path in [v, ...]`, and `?` parameters bound from C, so program values never need formatting or escaping. Then `order by path [asc|desc], ...`, `limit n`, `offset n`.
+* **Semantics** *(default)*: a comparison is true only when the field exists and its value is of the same class as the operand: numbers (integers and floats compared by value), text (by code point), bytes, booleans, null. `a != v` is exactly `not (a = v)`, so it also matches documents without `a`. No implicit matching inside arrays: an array element is reached by index. `order by` sorts by class, then value, with missing fields first; ties keep id order.
+* **Results** through a cursor: `hxq_query_open(docs, coll, q, &cur)`, `hxq_cursor_next(cur, &id, &idlen, &doc, &len)`. Writes are `HXQ_E_BUSY` while a cursor is open, as with iterators. `order by` without an index sorts in memory: all matches, or a bounded heap of `offset + limit` when a limit is given; `HXQ_E_NOMEM` if they do not fit.
+* **Errors**: a new status `HXQ_E_SYNTAX` for a bad query, with the byte position and a short message from `hxq_query_error(q)`. Invalid CBOR or JSON is `HXQ_E_INVALID`.
+* The grammar and the semantics get their own normative document, `docs/QUERY.md`.
+
+### Secondary indexes
+
+* `hxq_index_create(docs, coll, path)` declares an index (kept in the collection's metadata, so it is rebuilt on every open); `hxq_index_drop`. Indexes live in memory, in hxds' AVL tree (`hxds_tree`), ordered as `order by` orders: an entry is a short order-preserving prefix of the field's value plus the document's record offset, and ties on the prefix are settled by reading the document, as the key index reads keys. Memory per entry stays fixed whatever the values' size.
+* The planner uses one index per query: for an `=`, range or `in` on an indexed path inside the top-level `and`s, or for `order by` on it; the rest of the filter is applied to what the index yields. Indexed and scanned results must be identical; the tests check exactly that.
+* Compaction moves records, so `hxq_docs_compact` rebuilds the indexes after it.
+
+### Milestones (each a separate commit)
+
+12. CBOR and JSON: the subset's decoder and validator, the deterministic encoder (canonicalising input), field-path lookup, JSON to CBOR and back. Tests: RFC 8949 Appendix A vectors (accepted ones round-trip, rejected ones refused), canonical form, every truncation and bit flip of valid documents refused or decoded without overrun, random documents round-tripped, allocation failure at every step.
+13. Documents and collections: `HXQ_ENABLE_DOCS`, the reserved keyspace (and the KV API refusing it), the docs handle, put/get/delete/insert, JSON put/get, collection list and drop, a scan cursor; FORMAT.md's document-key section. Tests: a random run against a model, reopen, crash simulation over document writes, nomem.
+14. Queries: the filter tree, its evaluation, cursors, `order by` / `limit` / `offset`, parameters. Tests: hand-written cases for every operator and class rule, properties over random documents and filters (`f and not f` is empty, `f or not f` is everything, `order by` output sorted and a permutation of the unordered output), nomem.
+15. The QL: lexer and parser to the filter tree, `HXQ_E_SYNTAX` with positions, `docs/QUERY.md`. Tests: every grammar rule, error positions, text and builder forms giving identical results, random byte strings parsed without a crash or a leak (ASan), nomem.
+16. Secondary indexes: declare, persist, rebuild at open, the planner, `hxq_docs_compact`. Tests: random collections and queries with and without indexes give identical results, indexes after reopen and compaction, the crash simulator, nomem.
