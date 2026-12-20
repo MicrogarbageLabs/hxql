@@ -35,6 +35,7 @@ struct hxq_db
     uint32_t iters;   /* open iterators: writes and close are HXQ_E_BUSY */
     uint16_t major;   /* the file's format major: 1 (no markers) or 2 */
     int dirty;        /* records appended since the last marker */
+    uint64_t recovered; /* bytes of unsynced tail dropped at open */
     int readonly;
     int failed;       /* log and index may disagree: refuse everything */
 };
@@ -143,51 +144,211 @@ static hxq_status read_header(hxq_db *db, uint64_t off,
                               db->opt.max_value_len, remaining, r);
 }
 
-/* ---- open: the rebuild scan ------------------------------------------------ */
+/* ---- open: the rebuild scan, and recovery -------------------------------- */
+
+/*
+ * Index the record at `off` and set *next past it. HXQ_E_CORRUPT means the
+ * record is damaged (malformed, cut short, a bad CRC or marker); recovery
+ * then decides what that means. A record over this handle's limits whose
+ * CRC fails is damage too (garbage can look like a huge record); with a
+ * good CRC it is HXQ_E_TOO_LARGE.
+ */
+static hxq_status scan_record(hxq_db *db, uint64_t off, uint64_t *next)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    uint32_t crc;
+    uint64_t kat = off + HXQ_RECORD_HEADER_SIZE;
+    hxq_status s = read_header(db, off, hdr, &r);
+
+    if (s == HXQ_E_TOO_LARGE) {
+        crc = hxq__crc32c(0, hdr, 16);
+        s = crc_span(db, kat, r.klen, NULL, &crc);
+        if (s == HXQ_OK)
+            s = crc_span(db, kat + r.klen, r.vlen, NULL, &crc);
+        if (s != HXQ_OK)
+            return s;
+        return crc == r.crc ? HXQ_E_TOO_LARGE : HXQ_E_CORRUPT;
+    }
+    if (s != HXQ_OK)
+        return s;
+
+    if (r.op == HXQ_OP_SYNC) {
+        uint8_t mark[HXQ_SYNC_SIZE];
+        s = st_read(db, off, mark, sizeof mark);
+        if (s == HXQ_OK)
+            s = hxq__sync_check(mark, off);
+        if (s != HXQ_OK)
+            return s;
+        db->dirty = 0;
+        *next = off + HXQ_SYNC_SIZE;
+        return HXQ_OK;
+    }
+
+    crc = hxq__crc32c(0, hdr, 16);
+    s = crc_span(db, kat, r.klen, db->keybuf, &crc);
+    if (s == HXQ_OK)
+        s = crc_span(db, kat + r.klen, r.vlen, NULL, &crc);
+    if (s != HXQ_OK)
+        return s;
+    if (crc != r.crc)
+        return HXQ_E_CORRUPT;
+
+    if (r.op == HXQ_OP_PUT)
+        s = hxq__index_put(&db->ix, db->keybuf, r.klen, off);
+    else {
+        s = hxq__index_delete(&db->ix, db->keybuf, r.klen);
+        if (s == HXQ_NOT_FOUND)
+            s = HXQ_OK; /* never written by hxql, but harmless */
+    }
+    if (s != HXQ_OK)
+        return s;
+    db->dirty = 1;
+    *next = kat + r.klen + r.vlen;
+    return HXQ_OK;
+}
+
+/* Is there a valid sync marker anywhere in [from, end)? A byte search:
+ * markers name their own offset, so no record boundary is needed. Chunks
+ * overlap by a marker's size less one, so every position is tried. */
+static hxq_status find_marker(hxq_db *db, uint64_t from, int *found)
+{
+    static const uint8_t magic[8] = { 'H', 'X', 'Q', 'L', 'S', 'Y', 'N', 'C' };
+    uint64_t c = from;
+    *found = 0;
+    while (db->end - c >= HXQ_SYNC_SIZE) {
+        uint64_t left = db->end - c;
+        size_t n = left < SCRATCH ? (size_t)left : SCRATCH, i;
+        hxq_status s = st_read(db, c, db->scratch, n);
+        if (s != HXQ_OK)
+            return s;
+        for (i = 0; i + HXQ_SYNC_SIZE <= n; i++) {
+            const uint8_t *p = db->scratch + i;
+            if (p[0] == HXQ_OP_SYNC &&
+                memcmp(p + HXQ_RECORD_HEADER_SIZE, magic, sizeof magic) == 0 &&
+                hxq__sync_check(p, c + i) == HXQ_OK) {
+                *found = 1;
+                return HXQ_OK;
+            }
+        }
+        c += n - (HXQ_SYNC_SIZE - 1);
+    }
+    return HXQ_OK;
+}
+
+/* Are [from, end) all zero bytes? */
+static hxq_status all_zero(hxq_db *db, uint64_t from, int *zero)
+{
+    *zero = 1;
+    while (from < db->end) {
+        uint64_t left = db->end - from;
+        size_t n = left < SCRATCH ? (size_t)left : SCRATCH, i;
+        hxq_status s = st_read(db, from, db->scratch, n);
+        if (s != HXQ_OK)
+            return s;
+        for (i = 0; i < n; i++)
+            if (db->scratch[i]) {
+                *zero = 0;
+                return HXQ_OK;
+            }
+        from += n;
+    }
+    return HXQ_OK;
+}
+
+/*
+ * Format 1.x has no markers, so only damage that is plainly a write cut
+ * short counts as a torn tail: under a record header left, a record that
+ * reaches or runs past the end (the last record), or nothing but zeros.
+ */
+static hxq_status torn_v1(hxq_db *db, uint64_t at, int *torn)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    hxq_status s;
+    *torn = 1;
+    if (db->end - at < HXQ_RECORD_HEADER_SIZE)
+        return HXQ_OK;
+    s = st_read(db, at, hdr, sizeof hdr);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq__record_decode(hdr, db->major, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
+                           (uint64_t)-1, &r);
+    if (s == HXQ_OK && at + HXQ_RECORD_HEADER_SIZE + r.klen + r.vlen >= db->end)
+        return HXQ_OK;
+    return all_zero(db, at, torn);
+}
+
+/*
+ * The record at `at` is damaged. If a valid marker follows it, synced data
+ * was damaged: HXQ_E_CORRUPT, nothing changed. Otherwise everything from
+ * `at` on was never synced: a writable handle cuts it off (and syncs), a
+ * read-only one stops reading there.
+ */
+static hxq_status recover(hxq_db *db, uint64_t at)
+{
+    hxq_status s;
+    int unsynced;
+    if (db->major >= 2) {
+        int found;
+        s = find_marker(db, at, &found);
+        unsynced = !found;
+    } else {
+        s = torn_v1(db, at, &unsynced);
+    }
+    if (s != HXQ_OK)
+        return s;
+    if (!unsynced)
+        return HXQ_E_CORRUPT;
+    if (!db->readonly) {
+        if (db->st.truncate(db->st.ctx, at) != 0)
+            return HXQ_E_IO;
+        s = st_status(db->st.sync(db->st.ctx));
+        if (s != HXQ_OK)
+            return s;
+    }
+    db->recovered += db->end - at;
+    db->end = at;
+    return HXQ_OK;
+}
 
 static hxq_status rebuild(hxq_db *db)
 {
     uint64_t off = HXQ_HEADER_SIZE;
     while (off < db->end) {
-        uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
-        hxq_record r;
-        uint32_t crc;
-        uint64_t kat = off + HXQ_RECORD_HEADER_SIZE;
-        hxq_status s = read_header(db, off, hdr, &r);
+        uint64_t next = off;
+        hxq_status s = scan_record(db, off, &next);
+        if (s == HXQ_E_CORRUPT)
+            return recover(db, off);
         if (s != HXQ_OK)
             return s;
-        if (r.op == HXQ_OP_SYNC) {
-            uint8_t mark[HXQ_SYNC_SIZE];
-            s = st_read(db, off, mark, sizeof mark);
-            if (s == HXQ_OK)
-                s = hxq__sync_check(mark, off);
-            if (s != HXQ_OK)
-                return s;
-            db->dirty = 0;
-            off += HXQ_SYNC_SIZE;
-            continue;
-        }
-        crc = hxq__crc32c(0, hdr, 16);
-        s = crc_span(db, kat, r.klen, db->keybuf, &crc);
-        if (s == HXQ_OK)
-            s = crc_span(db, kat + r.klen, r.vlen, NULL, &crc);
-        if (s != HXQ_OK)
-            return s;
-        if (crc != r.crc)
-            return HXQ_E_CORRUPT;
-
-        if (r.op == HXQ_OP_PUT)
-            s = hxq__index_put(&db->ix, db->keybuf, r.klen, off);
-        else {
-            s = hxq__index_delete(&db->ix, db->keybuf, r.klen);
-            if (s == HXQ_NOT_FOUND)
-                s = HXQ_OK; /* never written by hxql, but harmless */
-        }
-        if (s != HXQ_OK)
-            return s;
-        db->dirty = 1;
-        off = kat + r.klen + r.vlen;
+        off = next;
     }
+    return HXQ_OK;
+}
+
+/*
+ * A storage of at most a header's size whose bytes are all either the new
+ * header's or zero: a database whose creation never finished (a crash
+ * between appending its header and syncing it). It holds no data, so a
+ * writable open starts it again; *blank tells. A complete, valid header is
+ * not blank.
+ */
+static hxq_status blank_header(hxq_db *db, int *blank)
+{
+    uint8_t got[HXQ_HEADER_SIZE], want[HXQ_HEADER_SIZE];
+    size_t n = (size_t)db->end, i;
+    hxq_status s = st_read(db, 0, got, n);
+    *blank = 0;
+    if (s != HXQ_OK)
+        return s;
+    hxq__header_encode(want, HXQ_FORMAT_MAJOR);
+    if (n == HXQ_HEADER_SIZE && memcmp(got, want, n) == 0)
+        return HXQ_OK;
+    for (i = 0; i < n; i++)
+        if (got[i] != want[i] && got[i] != 0)
+            return HXQ_OK;
+    *blank = 1;
     return HXQ_OK;
 }
 
@@ -265,6 +426,21 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
     }
     s = st_status(db->st.size(db->st.ctx, &db->end));
 
+    if (s == HXQ_OK && db->end > 0 && db->end <= HXQ_HEADER_SIZE) {
+        int blank;
+        s = blank_header(db, &blank);
+        if (s == HXQ_OK && blank) {
+            if (db->readonly)
+                s = HXQ_E_CORRUPT; /* as an empty storage is */
+            else if (db->st.truncate(db->st.ctx, 0) != 0)
+                s = HXQ_E_IO;
+            else {
+                db->recovered = db->end;
+                db->end = 0;
+            }
+        }
+    }
+
     if (s == HXQ_OK && db->end == 0) {
         uint8_t hdr[HXQ_HEADER_SIZE];
         db->major = HXQ_FORMAT_MAJOR;
@@ -285,7 +461,8 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
             s = st_read(db, 0, hdr, sizeof hdr);
         if (s == HXQ_OK)
             s = hxq__header_decode(hdr, &h);
-        db->major = h.major;
+        if (s == HXQ_OK)
+            db->major = h.major;
     }
 
     if (s == HXQ_OK) {
@@ -591,6 +768,18 @@ hxq_status hxq_sync(hxq_db *db)
 uint64_t hxq_count(const hxq_db *db)
 {
     return db ? hxq__index_count(&db->ix) : 0;
+}
+
+hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
+{
+    if (!db || !out)
+        return HXQ_E_INVALID;
+    memset(out, 0, sizeof *out);
+    out->keys = hxq__index_count(&db->ix);
+    out->log_bytes = db->end;
+    out->recovered_bytes = db->recovered;
+    out->format_major = db->major;
+    return HXQ_OK;
 }
 
 /* ---- iteration -------------------------------------------------------------- */

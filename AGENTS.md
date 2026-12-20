@@ -32,3 +32,6 @@ its milestones in order, one commit each.
   only call N (`fail_once`), and `paused` to inspect without moving N.
 - `tests/nomem.c` fails every allocation of a script that uses the whole
   API. A new allocation, or a new API call, belongs in that script.
+- `tests/crash.c` simulates power cuts on a storage that knows which bytes
+  were synced. Anything that changes what is written, or when it is
+  synced, must keep it passing.

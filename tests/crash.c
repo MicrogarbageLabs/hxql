@@ -1,0 +1,333 @@
+/*
+ * crash: power cuts, simulated. A storage keeps what the process wrote and
+ * how much of it a sync made durable. A crash keeps the durable bytes and
+ * mangles the rest as a medium may: cut short, 512-byte blocks lost (zero)
+ * while later ones survive, or both. Reopening the image must give the
+ * state after some prefix of the writes, at least up to the last sync, and
+ * never HXQ_E_CORRUPT; damage to synced bytes must be HXQ_E_CORRUPT.
+ *
+ * Public domain (CC0). No warranty.
+ */
+#define HXTESTS_IMPLEMENTATION
+#include "hxtests.h"
+
+#include "hxql.h"
+#include "hxq_internal.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- a medium that remembers what was synced ------------------------------ */
+
+#define CAP (1 << 20)
+#define BLOCK 512
+
+typedef struct
+{
+    uint8_t *data;
+    size_t size;
+    size_t durable;   /* bytes a sync has made safe */
+    long marker_at;   /* the last marker a sync covered, or -1 */
+} medium;
+
+static int m_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    medium *m = (medium *)ctx;
+    if (at > m->size || n > m->size - at)
+        return -1;
+    memcpy(buf, m->data + at, n);
+    return 0;
+}
+
+static int m_append(void *ctx, const void *buf, size_t n, uint64_t *off)
+{
+    medium *m = (medium *)ctx;
+    if (n > CAP - m->size)
+        return -1;
+    memcpy(m->data + m->size, buf, n);
+    if (off)
+        *off = m->size;
+    m->size += n;
+    return 0;
+}
+
+static int m_size(void *ctx, uint64_t *size)
+{
+    *size = ((medium *)ctx)->size;
+    return 0;
+}
+
+static int m_sync(void *ctx)
+{
+    medium *m = (medium *)ctx;
+    m->durable = m->size;
+    if (m->size >= HXQ_SYNC_SIZE &&
+        hxq__sync_check(m->data + m->size - HXQ_SYNC_SIZE,
+                        m->size - HXQ_SYNC_SIZE) == HXQ_OK)
+        m->marker_at = (long)(m->size - HXQ_SYNC_SIZE);
+    return 0;
+}
+
+static int m_truncate(void *ctx, uint64_t size)
+{
+    medium *m = (medium *)ctx;
+    if (size > m->size)
+        return -1;
+    m->size = (size_t)size;
+    if (m->durable > m->size) /* a cut into synced bytes is synced at once */
+        m->durable = m->size;
+    return 0;
+}
+
+static void m_close(void *ctx)
+{
+    (void)ctx; /* the test owns the medium */
+}
+
+static hxq_storage storage_of(medium *m)
+{
+    hxq_storage st;
+    st.read = m_read;
+    st.append = m_append;
+    st.size = m_size;
+    st.sync = m_sync;
+    st.truncate = m_truncate;
+    st.close = m_close;
+    st.ctx = m;
+    return st;
+}
+
+static uint32_t rng;
+static uint32_t rnd(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+}
+
+/* The medium after a power cut, in `out`: durable bytes kept, the rest
+ * cut short and/or with blocks lost. */
+static void crash(const medium *m, medium *out)
+{
+    size_t size = m->size, at;
+    int mode = (int)(rnd() % 4);
+    memcpy(out->data, m->data, m->size);
+    if (mode == 1 || mode == 2) { /* lose blocks of the unsynced part */
+        for (at = m->durable; at < size;) {
+            size_t end = (at / BLOCK + 1) * BLOCK;
+            if (end > size)
+                end = size;
+            if (rnd() % 2)
+                memset(out->data + at, 0, end - at);
+            at = end;
+        }
+    }
+    if (mode == 0 || mode == 2) /* cut short */
+        size = m->durable + (size > m->durable ? rnd() % (size - m->durable + 1) : 0);
+    out->size = size;
+    out->durable = size; /* what is on the medium now stays */
+    out->marker_at = m->marker_at;
+}
+
+/* ---- the model: the writes, replayed to any prefix --------------------------- */
+
+#define NK 12
+#define MV 300
+#define MAXW 64
+
+typedef struct
+{
+    int key;
+    int del;
+    uint32_t len;
+    uint8_t v[MV];
+} write_op;
+
+typedef struct
+{
+    int present;
+    uint32_t len;
+    uint8_t v[MV];
+} slot;
+
+static void replay(const write_op *w, int n, slot *s)
+{
+    int i;
+    memset(s, 0, sizeof(slot) * NK);
+    for (i = 0; i < n; i++) {
+        slot *k = &s[w[i].key];
+        k->present = !w[i].del;
+        k->len = w[i].len;
+        memcpy(k->v, w[i].v, w[i].len);
+    }
+}
+
+static uint32_t key_of(int i, char *k)
+{
+    /* every third key is long, so records straddle blocks */
+    if (i % 3 == 0) {
+        memset(k, 'L', 200);
+        k[200] = (char)('a' + i);
+        return 201;
+    }
+    k[0] = 'k';
+    k[1] = (char)('a' + i);
+    return 2;
+}
+
+static int db_matches(hxq_db *db, const slot *s)
+{
+    static uint8_t buf[MV];
+    char k[256];
+    uint64_t live = 0;
+    int i;
+    for (i = 0; i < NK; i++) {
+        uint32_t kl = key_of(i, k), n = 0;
+        hxq_status st = hxq_get(db, k, kl, buf, sizeof buf, &n);
+        if (s[i].present) {
+            live++;
+            if (st != HXQ_OK || n != s[i].len || memcmp(buf, s[i].v, n) != 0)
+                return 0;
+        } else if (st != HXQ_NOT_FOUND) {
+            return 0;
+        }
+    }
+    return hxq_count(db) == live;
+}
+
+/* ---- one trial -------------------------------------------------------------- */
+
+static medium live_m, crashed_m, hurt_m;
+static uint8_t *hurt_buf;
+static write_op writes[MAXW];
+
+/* Random writes and syncs; then a crash; then reopen and check that the
+ * state is some prefix of the writes, at least up to the last sync. */
+static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
+{
+    hxq_storage st;
+    hxq_options o;
+    hxq_db *db = NULL;
+    static slot model[NK];
+    char k[256];
+    int nw = 0, synced = 0, steps, i, j, sync_writes, found = -1;
+    int readonly;
+
+    rng = seed;
+    live_m.size = live_m.durable = 0;
+    live_m.marker_at = -1;
+    sync_writes = rnd() % 4 == 0;
+    st = storage_of(&live_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.flags = sync_writes ? HXQ_OPEN_SYNC_WRITES : 0;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+
+    steps = 1 + (int)(rnd() % 40);
+    for (i = 0; i < steps && nw < MAXW; i++) {
+        uint32_t r = rnd() % 10;
+        write_op *w = &writes[nw];
+        if (r < 2) {
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            synced = nw;
+            continue;
+        }
+        w->key = (int)(rnd() % NK);
+        if (r < 4) {
+            hxq_status s;
+            uint32_t kl = key_of(w->key, k);
+            replay(writes, nw, model);
+            s = hxq_delete(db, k, kl);
+            HXREQUIRE_EQ_INT(s, model[w->key].present ? HXQ_OK : HXQ_NOT_FOUND);
+            if (s != HXQ_OK)
+                continue;
+            w->del = 1;
+            w->len = 0;
+        } else {
+            uint32_t kl = key_of(w->key, k);
+            w->del = 0;
+            w->len = rnd() % (MV + 1);
+            for (j = 0; j < (int)w->len; j++)
+                w->v[j] = (uint8_t)rnd();
+            HXREQUIRE_EQ_INT(hxq_put(db, k, kl, w->v, w->len), HXQ_OK);
+        }
+        nw++;
+        if (sync_writes)
+            synced = nw;
+    }
+
+    /* The power goes: the image as it stands, then free the handle (its
+     * close writes to the live medium, which no longer matters). */
+    crash(&live_m, &crashed_m);
+    hxq_close(db);
+
+    /* Damage to synced bytes (any byte before the last synced marker) is
+     * refused, on a copy of the image. */
+    if (crashed_m.marker_at > 0) {
+        size_t at = rnd() % (size_t)crashed_m.marker_at;
+        hurt_m = crashed_m;
+        hurt_m.data = hurt_buf;
+        memcpy(hurt_m.data, crashed_m.data, crashed_m.size);
+        hurt_m.data[at] ^= (uint8_t)(1u << (rnd() % 8));
+        st = storage_of(&hurt_m);
+        hxq_options_init(&o);
+        o.storage = &st;
+        o.flags = HXQ_OPEN_READONLY;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_E_CORRUPT);
+        (*damaged)++;
+    }
+
+    readonly = (int)(rnd() % 2);
+    st = storage_of(&crashed_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.flags = readonly ? HXQ_OPEN_READONLY : 0;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    for (j = nw; j >= synced; j--) {
+        replay(writes, j, model);
+        if (db_matches(db, model)) {
+            found = j;
+            break;
+        }
+    }
+    if (found < 0)
+        hxtests_note("seed %u: no prefix in [%d, %d] matches", seed, synced, nw);
+    HXREQUIRE(found >= 0);
+    if (found > synced)
+        *matched_some_unsynced = 1;
+
+    if (!readonly) { /* the recovered log takes new writes, and keeps them */
+        replay(writes, found, model);
+        HXREQUIRE_EQ_INT(hxq_put(db, "after", 5, "crash", 5), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_exists(db, "after", 5), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_delete(db, "after", 5), HXQ_OK);
+        HXREQUIRE(db_matches(db, model));
+    }
+    hxq_close(db);
+
+}
+
+HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    int unsynced_kept = 0, damaged = 0;
+    live_m.data = (uint8_t *)malloc(CAP);
+    crashed_m.data = (uint8_t *)malloc(CAP);
+    hurt_buf = (uint8_t *)malloc(CAP);
+    HXREQUIRE(live_m.data && crashed_m.data && hurt_buf);
+    for (seed = 1; seed <= 3000; seed++)
+        trial(seed * 2654435761u, &unsynced_kept, &damaged);
+    /* Some crashes kept writes no sync had covered (they were not dropped
+     * just for being unsynced), and many damaged synced bytes. */
+    HXCHECK(unsynced_kept);
+    HXCHECK(damaged > 1000);
+    hxtests_note("%d of 3000 crashes also damaged synced bytes", damaged);
+    free(live_m.data);
+    free(crashed_m.data);
+    free(hurt_buf);
+}
+
+HXTESTS_MAIN()

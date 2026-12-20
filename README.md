@@ -9,9 +9,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 **Status:** Phase 1 is complete: open (with a checked rebuild of the log),
 put, get, get_alloc, delete, exists, count, iteration, sync and close, on
 the RAM or file storage adapters (POSIX and Win32) or your own, with every
-allocation failed in turn by the tests. Phase 2 is under way: milestone 8
-(format 2.0, with sync markers) is done; recovery of the unsynced tail,
-file locking and compaction come next. The plan and API are in
+allocation failed in turn by the tests. Phase 2 is under way: milestones
+8 and 9 (format 2.0 with sync markers, crash recovery) are done; file
+locking and compaction come next. The plan and API are in
 [docs/PLAN.md](docs/PLAN.md); the on-disk format is specified in
 [docs/FORMAT.md](docs/FORMAT.md).
 
@@ -51,8 +51,11 @@ one.
   `HXQ_E_NOMEM` when the allocator returns NULL, with nothing changed and
   nothing leaked; the handle stays usable. Closing never allocates.
 * **Data is checked.** Opening checks every record's lengths and CRC, and
-  every get checks the record's CRC again. Phase 1 repairs nothing: a
-  damaged or torn file is refused with `HXQ_E_CORRUPT`, left untouched.
+  every get checks the record's CRC again.
+* **A crash loses only unsynced writes.** On open, a damaged tail that no
+  sync covered is cut off (a read-only open just stops before it), and
+  `hxq_get_stats` says how many bytes went. Damage to synced data is
+  refused with `HXQ_E_CORRUPT`, and the file is left untouched.
 * **Iterators freeze the store.** While one is open, writes and
   `hxq_close` return `HXQ_E_BUSY`; reads still work.
 * **The log only grows.** Overwrites and deletes add records; there is no

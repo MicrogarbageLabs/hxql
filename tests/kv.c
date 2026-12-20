@@ -84,6 +84,12 @@ static void spit(const char *path, const uint8_t *buf, size_t n)
     fclose(f);
 }
 
+static uint64_t file_size(const char *p)
+{
+    static uint8_t img[1 << 16];
+    return slurp(p, img, sizeof img);
+}
+
 /* ---- a storage that fails on command, over a RAM storage --------------------- */
 
 typedef struct
@@ -398,34 +404,185 @@ static size_t three_records(const char *p, uint8_t *img, size_t cap)
     return slurp(p, img, cap);
 }
 
-HXTEST(corruption_is_refused)
+static hxq_db *open_ro(const char *p, uint64_t *recovered)
+{
+    hxq_db *db = NULL;
+    hxq_stats st;
+    if (open_file(p, HXQ_OPEN_READONLY, &db) != HXQ_OK)
+        return NULL;
+    HXCHECK_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    *recovered = st.recovered_bytes;
+    return db;
+}
+
+/* records: 32 + (20+5+3) + (20+4+3) + (20+5) + the close's marker 36 */
+#define R1 (32 + 28)
+#define R2 (R1 + 27)
+#define R3 (R2 + 25)
+#define RN (R3 + 36)
+
+HXTEST(damage_before_a_marker_is_refused)
 {
     const char *p = test_path("corrupt.db");
     uint8_t img[256], bad[256];
     size_t n = three_records(p, img, sizeof img), i;
     hxq_db *db = NULL;
+    uint64_t rec = 0;
 
-    /* records: 32 + (20+5+3) + (20+4+3) + (20+5) + the close's marker 36 */
-    HXREQUIRE_EQ_UINT(n, 32 + 28 + 27 + 25 + 36);
-
-    for (i = 0; i < n; i++) { /* any changed byte */
+    HXREQUIRE_EQ_UINT(n, RN);
+    for (i = 0; i < R3; i++) { /* the header and the records: a marker follows */
         memcpy(bad, img, n);
         bad[i] ^= 0x40;
         spit(p, bad, n);
         HXCHECK_EQ_INT(open_file(p, 0, &db), HXQ_E_CORRUPT);
         HXCHECK(db == NULL);
+        HXCHECK_EQ_UINT(file_size(p), n); /* untouched */
     }
-    for (i = 33; i < n; i++) { /* a torn tail: every shorter length */
-        if (i == 32 + 28 || i == 32 + 28 + 27 || i == 32 + 28 + 27 + 25)
-            continue; /* ends on a record boundary: a valid, shorter log */
-        spit(p, img, i);
-        HXCHECK_EQ_INT(open_file(p, 0, &db), HXQ_E_CORRUPT);
-        HXCHECK(db == NULL);
+    for (i = R3; i < n; i++) { /* the last marker itself: nothing synced after */
+        memcpy(bad, img, n);
+        bad[i] ^= 0x40;
+        spit(p, bad, n);
+        db = open_ro(p, &rec);
+        HXREQUIRE(db != NULL);
+        HXCHECK_EQ_UINT(rec, 36);
+        HXCHECK(get_s(db, "alpha") == NULL);
+        HXCHECK_EQ_STR(get_s(db, "beta"), "two");
+        hxq_close(db);
     }
-    spit(p, img, n); /* the original still opens, so the file was never changed */
-    HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
-    HXCHECK_EQ_STR(get_s(db, "beta"), "two");
-    hxq_close(db);
+}
+
+/* A log cut anywhere (no marker after the cut): the whole records before
+ * it are the database. Read-only skips the rest; writable cuts it off. */
+HXTEST(a_cut_tail_is_recovered)
+{
+    const char *p = test_path("cut.db");
+    uint8_t img[256];
+    size_t n = three_records(p, img, sizeof img), cut;
+    hxq_db *db = NULL;
+    hxq_stats st;
+    uint64_t rec = 0;
+
+    HXREQUIRE_EQ_UINT(n, RN);
+    for (cut = 33; cut < n; cut++) {
+        size_t whole = cut >= R3 ? R3 : cut >= R2 ? R2 : cut >= R1 ? R1 : 32;
+        spit(p, img, cut);
+        db = open_ro(p, &rec);
+        HXREQUIRE(db != NULL);
+        HXCHECK_EQ_UINT(rec, cut - whole);
+        HXCHECK_EQ_STR(get_s(db, "alpha"), cut >= R1 && cut < R3 ? "one" : NULL);
+        HXCHECK_EQ_STR(get_s(db, "beta"), cut >= R2 ? "two" : NULL);
+        hxq_close(db);
+        HXCHECK_EQ_UINT(file_size(p), cut);
+
+        HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+        HXCHECK_EQ_UINT(st.recovered_bytes, cut - whole);
+        HXCHECK_EQ_UINT(st.log_bytes, whole);
+        HXCHECK_EQ_UINT(file_size(p), whole); /* cut off */
+        HXCHECK_EQ_INT(put_s(db, "gamma", "three"), HXQ_OK); /* lands at `whole` */
+        HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+        HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &db), HXQ_OK);
+        HXCHECK_EQ_STR(get_s(db, "gamma"), "three");
+        HXCHECK_EQ_STR(get_s(db, "beta"), cut >= R2 ? "two" : NULL);
+        HXCHECK_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+        HXCHECK_EQ_UINT(st.recovered_bytes, 0);
+        hxq_close(db);
+    }
+}
+
+/* Zeros or garbage after the last marker, as a power cut leaves them. */
+HXTEST(zeros_and_garbage_after_the_last_marker)
+{
+    const char *p = test_path("garbage.db");
+    uint8_t img[1024];
+    size_t n = three_records(p, img, sizeof img), extra, i;
+    hxq_db *db = NULL;
+    uint64_t rec = 0;
+    uint32_t x = 12345;
+
+    for (extra = 1; extra < 300; extra += 7) {
+        memset(img + n, 0, extra);
+        spit(p, img, n + extra);
+        db = open_ro(p, &rec);
+        HXREQUIRE(db != NULL);
+        HXCHECK_EQ_UINT(rec, extra);
+        HXCHECK_EQ_STR(get_s(db, "beta"), "two");
+        hxq_close(db);
+
+        for (i = 0; i < extra; i++) {
+            x = x * 1103515245u + 12345u;
+            img[n + i] = (uint8_t)(x >> 16);
+        }
+        img[n] = HXQ_OP_PUT; /* looks like a record, but its CRC fails */
+        spit(p, img, n + extra);
+        db = open_ro(p, &rec);
+        HXREQUIRE(db != NULL);
+        HXCHECK_EQ_UINT(rec, extra);
+        hxq_close(db);
+    }
+
+    /* A record over the handle's limits: damage if its CRC fails, too
+     * large if it holds. */
+    {
+        uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+        hxq_options o;
+        uint8_t big[64];
+        memset(big, 'v', sizeof big);
+        HXREQUIRE_EQ_INT(hxq__record_encode(hdr, HXQ_OP_PUT, "k", 1, big, sizeof big), HXQ_OK);
+        memcpy(img + n, hdr, sizeof hdr);
+        img[n + 20] = 'k';
+        memcpy(img + n + 21, big, sizeof big);
+        spit(p, img, n + 21 + sizeof big);
+        hxq_options_init(&o);
+        o.max_value_len = 16;
+        HXCHECK_EQ_INT(hxq_open(p, &o, &db), HXQ_E_TOO_LARGE);
+        img[n + 21] ^= 1;
+        spit(p, img, n + 21 + sizeof big);
+        HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK); /* the unsynced tail went */
+        HXCHECK_EQ_UINT(file_size(p), n);
+        hxq_close(db);
+    }
+}
+
+/* A crash while a database was being created leaves part of its header,
+ * or zeros: it held no data, so a writable open starts it again. */
+HXTEST(an_unfinished_header_starts_again)
+{
+    const char *p = test_path("unfinished.db");
+    uint8_t hdr[HXQ_HEADER_SIZE], img[HXQ_HEADER_SIZE];
+    size_t len, i;
+    hxq_db *db = NULL;
+    hxq_stats st;
+
+    hxq__header_encode(hdr, HXQ_FORMAT_MAJOR);
+    for (len = 1; len <= HXQ_HEADER_SIZE; len++) {
+        for (i = 0; i < 3; i++) {
+            memcpy(img, hdr, len);
+            if (i == 1)
+                memset(img, 0, len); /* all zeros */
+            if (i == 2)
+                memset(img + len / 2, 0, len - len / 2); /* a prefix, then zeros */
+            if (len == HXQ_HEADER_SIZE && i == 0)
+                continue; /* that is a complete header */
+            spit(p, img, len);
+            HXCHECK_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &db), HXQ_E_CORRUPT);
+            HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+            HXCHECK_EQ_UINT(st.recovered_bytes, len);
+            HXCHECK_EQ_UINT(st.keys, 0);
+            HXCHECK_EQ_INT(put_s(db, "k", "v"), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+            HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
+            HXCHECK_EQ_STR(get_s(db, "k"), "v");
+            hxq_close(db);
+        }
+    }
+    /* Anything else in a short file is not ours: refused, untouched. */
+    memcpy(img, hdr, 20);
+    img[3] = 'X';
+    spit(p, img, 20);
+    HXCHECK_EQ_INT(open_file(p, 0, &db), HXQ_E_CORRUPT);
+    HXCHECK_EQ_UINT(file_size(p), 20);
 }
 
 HXTEST(newer_format_and_smaller_limits)
@@ -822,12 +979,6 @@ HXTEST(iterator_checks_crcs_and_reports_read_errors)
 
 /* ---- durability: sync markers, sync-every-write, failed syncs ------------------ */
 
-static uint64_t file_size(const char *p)
-{
-    static uint8_t img[1 << 16];
-    return slurp(p, img, sizeof img);
-}
-
 HXTEST(markers_follow_writes_before_a_sync)
 {
     const char *p = test_path("markers.db");
@@ -1006,6 +1157,56 @@ HXTEST(a_failed_marker_takes_its_record_along)
     HXCHECK_EQ_UINT(inner_size(&f), n + 36);
     hxq_close(db);
     f.inner.close(f.inner.ctx);
+}
+
+/* Format 1.x has no markers: a record cut short at the end, or zeros, is
+ * a torn write and goes; other damage is refused. */
+HXTEST(format_1_torn_tails)
+{
+    const char *p = test_path("v1torn.db");
+    uint8_t img[256], rec[HXQ_RECORD_HEADER_SIZE];
+    size_t n, cut;
+    hxq_db *db = NULL;
+    uint64_t r = 0;
+
+    hxq__header_encode(img, 1);
+    n = HXQ_HEADER_SIZE;
+    HXREQUIRE_EQ_INT(hxq__record_encode(rec, HXQ_OP_PUT, "a", 1, "1", 1), HXQ_OK);
+    memcpy(img + n, rec, sizeof rec);
+    memcpy(img + n + 20, "a1", 2);
+    n += 22;
+    HXREQUIRE_EQ_INT(hxq__record_encode(rec, HXQ_OP_PUT, "b", 1, "22", 2), HXQ_OK);
+    memcpy(img + n, rec, sizeof rec);
+    memcpy(img + n + 20, "b22", 3);
+    n += 23;
+
+    for (cut = 32 + 22 + 1; cut < n; cut++) { /* the last record, cut short */
+        spit(p, img, cut);
+        db = open_ro(p, &r);
+        HXREQUIRE(db != NULL);
+        HXCHECK_EQ_UINT(r, cut - (32 + 22));
+        HXCHECK_EQ_STR(get_s(db, "a"), "1");
+        HXCHECK(get_s(db, "b") == NULL);
+        hxq_close(db);
+    }
+    memset(img + n, 0, 40); /* zeros after it */
+    spit(p, img, n + 40);
+    db = open_ro(p, &r);
+    HXREQUIRE(db != NULL);
+    HXCHECK_EQ_UINT(r, 40);
+    hxq_close(db);
+
+    img[n - 1] ^= 1; /* the last record's value: it reaches the end, so torn */
+    spit(p, img, n);
+    db = open_ro(p, &r);
+    HXREQUIRE(db != NULL);
+    HXCHECK_EQ_UINT(r, 23);
+    hxq_close(db);
+    img[n - 1] ^= 1;
+
+    img[32 + 21] ^= 1; /* the first record's value: something follows it */
+    spit(p, img, n);
+    HXCHECK_EQ_INT(open_file(p, 0, &db), HXQ_E_CORRUPT);
 }
 
 /* A Phase 1 file (format 1.0) still opens, and stays 1.0: no markers. */

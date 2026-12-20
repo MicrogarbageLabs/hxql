@@ -135,7 +135,8 @@ when they equal the marker a writer would write at `p`. A reader can find
 markers by searching bytes, even past damage.
 
 A writer appends a marker before each storage sync that follows a write,
-and nowhere else. The 1.0 format has no markers.
+and nowhere else. The 1.0 format has no markers. How a reader uses them
+after a crash is under Recovery, below.
 
 ### Crash model and what markers promise
 
@@ -146,14 +147,40 @@ ones. A sync that returned success means every byte before it, marker
 included, survived. So damage before the last valid marker is damage to
 synced data; damage after it can only be lost, unsynced writes.
 
-### Error policy (hxql 2.0, Phase 2 milestone 8)
+## Recovery (reader policy)
 
-hxql still repairs nothing yet: any corrupt header or record, including a
-torn record at the tail, refuses the open (`HXQ_E_CORRUPT`), and the stream
-is left exactly as it was. Valid records after the last marker are read
-normally: they are writes that reached the medium before a sync covered
-them. Cutting off damage after the last marker is the next milestone. It
-is a reader policy and does not change this format.
+How hxql reads a stream that a crash may have damaged. This is policy, not
+format: another reader may be stricter.
+
+**The header.** A stream of at most 32 bytes in which every byte is either
+the new-database header's byte at that position or zero is an unfinished
+database: a crash came between appending the header and syncing it, so it
+holds no data. A writable open starts it again (truncates it and writes a
+header); a read-only open refuses it, as it does an empty stream. Anything
+else that is not a valid header is corrupt.
+
+**The records.** Records are read in order up to the first damaged one, at
+offset X: a malformed or cut-short header, a CRC mismatch, or a bad marker.
+A record over the reader's limits counts as damaged only if its CRC fails;
+otherwise it is too large (`HXQ_E_TOO_LARGE`) for this reader.
+
+* **2.0:** search [X, end) byte by byte for a valid sync marker. If one is
+  found, synced data was damaged: the stream is corrupt (`HXQ_E_CORRUPT`)
+  and left as it is. If none is, [X, end) was never synced: it is dropped.
+* **1.x** (no markers): [X, end) is dropped only if it is plainly a write
+  cut short: fewer than 20 bytes, a well-formed record header whose record
+  reaches or runs past the end, or nothing but zero bytes. Anything else is
+  corrupt.
+
+Dropping means: a writable open truncates the stream to X and syncs; a
+read-only open leaves the stream alone and reads only up to X. The valid
+records before X are kept, even those after the last marker: they reached
+the medium, though no sync covered them. hxql reports the dropped bytes
+(`hxq_get_stats`, `recovered_bytes`).
+
+What this cannot see: a crash that loses the last marker together with
+everything after the previous synced point looks like an unsynced tail, so
+a stream truncated by damage exactly there is accepted, shorter.
 
 ## Worked example
 

@@ -105,10 +105,16 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
  * o->flags' HXQ_OPEN_CREATE / HXQ_OPEN_READONLY.
  *
  * An empty storage becomes a new database (its header is written), except
- * read-only, where it is HXQ_E_CORRUPT. Otherwise every record is checked
- * (lengths, CRC) and indexed. Phase 1 repairs nothing: any bad or short
- * record is HXQ_E_CORRUPT and the storage is left as it was. A record over
- * this handle's limits is HXQ_E_TOO_LARGE; a newer format is HXQ_E_FORMAT.
+ * read-only, where it is HXQ_E_CORRUPT; so does an unfinished one (at most
+ * a header's bytes, each the header's or zero). Otherwise every record is
+ * checked (lengths, CRC) and indexed, until the first damaged record:
+ *   - if a valid sync marker comes after it, synced data was damaged:
+ *     HXQ_E_CORRUPT, and the storage is left as it was;
+ *   - if not, the rest was never synced (a crash): a writable open cuts it
+ *     off, a read-only one stops reading there. hxq_get_stats reports it.
+ * (A format 1.x file has no markers: only a record cut short at the end,
+ * or zeros, count as never synced.) A record over this handle's limits is
+ * HXQ_E_TOO_LARGE; a newer format is HXQ_E_FORMAT.
  */
 hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out);
 
@@ -167,6 +173,18 @@ hxq_status hxq_sync(hxq_db *db);
 
 /* Live keys. */
 uint64_t hxq_count(const hxq_db *db);
+
+typedef struct hxq_stats
+{
+    uint64_t keys;            /* live keys, as hxq_count */
+    uint64_t log_bytes;       /* the log's size, header included */
+    uint64_t recovered_bytes; /* unsynced tail dropped (or, read-only,
+                                 skipped) when this handle opened */
+    uint32_t format_major;    /* the file's format: 1 or 2 */
+} hxq_stats;
+
+/* Fill *out. HXQ_E_INVALID for NULL arguments. */
+hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
 
 /* ---- iteration ---------------------------------------------------------------- */
 
