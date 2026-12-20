@@ -9,6 +9,8 @@
 #                   process, in order. Any build/tests/run_tests_* also runs alone:
 #                   --list, or test names to run just those
 #   make lib        build/libhxql.a, -O2, no sanitizers (hxds' avlhash included)
+#   make test-win   every suite for Windows (MinGW-w64, no sanitizers), run alone under
+#                   wine from Linux; on Windows under MSYS2: make test-win WIN_CC=gcc WINE=
 #
 # The index is hxds' avlhash (HXDS=../hxds): its two sources are compiled in.
 
@@ -18,7 +20,8 @@ WARN   := -std=c99 -Wall -Wextra -Wshadow -Wpedantic
 HXDS   ?= ../hxds
 INC    := -Iinclude -I$(HXDS)/include -I$(HXDS)/src
 B      := build
-CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c
+CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c \
+          src/hxq_storage_ram.c src/hxq_storage_file.c
 HXDS_NAMES := hxds_avlhash hxds_avl_core
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
 HXCI   ?= ../hxci
@@ -49,11 +52,12 @@ lib: $(B)/libhxql.a
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow
-TEST_SUITES := core format index
+TEST_SUITES := core format index storage
 
 SRC_core   := tests/core.c $(CORE)
 SRC_format := tests/format.c $(CORE)
 SRC_index  := tests/index.c $(CORE)
+SRC_storage := tests/storage.c $(CORE)
 
 # hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
 # depfiles name every test binary)
@@ -89,7 +93,18 @@ test: $(TEST_SUITES:%=$(T)/run_tests_%) $(B)/hxci
 test-alone: $(TEST_SUITES:%=$(T)/run_tests_%)
 	@for t in $(TEST_SUITES); do echo "== $$t"; $(T)/run_tests_$$t || exit 1; done
 
+# ---- Windows: the same suites, cross-compiled, each run alone ------------------------------
+WIN_CC ?= x86_64-w64-mingw32-gcc
+WINE   ?= wine
+WT     := $(B)/win
+WIN_HXDS := $(HXDS_NAMES:%=$(HXDS)/src/%.c)
+$(WT)/run_tests_%.exe: tests/%.c $(CORE) $(WIN_HXDS) $(wildcard include/*.h src/*.h tests/*.h)
+	@mkdir -p $(@D)
+	$(WIN_CC) $(TWARN) -O1 -g $(TINC) tests/$*.c $(CORE) $(WIN_HXDS) -o $@
+test-win: $(TEST_SUITES:%=$(WT)/run_tests_%.exe)
+	@for t in $(TEST_SUITES); do echo "== $$t (windows)"; $(WINE) $(WT)/run_tests_$$t.exe || exit 1; done
+
 clean:
 	rm -rf $(B)
 
-.PHONY: all lib test test-alone clean
+.PHONY: all lib test test-alone test-win clean

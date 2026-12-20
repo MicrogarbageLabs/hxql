@@ -75,4 +75,22 @@ hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out);
 /* A short, static, English name for a status ("ok", "not found", ...). */
 const char *hxq_status_str(hxq_status s);
 
+/*
+ * The built-in storage adapters. Each fills *out; out->close (called by
+ * hxq_close, or by you if the storage is never handed to a database)
+ * releases everything the adapter owns. `alloc` NULL = malloc/free.
+ */
+
+/* A growable buffer in RAM, empty at first. Gone at close. */
+hxq_status hxq_storage_ram(const hxq_allocator *alloc, hxq_storage *out);
+
+/*
+ * A file. flags: HXQ_OPEN_CREATE creates it if missing (otherwise a missing
+ * file is HXQ_NOT_FOUND); HXQ_OPEN_READONLY opens it read-only: append and
+ * truncate then fail, and sync does nothing. Other flags are HXQ_E_INVALID. `path` is
+ * UTF-8 on every platform. sync is fsync / FlushFileBuffers.
+ */
+hxq_status hxq_storage_file(const char *path, uint32_t flags,
+                            const hxq_allocator *alloc, hxq_storage *out);
+
 #endif /* HXQL_H */
