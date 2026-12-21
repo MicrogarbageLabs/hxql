@@ -75,6 +75,11 @@ its milestones in order, one commit each.
   shared readers, reads that fail inside the tree, and every allocation
   failing. The ordered index is memory only: it must never change what a
   plain iterator, a get or the file holds.
+- `tests/feed.c` covers the change feed (format 4.1) against a model of
+  the committed history: whole units, only what is synced, resuming from
+  every position it hands out, epochs through compactions, shared
+  readers, bad positions. `tests/crash.c` replays the feed after every
+  power cut: it must give exactly the last sync's state.
 - `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
   simulated NOR flash that counts any program over a byte that is not
   erased (there must be none) and cuts the power mid-program or erase;

@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** nine phases are done.
+**Status:** nine phases are done, and the tenth (a change feed) has begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -36,6 +36,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    `hxq_iter_open_prefix`, `hxq_iter_seek`;
    [examples/kv_ordered.c](examples/kv_ordered.c)). With the ordered index
    built, a document scan reads only its own collection, in id order.
+10. **A change feed** (format 4.1): the changes a database has committed
+    and synced, unit by unit (a write, or a whole transaction), from a
+    position a consumer stored (`hxq_feed_open`, `hxq_feed_next`); below.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -117,6 +120,32 @@ one.
   sees the database as of the writer's last sync (never part of a
   transaction), and catches up with `hxq_refresh`. A handle is not
   thread-safe, but handles share nothing: one thread per handle.
+
+## The change feed
+
+A feed reads what a database has committed and synced since a position:
+
+```c
+hxq_feed *f;
+hxq_change c;
+hxq_pos pos;                       /* stored by the consumer: epoch, offset */
+if (hxq_feed_open(db, have_pos ? &pos : NULL, &f) == HXQ_OK) {
+    while (hxq_feed_next(f, &c) == HXQ_OK) {
+        /* c.op (put or delete), c.key, c.klen; hxq_feed_value for a put's
+         * value; c.last ends a unit: a write, or a whole transaction */
+        if (c.last)
+            hxq_feed_pos(f, &pos); /* resume from here */
+    }
+    hxq_feed_close(f);
+}
+```
+
+It stops at the last sync, so it never gives a write that a crash could
+lose, nor any part of a transaction that was rolled back; call
+`hxq_feed_next` again after the next sync (or, on a shared reader, the
+next `hxq_refresh`) and it goes on. A compaction starts a new **epoch**
+(`hxq_stats.epoch`): a position from before it is `HXQ_E_STALE`, and a
+feed from the new epoch's start gives every live key once.
 
 ## On flash
 

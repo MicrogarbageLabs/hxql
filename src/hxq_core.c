@@ -23,6 +23,7 @@ static const char *const status_names[HXQ_STATUS_COUNT_] = {
     "busy (iterator open)",
     "locked (open elsewhere)",
     "syntax error",
+    "stale position (the log was compacted)",
 };
 
 const char *hxq_status_str(hxq_status s)

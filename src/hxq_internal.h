@@ -52,7 +52,7 @@ uint64_t hxq__get_u64(const uint8_t *p);
 uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 
 #define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 4 are read */
-#define HXQ_FORMAT_MINOR 0
+#define HXQ_FORMAT_MINOR 1 /* 4.1: the log's epoch in the header (bytes 16..23) */
 #define HXQ_HEADER_SIZE 32
 #define HXQ_RECORD_HEADER_SIZE 20
 
@@ -82,11 +82,15 @@ typedef struct hxq_header
 {
     uint16_t major, minor;
     uint32_t flags;
+    uint64_t epoch; /* bytes 16..23: 0 before 4.1 */
 } hxq_header;
 
-/* The header of a new file: format major.0, flags 0 (major 1 only for
- * tests that need an old file). */
+/* The header of a new file: format major.minor (the current major: 4.1;
+ * an older one, for tests that need an old file: x.0), flags 0, epoch 0.
+ * The _epoch form writes that epoch (4.1: a compaction's copy). */
 void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major);
+void hxq__header_encode_epoch(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
+                              uint64_t epoch);
 
 /* HXQ_E_CORRUPT: bad magic, bad CRC or major 0. HXQ_E_FORMAT: a major
  * other than 1 to 3. Any minor is accepted; flags and reserved bytes are
@@ -402,6 +406,15 @@ hxq_status hxq__db_offset(hxq_db *db, const void *key, uint32_t klen, uint64_t *
  * there: HXQ_E_CORRUPT. */
 hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
                            void *val, uint32_t cap, uint32_t *vlen);
+
+/* For a change feed (hxq_feed.c): the log's epoch and the end of its last
+ * synced marker. HXQ_E_IO on a failed handle, HXQ_E_FORMAT before format 2
+ * (no markers). */
+hxq_status hxq__db_feed_view(hxq_db *db, uint64_t *epoch, uint64_t *synced);
+/* A feed opens (+1) or closes (-1): while one is open, hxq_close,
+ * compaction and a refresh onto a compacted file are HXQ_E_BUSY. */
+hxq_status hxq__db_feeds(hxq_db *db, int delta);
+uint16_t hxq__db_major(const hxq_db *db);
 
 /* Whether the ordered index is built (so that a prefix iterator costs only
  * the keys it gives). */

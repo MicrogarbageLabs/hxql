@@ -109,14 +109,22 @@ uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n)
 static const uint8_t magic[8] = { 'H', 'X', 'Q', 'L', 'D', 'B', 0, 1 };
 static const uint8_t sync_magic[8] = { 'H', 'X', 'Q', 'L', 'S', 'Y', 'N', 'C' };
 
-void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major)
+void hxq__header_encode_epoch(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
+                              uint64_t epoch)
 {
     memset(out, 0, HXQ_HEADER_SIZE);
     memcpy(out, magic, sizeof magic);
     hxq__put_u16(out + 8, major);
-    hxq__put_u16(out + 10, HXQ_FORMAT_MINOR);
-    /* flags (12..15) and reserved (16..27) stay 0 */
+    hxq__put_u16(out + 10, major == HXQ_FORMAT_MAJOR ? HXQ_FORMAT_MINOR : 0);
+    /* flags (12..15) stay 0; 4.1: the epoch (16..23); reserved (24..27) 0 */
+    if (major == HXQ_FORMAT_MAJOR)
+        hxq__put_u64(out + 16, epoch);
     hxq__put_u32(out + 28, hxq__crc32c(0, out, 28));
+}
+
+void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major)
+{
+    hxq__header_encode_epoch(out, major, 0);
 }
 
 hxq_status hxq__header_decode(const uint8_t in[HXQ_HEADER_SIZE], hxq_header *h)
@@ -128,6 +136,9 @@ hxq_status hxq__header_decode(const uint8_t in[HXQ_HEADER_SIZE], hxq_header *h)
     h->major = hxq__get_u16(in + 8);
     h->minor = hxq__get_u16(in + 10);
     h->flags = hxq__get_u32(in + 12);
+    /* 4.1's epoch; an older minor's reserved bytes were 0 (and a reader of
+     * any minor ignores them otherwise) */
+    h->epoch = h->major == 4 && h->minor >= 1 ? hxq__get_u64(in + 16) : 0;
     if (h->major == 0)
         return HXQ_E_CORRUPT;
     if (h->major > HXQ_FORMAT_MAJOR)

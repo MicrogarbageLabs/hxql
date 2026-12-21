@@ -97,6 +97,10 @@ struct hxq_db
     uint64_t counted, counted_notes;
     int failed;       /* log and index may disagree: refuse everything */
     hxq_ordered *ord; /* the ordered index, or NULL: not built */
+    uint64_t epoch;   /* the log's epoch (4.1 header): a compaction raises it */
+    uint64_t synced;  /* the end of the last sync marker known synced: what a
+                         change feed reads up to */
+    uint32_t feeds;   /* open change feeds: close and compaction are BUSY */
 };
 
 /*
@@ -612,6 +616,8 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
             return s;
         db->dirty = 0;
         *next = off + msize(db);
+        if (apply && *next > db->synced)
+            db->synced = *next; /* on disk at open, or a writer's sync (refresh) */
         return HXQ_OK;
     }
     if (r.op == HXQ_OP_CHECKPOINT) { /* checked whole; the scan needs no more */
@@ -1070,8 +1076,10 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
             s = st_read(db, 0, hdr, sizeof hdr);
         if (s == HXQ_OK)
             s = hxq__header_decode(hdr, &h);
-        if (s == HXQ_OK)
+        if (s == HXQ_OK) {
             db->major = h.major;
+            db->epoch = h.epoch;
+        }
         if (s == HXQ_OK && db->shared && db->major < 2)
             s = HXQ_E_FORMAT; /* no markers to stop at */
         if (s == HXQ_OK && db->shared) { /* see up to the last marker */
@@ -1091,8 +1099,11 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
      * records before it are not read (every read still checks its record). */
     if (s == HXQ_OK && ck && !(opt.flags & HXQ_OPEN_CHECK_ALL))
         s = ckpt_open(db, ck, mend, &from);
+    db->synced = mend > HXQ_HEADER_SIZE ? mend : HXQ_HEADER_SIZE; /* and markers after */
     if (s == HXQ_OK)
         s = rebuild(db, from);
+    if (s == HXQ_OK && !db->dirty && db->major >= 2)
+        db->synced = db->end; /* it ends with a marker (or nothing was written) */
     db->notes_on = 0;
     if (s == HXQ_OK && (opt.flags & HXQ_OPEN_ORDERED))
         s = ord_build(db);
@@ -1138,6 +1149,8 @@ static hxq_status storage_sync(hxq_db *db)
     hxq_status s = st_status(db->st.sync(db->st.ctx));
     if (s != HXQ_OK)
         db->failed = 1;
+    else if (!db->dirty && db->major >= 2)
+        db->synced = db->end; /* the log ends with a marker, now on the medium */
     return s;
 }
 
@@ -1217,7 +1230,7 @@ hxq_status hxq_close(hxq_db *db)
     hxq_status s = HXQ_OK;
     if (!db)
         return HXQ_OK;
-    if (db->iters || db->docs)
+    if (db->iters || db->docs || db->feeds)
         return HXQ_E_BUSY; /* they hold pointers into the handle */
     if (db->txn)
         s = hxq__rollback_raw(db);
@@ -1692,6 +1705,7 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->format_major = db->major;
     out->checkpoint_at = db->ckpt;
     out->ordered_bytes = hxq__ord_bytes(db->ord);
+    out->epoch = db->epoch;
     return HXQ_OK;
 }
 
@@ -1721,6 +1735,8 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
     st = db->st, ix = db->ix, end = db->end, major = db->major;
     db->st = n->st, db->ix = n->ix, db->end = n->end, db->major = n->major;
     n->st = st, n->ix = ix, n->end = end, n->major = major;
+    db->epoch = n->epoch;
+    db->synced = n->synced;
     db->ix->read_ctx = db; /* the index's callbacks and allocator are its handle's */
     db->ix->mem = &db->mem;
     n->ix->read_ctx = n;
@@ -1769,6 +1785,10 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
         s = hxq__file_reopen_if_replaced(&db->st, &nst, &replaced);
         if (s != HXQ_OK)
             return s;
+        if (replaced && db->feeds) {
+            nst.close(nst.ctx);
+            return HXQ_E_BUSY; /* a feed's positions are the old file's */
+        }
         if (replaced) {
             s = switch_file(db, &nst);
             *changed = s == HXQ_OK;
@@ -1809,6 +1829,8 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
     db->notes_on = 0;
     if (s != HXQ_OK)
         db->failed = 1; /* a read failed half-way: the index is part done */
+    else
+        db->synced = db->end; /* the writer's last marker */
     *changed = 1;
     return s;
 }
@@ -2157,7 +2179,7 @@ static hxq_status copy_live(hxq_db *db, hxq_storage *dst, hxq_index *nix,
     uint64_t off = HXQ_HEADER_SIZE, at = 0;
     hxq_status s;
 
-    hxq__header_encode(buf, HXQ_FORMAT_MAJOR);
+    hxq__header_encode_epoch(buf, HXQ_FORMAT_MAJOR, db->epoch + 1); /* a new epoch */
     s = dst_append(dst, buf, HXQ_HEADER_SIZE, &at);
     while (s == HXQ_OK && off < db->end) {
         uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
@@ -2319,6 +2341,8 @@ static void take_index(hxq_db *db, hxq_index *nix, hxq_ordered *nord, uint64_t e
     db->end = end;
     db->major = HXQ_FORMAT_MAJOR;
     db->dirty = 0;
+    db->epoch++;     /* copy_live wrote it */
+    db->synced = end; /* the copy ends with its checkpoint's marker, synced */
     ord_drop(db); /* every record moved */
     db->ord = nord;
     if (nord)
@@ -2333,8 +2357,10 @@ static hxq_status compact_check(hxq_db *db)
         return HXQ_E_IO;
     if (db->readonly)
         return HXQ_E_READONLY;
-    if (db->iters || db->txn)
+    if (db->iters || db->txn || db->feeds)
         return HXQ_E_BUSY;
+    if (db->epoch == UINT64_MAX)
+        return HXQ_E_TOO_LARGE; /* never in practice */
     return HXQ_OK;
 }
 
@@ -2590,6 +2616,30 @@ hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *kle
     if (s == HXQ_OK)
         *klen = r.klen;
     return s;
+}
+
+hxq_status hxq__db_feed_view(hxq_db *db, uint64_t *epoch, uint64_t *synced)
+{
+    if (db->failed)
+        return HXQ_E_IO;
+    if (db->major < 2)
+        return HXQ_E_FORMAT; /* no markers: nothing says what is synced */
+    *epoch = db->epoch;
+    *synced = db->synced;
+    return HXQ_OK;
+}
+
+hxq_status hxq__db_feeds(hxq_db *db, int delta)
+{
+    if (delta > 0 && db->feeds == (uint32_t)-1)
+        return HXQ_E_BUSY;
+    db->feeds = (uint32_t)((int64_t)db->feeds + delta);
+    return HXQ_OK;
+}
+
+uint16_t hxq__db_major(const hxq_db *db)
+{
+    return db->major;
 }
 
 int hxq__db_ordered(const hxq_db *db)

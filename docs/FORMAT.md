@@ -1,4 +1,4 @@
-# hxql on-disk format, version 4.0
+# hxql on-disk format, version 4.1
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -11,10 +11,14 @@ on PUT and DELETE records, and a COMMIT record, so that several writes take
 effect together or not at all. Version 4.0 adds **checkpoints**: the key
 index written into the stream, named by every sync marker after it (which
 grows by 8 bytes for that), so that a reader can start from the last one
-instead of reading every record. Everything else is unchanged. hxql writes
-new databases as 4.0, and still reads and writes 1.0, 2.0 and 3.0 files as
-what they are (1.0 without markers, only 3.0 with transactions, none of
-them with checkpoints). Where the versions differ, this document says so.
+instead of reading every record. Version 4.1 adds the log's **epoch** to the
+header, in bytes a 4.0 reader already ignores: it changes when the log is
+rewritten (a compaction), so that a position in the log taken by a change
+feed can be told from a position in another log. Everything else is
+unchanged. hxql writes new databases as 4.1, and still reads and writes 1.0,
+2.0 and 3.0 files as what they are (1.0 without markers, only 3.0 with
+transactions, none of them with checkpoints or epochs). Where the versions
+differ, this document says so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
 `src/hxq_db.c` (the scan and the index). `tests/format.c` pins the example
@@ -50,9 +54,10 @@ trailer.
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
 | 8 | 2 | format major | 4 (1, 2 or 3 for an older file) |
-| 10 | 2 | format minor | 0 |
+| 10 | 2 | format minor | 1 (0 for any older file) |
 | 12 | 4 | flags | 0 |
-| 16 | 12 | reserved | 0 |
+| 16 | 8 | epoch (4.1) | 0 for a new database; reserved, 0, before 4.1 |
+| 24 | 4 | reserved | 0 |
 | 28 | 4 | CRC32C of bytes 0..27 | |
 
 A reader checks the header like this:
@@ -66,6 +71,10 @@ A reader checks the header like this:
 4. Accept any minor, and ignore the flags and the reserved bytes. A later
    minor version may only add things that an x.0 reader of the same major
    can safely skip. Anything else needs a new major.
+5. 4.1: the epoch is bytes 16..23 (u64); a file of minor 0 has epoch 0. A
+   writer that rewrites the log (a compaction) gives the copy's header the
+   epoch one higher. A 4.0 writer compacts to epoch 0 again: a position
+   taken in a 4.1 log must not be used after a 4.0 writer compacted it.
 
 A stream shorter than 32 bytes is corrupt, except an empty one. hxql treats
 an empty stream as a new database and writes a header to it when it opens it
@@ -319,11 +328,13 @@ current.
 The file header that hxql writes:
 
 ```
-00: 48 58 51 4c 44 42 00 01  04 00 00 00 00 00 00 00   HXQLDB.. major 4, minor 0, flags 0
-10: 00 00 00 00 00 00 00 00  00 00 00 00 a4 05 69 24   reserved, CRC32C 0x246905A4
+00: 48 58 51 4c 44 42 00 01  04 00 01 00 00 00 00 00   HXQLDB.. major 4, minor 1, flags 0
+10: 00 00 00 00 00 00 00 00  00 00 00 00 8f 07 00 2b   epoch 0, reserved, CRC32C 0x2B00078F
 ```
 
-(A 1.0 header has `01` at offset 8, and its CRC32C is `0xCE252CED`; a 2.0
+(The same with epoch `0x0102030405060708` has `08 07 06 05 04 03 02 01` at
+offset 16 and the CRC32C `0xAF5A54B7`. A 4.0 header has minor `00` and the
+CRC32C `0x246905A4`. A 1.0 header has `01` at offset 8, and its CRC32C is `0xCE252CED`; a 2.0
 header has `02` there and the CRC32C `0x97E1342A`; a 3.0 header `03` and
 `0xA0A2C397`.)
 
@@ -485,7 +496,7 @@ it is built from the key index, reading each key's first bytes, and kept
 up to date by the writes after that.
 
 Compaction (`hxq_compact`) is not a format operation either: it writes a
-new 4.0 stream with only the live records, in their old order, all with
+new 4.1 stream, its epoch one higher, with only the live records, in their old order, all with
 transaction id 0, then a checkpoint of them and a sync marker naming it, and replaces the old stream with it. A file database does
 that by writing `<path>.compact` and renaming it over `<path>`, so a crash
 leaves one stream or the other; a leftover `<path>.compact` is not part of

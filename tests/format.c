@@ -101,10 +101,27 @@ static const uint8_t golden_header3[HXQ_HEADER_SIZE] = {
 /* Format 4.0: checkpoints; what new files get. */
 static const uint8_t golden_header4[HXQ_HEADER_SIZE] = {
     'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, /* magic */
-    4, 0, 0, 0,                         /* major 4, minor 0 */
+    4, 0, 1, 0,                         /* major 4, minor 1 */
     0, 0, 0, 0,                         /* flags */
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* reserved */
-    0xA4, 0x05, 0x69, 0x24,             /* CRC32C of 0..27 */
+    0, 0, 0, 0, 0, 0, 0, 0,             /* epoch 0 */
+    0, 0, 0, 0,                         /* reserved */
+    0x8F, 0x07, 0x00, 0x2B,             /* CRC32C of 0..27 */
+};
+
+/* 4.1 with epoch 0x0102030405060708 (a compaction's copy, many times over) */
+static const uint8_t golden_header41_epoch[HXQ_HEADER_SIZE] = {
+    'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, /* magic */
+    4, 0, 1, 0,                         /* major 4, minor 1 */
+    0, 0, 0, 0,                         /* flags */
+    8, 7, 6, 5, 4, 3, 2, 1,             /* epoch, little-endian */
+    0, 0, 0, 0,                         /* reserved */
+    0xB7, 0x54, 0x5A, 0xAF,             /* CRC32C of 0..27 */
+};
+
+/* 4.0 (before epochs) with something in its reserved bytes: read as epoch 0 */
+static const uint8_t header40_reserved[HXQ_HEADER_SIZE] = {
+    'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, 4, 0, 0, 0, 0, 0, 0, 0,
+    9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0, 0, 0, 0, 0, /* CRC: resealed in the test */
 };
 
 HXTEST(header_golden)
@@ -133,6 +150,21 @@ HXTEST(header_golden)
     HXCHECK_EQ_MEM(b, golden_header4, HXQ_HEADER_SIZE);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
     HXCHECK_EQ_UINT(h.major, 4);
+    HXCHECK_EQ_UINT(h.minor, 1);
+    HXCHECK_EQ_UINT(h.epoch, 0);
+
+    hxq__header_encode_epoch(b, HXQ_FORMAT_MAJOR, 0x0102030405060708ull);
+    HXCHECK_EQ_MEM(b, golden_header41_epoch, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_UINT(h.epoch, 0x0102030405060708ull);
+    hxq__header_encode_epoch(b, 3, 7); /* an older major has no epoch */
+    HXCHECK_EQ_MEM(b, golden_header3, HXQ_HEADER_SIZE);
+
+    memcpy(b, header40_reserved, HXQ_HEADER_SIZE);
+    hxq__put_u32(b + 28, hxq__crc32c(0, b, 28));
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_UINT(h.minor, 0);
+    HXCHECK_EQ_UINT(h.epoch, 0);
 }
 
 /* Rewrite a header's CRC after editing its fields. */

@@ -39,6 +39,7 @@ typedef enum hxq_status
     HXQ_E_LOCKED,    /* the file is open elsewhere (another writer, or a
                         writer while readers have it) */
     HXQ_E_SYNTAX,    /* a query that does not parse (hxq_query_parse) */
+    HXQ_E_STALE,     /* a change feed's position from before a compaction */
     HXQ_STATUS_COUNT_
 } hxq_status;
 
@@ -269,6 +270,8 @@ typedef struct hxq_stats
     uint32_t format_major;    /* the file's format: 1 to 4 */
     uint64_t checkpoint_at;   /* the newest checkpoint's offset, 0: none */
     uint64_t ordered_bytes;   /* the ordered index's memory, 0: not built */
+    uint64_t epoch;           /* the log's epoch: one more at each compaction
+                                 (format 4.1; 0 for an older file) */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */
@@ -471,5 +474,67 @@ hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
  * hxq_iter_open; an error the iterator met before stays.
  */
 hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
+
+/* ---- the change feed ------------------------------------------------------------ */
+
+/*
+ * The changes a database has committed and synced, from a position on.
+ * A position is the log's epoch and an offset in it, at the end of a
+ * unit: a write outside a transaction is a unit of one change, a
+ * committed transaction a unit of all its changes. A compaction rewrites
+ * the log in a new epoch (hxq_stats.epoch), so a position from before it
+ * is HXQ_E_STALE: start again from the new epoch's beginning (from NULL),
+ * which then gives every live key once.
+ *
+ * Only what is synced: a feed reads up to the last sync marker, so a
+ * consumer never takes a write that a crash could lose, nor any part of a
+ * transaction rolled back. On a writer, each hxq_sync (or a write with
+ * HXQ_OPEN_SYNC_WRITES) lets it go further; on a shared reader, each
+ * hxq_refresh. Writes go on while a feed is open; hxq_close, compaction,
+ * and a refresh onto a file a writer compacted are HXQ_E_BUSY. A file of
+ * format 1 (no markers) is HXQ_E_FORMAT.
+ */
+typedef struct hxq_pos
+{
+    uint64_t epoch, off;
+} hxq_pos;
+
+typedef struct hxq_feed hxq_feed;
+
+#define HXQ_CHANGE_PUT 1
+#define HXQ_CHANGE_DELETE 2
+
+typedef struct hxq_change
+{
+    int op;          /* HXQ_CHANGE_PUT or HXQ_CHANGE_DELETE */
+    const void *key; /* valid until the next hxq_feed_next or the close */
+    uint32_t klen;
+    uint32_t vlen;   /* a put's value length: hxq_feed_value reads it */
+    int last;        /* the last change of its unit */
+} hxq_change;
+
+/*
+ * A feed from *from, a position a feed handed out (NULL: the start of the
+ * current epoch). HXQ_E_STALE for another epoch; HXQ_E_INVALID for an
+ * offset that is not a unit's end (the record there must be whole, with a
+ * good CRC, and not a COMMIT; or it is the end of what is synced).
+ */
+hxq_status hxq_feed_open(hxq_db *db, const hxq_pos *from, hxq_feed **out);
+
+/*
+ * The next change, in log order. HXQ_NOT_FOUND when nothing more is
+ * synced: call again after a sync or refresh, and it goes on from there.
+ * Each record's CRC is checked; an error stays.
+ */
+hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch);
+
+/* The current change's value, as hxq_get copies it out (the CRC checked
+ * again). HXQ_E_INVALID with no current change. */
+hxq_status hxq_feed_value(hxq_feed *f, void *buf, uint32_t cap, uint32_t *vlen);
+
+/* The position after the last whole unit given: resume from it. */
+hxq_status hxq_feed_pos(const hxq_feed *f, hxq_pos *pos);
+
+void hxq_feed_close(hxq_feed *f); /* NULL is fine */
 
 #endif /* HXQL_H */

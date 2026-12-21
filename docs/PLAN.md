@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -734,3 +734,117 @@ hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
     Mutation checks: 11 of 13 planted bugs caught, 3 of them after tests were added. One of those three dropped the trailing 00 from a collection's prefix: the results stayed right, since every walk still filters by collection, but a scan read its neighbours' keys too, and only counting reads shows it. The two that survive make the tool start its walk at the documents' keys, or pass an empty bound on, rather than skip them: the same output, with more reads.
 
 Not in this phase: a custom key order, the ordered index in checkpoints (it is built from the hash index, reading each key's first bytes once), and counting a range without walking it.
+
+## 16. Phase 10: a change feed
+
+Decided (2026-12-21): Phase 10 is **a change feed**: reading the changes a database has committed since a position, and applying them to a replica, in process or through the tool, for backup streams or for syncing a device to a host. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### Positions and epochs (format 4.1)
+
+* **A position** is `{epoch, offset}`: the log's epoch, and an offset in its log that is the end of a whole unit (below). The feed hands positions out; a consumer stores one and resumes from it.
+* **The epoch** changes when the log is rewritten. A compaction moves every record, so an offset from before it means nothing after it.
+  * The header's reserved bytes 16..23 hold the epoch (u64, little-endian). They are under the header's CRC, and every reader ignores them, so this is a minor version: **4.1**. A new database has epoch 0, and a compaction writes the copy's header with the epoch one higher.
+  * A 4.0 reader reads a 4.1 file as before. A file written before 4.1 reads as epoch 0. *(default)* A compaction by an older hxql writes epoch 0 again; FORMAT.md says that positions must not outlive one.
+* **A position from another epoch** is refused with a new status, **`HXQ_E_STALE`**: start again from the epoch's beginning (milestone 30's resync). An offset that is not the end of a unit is `HXQ_E_INVALID`: the record there must decode with a good CRC, or it must be the log's end. That also catches most positions taken from another database.
+
+### What the feed gives
+
+* **Only what is synced**: changes up to the last sync marker *(default)*, as a shared reader sees them.
+  * A replica therefore never holds a write that a crash of the primary could lose.
+  * On a writer the feed follows each sync as it is made; on a shared reader, each `hxq_refresh`.
+  * A database of format 1 (no markers) is `HXQ_E_FORMAT`.
+* **Units**: a write outside a transaction is a unit of one change; a transaction is a unit of all its changes, up to its COMMIT. A rolled-back transaction never reached a marker, so it never appears. The feed gives units whole: a position is only ever between units.
+* **Changes**: each is a put (key and value) or a delete (key), in log order, a key as many times as it was written. Markers and checkpoints are skipped. Documents' keys (00...) are changes like any other, except the replica's own position key (below).
+* **While a feed is open**, writes go on: the feed reads only what is synced, which nothing cuts back. Compaction, and a refresh that follows one, are `HXQ_E_BUSY`.
+
+```c
+typedef struct hxq_pos { uint64_t epoch, off; } hxq_pos;
+typedef struct hxq_feed hxq_feed;
+
+typedef struct hxq_change {
+    int op;                     /* HXQ_CHANGE_PUT or HXQ_CHANGE_DELETE */
+    const void *key; uint32_t klen;
+    uint32_t vlen;              /* the value: hxq_feed_value */
+    int last;                   /* the last change of its unit */
+} hxq_change;
+
+/* From *from (NULL: the start of the current epoch). */
+hxq_status hxq_feed_open(hxq_db *db, const hxq_pos *from, hxq_feed **out);
+/* The next change, or HXQ_NOT_FOUND when nothing more is synced (call
+   again after a sync or refresh: the feed goes on from there). */
+hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch);
+hxq_status hxq_feed_value(hxq_feed *f, void *buf, uint32_t cap, uint32_t *vlen);
+/* The position after the last whole unit given. */
+hxq_status hxq_feed_pos(const hxq_feed *f, hxq_pos *pos);
+void hxq_feed_close(hxq_feed *f);
+```
+
+### Replicas (milestone 30)
+
+* **Applying a unit**: `hxq_apply(replica, changes, n, &end)` writes a unit's changes in one transaction, together with the position after it, under a reserved key (`00 'r'`). So a replica holds exactly the primary at some position, across a crash too.
+* **Resuming**: `hxq_replica_pos(replica, &pos)` gives where to resume, or `HXQ_NOT_FOUND` for a replica that has applied nothing.
+* **Resyncing**: when the feed says `HXQ_E_STALE`, `hxq_replica_reset(replica)` empties the replica (keys, documents, its position) and is then fed from the new epoch's start. A compacted log holds only live records, so that is a full copy. The reset and the first unit go in one transaction *(default)*, so a crash never leaves the replica empty.
+* **`hxq_replicate(primary_feed, replica, max_units)`**: the loop over both, in process.
+* **While a docs handle is attached**, `hxq_apply` is `HXQ_E_BUSY`; open the docs handle after applying, or refresh it.
+* **The tool**:
+  * `hxql DB feed [POS]` writes JSON lines, one per change, with the position after each unit;
+  * `hxql REPLICA apply` reads them from standard input and applies them, unit by unit;
+  * so `hxql primary.db feed POS | ssh host hxql replica.db apply` replicates across machines;
+  * `hxql REPLICA replica-pos` prints where to resume.
+
+### Milestones (each a separate commit)
+
+29. **Epochs and the feed**: format 4.1 (the epoch in the header; compaction raises it), `HXQ_E_STALE`, the feed API. Tests (`tests/feed.c`):
+    * the feed against a model of the committed history: random puts, deletes and transactions, committed and rolled back, with syncs between;
+    * resuming from every position it handed out gives the rest exactly;
+    * nothing past the last sync, and units always whole;
+    * a shared reader's feed through refreshes;
+    * after a compaction, an old position is `HXQ_E_STALE`, and the new epoch's feed from its start is the live keys;
+    * positions that are not unit ends, or from another database, are refused;
+    * every allocation failing.
+    * Elsewhere: a 4.1 golden header in `tests/format.c`; 4.0 files read as epoch 0; `tests/crash.c`: after a power cut, the feed of the reopened database never gives a change that the reopen dropped.
+
+    Done. `src/hxq_feed.c` holds the feed. It reads through the store's own reads (`hxq__db_read_bytes`) and checks every record's CRC. The store keeps the epoch, the end of the last synced marker (`synced`) and a count of open feeds. Changes and findings:
+    * **Where "synced" comes from**: the end of the last marker known to be on the medium.
+      * An open sets it from the markers it reads (or the one its checkpoint names), and to the log's end when that ends with a marker.
+      * A storage sync after a marker moves it to the end; a refresh moves it to the reader's new end; a compaction to the copy's end.
+      * A transaction never has a marker inside it, so a rollback never cuts below it.
+    * **Positions**:
+      * Inside a transaction, the position stays before it until its COMMIT, so a consumer never stores half of one.
+      * A marker or checkpoint between units moves the position past itself.
+      * Checking a position: the record there must be whole with a good CRC, and not a COMMIT. A position that lands on a later record of the same transaction passes that check, so it is the consumer's to keep positions it was given.
+    * **Statuses**: `HXQ_E_STALE` is new (the status list grows by one). `hxq_stats` gains `epoch`.
+    * **While a feed is open**, `hxq_close` and compaction are `HXQ_E_BUSY`, and so is a refresh that finds the writer compacted; until then the old file's positions are the feed's.
+    * **The header**: `hxq__header_encode` keeps writing x.0 for older majors (the tests that make old files use it), and 4.1 with epoch 0 for a new database. `hxq__header_encode_epoch` writes a compaction's copy.
+
+    Tests:
+    * `tests/feed.c` (8):
+      * 750 random units (single writes, transactions committed and rolled back), each sync followed by a whole feed and a feed from every position it handed out;
+      * one feed left open the whole time, following along as writes go on;
+      * `HXQ_OPEN_SYNC_WRITES`;
+      * reopens (positions hold), compactions (old positions stale, the new epoch's feed gives each live key once, the epoch kept in the file);
+      * a shared reader through refreshes, and a refresh onto a compacted file waiting for its feed (POSIX);
+      * positions that are not unit ends: inside the header, inside a record, at a COMMIT, past the synced end, from another database;
+      * format 1;
+      * damage;
+      * allocation failures.
+    * `tests/format.c`: 4.1 golden headers, with epoch 0 and with an epoch; an older major written without one; a 4.0 header with bytes in its reserved field read as epoch 0.
+    * `tests/crash.c`: after each of 3000 power cuts, the shared reader's feed and the recovered writer's feed both replay to exactly the last sync's state.
+    * `tests/feed.c` also has a test where a value's stored bytes change between `hxq_feed_next` and `hxq_feed_value` (through a storage the test controls), so the value is checked again.
+    * `tests/crash.c` reopens a third of its crashed images with `HXQ_OPEN_CHECK_ALL`, so the synced end comes from the markers a full scan meets.
+    * `tests/nomem.c`: a whole feed in its script.
+
+    Mutation checks: all 32 planted bugs caught, 6 of them after tests were added. One of the six was a real gap: the compaction test's feed loop stopped at the first status that was not OK without checking it was `HXQ_NOT_FOUND`, so a feed that read past a compacted log's end (an I/O error) looked like one that ended. The others covered:
+      * where the position stands after a trailing marker;
+      * the synced end found by a full-check open;
+      * a value checked again.
+
+    Under wine, one test failed that passed on Linux: it read a key number with `atoi`, but a key is `klen` bytes and not a C string, and the byte after it was a digit there. The test now parses the two digits itself.
+30. **Replicas**: `hxq_apply`, `hxq_replica_pos`, `hxq_replica_reset`, `hxq_replicate`, and the tool's `feed`, `apply` and `replica-pos`. Tests:
+    * a replica equals the primary as of each position, through compactions and resyncs;
+    * documents and collections are the same on the replica once a docs handle opens;
+    * a power cut in the middle of an apply (`tests/crash.c`): the replica is the primary as of the position it stored;
+    * `feed` piped to `apply` through the tool;
+    * every allocation failing.
+
+Not in this phase: a replica taking writes of its own (it is the primary's copy), a feed of unsynced writes, positions that survive a compaction, and pushing changes to a network peer (the tool's pipe does that).

@@ -24,7 +24,8 @@ HXDS   ?= ../hxds
 INC    := -Iinclude -I$(HXDS)/include -I$(HXDS)/src
 B      := build
 CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c src/hxq_storage_flash.c \
-          src/hxq_storage_ram.c src/hxq_storage_file.c src/hxq_db.c src/hxq_ordered.c
+          src/hxq_storage_ram.c src/hxq_storage_file.c src/hxq_db.c src/hxq_ordered.c \
+          src/hxq_feed.c
 # The documents layer (Phase 3): DOCS=1 (the default here) builds it in with
 # -DHXQ_ENABLE_DOCS; DOCS=0 is the KV store alone. Its sources compile to
 # nothing without the define, so compiling src/*.c by hand works either way.
@@ -71,7 +72,7 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
-TEST_SUITES := core format index storage flash kv txn shared ckpt ordered tool nomem crash lockfcntl
+TEST_SUITES := core format index storage flash kv txn shared ckpt ordered feed tool nomem crash lockfcntl
 ifeq ($(DOCS),1)
 TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt
 endif
@@ -89,6 +90,7 @@ SRC_txn     := tests/txn.c $(CORE)
 SRC_shared  := tests/shared.c $(CORE)
 SRC_ckpt    := tests/ckpt.c $(CORE)
 SRC_ordered := tests/ordered.c $(CORE)
+SRC_feed    := tests/feed.c $(CORE)
 SRC_nomem   := tests/nomem.c $(CORE)
 SRC_crash   := tests/crash.c $(CORE)
 # storage.c again, with the POSIX file lock forced onto fcntl record locks

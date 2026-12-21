@@ -274,6 +274,30 @@ static void iterate_ordered(run *r, hxq_db *db, int readonly)
     }
 }
 
+/* The change feed from the start (opening it may fail): whole units, and
+ * values that read back. */
+static void feed_all(run *r, hxq_db *db)
+{
+    hxq_feed *f = (hxq_feed *)&f;
+    hxq_change c;
+    hxq_status s = hxq_feed_open(db, NULL, &f);
+    char v[64];
+    uint32_t n;
+    int last = 1;
+    if (!ok_or_nomem(r, s, HXQ_OK)) {
+        HXREQUIRE(f == NULL);
+        return;
+    }
+    while ((s = hxq_feed_next(f, &c)) == HXQ_OK) {
+        if (c.op == HXQ_CHANGE_PUT)
+            HXREQUIRE_EQ_INT(hxq_feed_value(f, v, sizeof v, &n), HXQ_OK);
+        last = c.last;
+    }
+    HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+    HXREQUIRE(last);
+    hxq_feed_close(f);
+}
+
 /* Compaction: the RAM buffer or temp file, the second index, and for a
  * custom storage the caller's new RAM storage, may each fail. */
 static void compact(run *r, hxq_db *db)
@@ -436,6 +460,7 @@ static void script(run *r)
     agree(r, db);
     ok_or_nomem(r, hxq_sync(db), HXQ_OK); /* a RAM marker may not fit */
     agree(r, db);
+    feed_all(r, db);
     ok_or_nomem(r, hxq_close(db), HXQ_OK); /* gone either way */
 
     if (r->w != ON_FILE)

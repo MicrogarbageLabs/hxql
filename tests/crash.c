@@ -210,6 +210,56 @@ static int db_matches(hxq_db *db, const slot *s)
     return hxq_count(db) == live;
 }
 
+/* The whole change feed, replayed into slots: what it says the database
+ * holds (keys of the trial only; units must end whole). */
+static int feed_state(hxq_db *db, slot *s)
+{
+    static uint8_t buf[MV];
+    hxq_feed *f = NULL;
+    hxq_change c;
+    hxq_status st;
+    int last = 1;
+    memset(s, 0, sizeof(slot) * NK);
+    if (hxq_feed_open(db, NULL, &f) != HXQ_OK)
+        return 0;
+    while ((st = hxq_feed_next(f, &c)) == HXQ_OK) {
+        char k[256];
+        int i;
+        last = c.last;
+        for (i = 0; i < NK; i++) {
+            uint32_t kl = key_of(i, k), n = 0;
+            if (kl != c.klen || memcmp(k, c.key, kl) != 0)
+                continue;
+            s[i].present = c.op == HXQ_CHANGE_PUT;
+            s[i].len = 0;
+            if (s[i].present) {
+                if (hxq_feed_value(f, buf, sizeof buf, &n) != HXQ_OK)
+                    st = HXQ_E_CORRUPT;
+                s[i].len = n;
+                memcpy(s[i].v, buf, n);
+            }
+            break;
+        }
+        if (st != HXQ_OK)
+            break;
+    }
+    hxq_feed_close(f);
+    return st == HXQ_NOT_FOUND && last;
+}
+
+static int slots_equal(const slot *a, const slot *b)
+{
+    int i;
+    for (i = 0; i < NK; i++)
+        if (a[i].present != b[i].present ||
+            (a[i].present && (a[i].len != b[i].len || memcmp(a[i].v, b[i].v, a[i].len) != 0)))
+            return 0;
+    return 1;
+}
+
+static slot fed[NK];
+static int feed_checks;
+
 /* ---- one trial -------------------------------------------------------------- */
 
 static medium live_m, alt_m, crashed_m, hurt_m;
@@ -392,10 +442,13 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
         }
     }
 
-    /* Before any writer recovers it, a shared reader sees the last sync. */
+    /* Before any writer recovers it, a shared reader sees the last sync,
+     * and its change feed replays to exactly that. */
     rd = open_reader(&crashed_m, &rst);
     replay(writes, synced, model);
     HXREQUIRE(db_matches(rd, model));
+    HXREQUIRE(feed_state(rd, fed));
+    HXREQUIRE(slots_equal(fed, model));
     hxq_close(rd);
 
     readonly = (int)(rnd() % 2);
@@ -403,6 +456,8 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     hxq_options_init(&o);
     o.storage = &st;
     o.flags = readonly ? HXQ_OPEN_READONLY : 0;
+    if (rnd() % 3 == 0) /* every record read: the synced end from the markers it meets */
+        o.flags |= HXQ_OPEN_CHECK_ALL;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     for (j = nw; j >= synced; j--) {
         if (!allowed[j])
@@ -418,6 +473,12 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     HXREQUIRE(found >= 0);
     if (found > synced)
         *matched_some_unsynced = 1;
+    /* The reopened writer's feed: the last sync's state, never a write the
+     * reopen dropped (nor one it kept that no sync covered). */
+    replay(writes, synced, model);
+    HXREQUIRE(feed_state(db, fed));
+    HXREQUIRE(slots_equal(fed, model));
+    feed_checks++;
 
     if (!readonly) { /* the recovered log takes new writes, and keeps them */
         replay(writes, found, model);
@@ -457,6 +518,8 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     hxtests_note("%d damaged images opened from a checkpoint after the damage",
                  damage_before_checkpoint);
     hxtests_note("%d checkpoints asked for", checkpoints);
+    hxtests_note("%d change feeds replayed after a crash", feed_checks);
+    HXCHECK(feed_checks >= 3000);
     HXCHECK(checkpoints > 1000);
     HXCHECK(reader_checks > 5000);
     free(live_m.data);
