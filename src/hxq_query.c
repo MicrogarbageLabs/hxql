@@ -1374,7 +1374,7 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
     hxq__buf_init(&c->val, docs->mem);
     s = plan(c, (hxq__collection *)col);
     if (s == HXQ_OK && c->src == SRC_SCAN)
-        s = hxq_iter_open(docs->db, &c->it);
+        s = hxq__docs_iter(docs, col->name, col->len, &c->it);
     if (s == HXQ_OK && (c->src == SRC_INDEX || c->mode != M_STREAM)) {
         c->key = (uint8_t *)hxq__alloc(docs->mem, docs->max_key);
         if (!c->key)

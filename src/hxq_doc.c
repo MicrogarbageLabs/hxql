@@ -942,6 +942,19 @@ int hxq__docs_in_coll(const uint8_t *k, uint32_t kl, const char *name,
            memcmp(k + 2, name, nlen) == 0 && k[2 + nlen] == 0;
 }
 
+hxq_status hxq__docs_iter(hxq_docs *d, const char *name, uint32_t nlen,
+                          hxq_iter **it)
+{
+    uint8_t p[3 + 255];
+    if (!hxq__db_ordered(d->db) || nlen > 255)
+        return hxq_iter_open(d->db, it);
+    p[0] = 0; /* 00 'd' name 00: the collection's document keys */
+    p[1] = 'd';
+    memcpy(p + 2, name, nlen);
+    p[2 + nlen] = 0;
+    return hxq_iter_open_prefix(d->db, p, 3 + nlen, 0, it);
+}
+
 hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
 {
     uint32_t nlen, idx, klen;
@@ -982,7 +995,7 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
         const void *kp;
         uint32_t kl;
         size_t used = 0, at;
-        s = hxq_iter_open(docs->db, &it);
+        s = hxq__docs_iter(docs, name, nlen, &it);
         if (s != HXQ_OK)
             break;
         while ((s = hxq_iter_next(it, &kp, &kl, NULL)) == HXQ_OK) {

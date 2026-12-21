@@ -279,9 +279,9 @@ typedef struct hxq_ordered hxq_ordered;
 hxq_status hxq__ord_new(hxq_mem *mem, size_t n, hxq__key_read_fn read, void *ctx,
                         hxq_ordered **out);
 void hxq__ord_free(hxq_ordered *o); /* NULL is fine */
-/* Its allocator and its reads' context, after the handle that owns it
- * changes. */
-void hxq__ord_set_ctx(hxq_ordered *o, hxq_mem *mem, void *ctx);
+/* Its allocator and its reads, after the handle or storage it reads
+ * from changes. */
+void hxq__ord_set_ctx(hxq_ordered *o, hxq_mem *mem, hxq__key_read_fn read, void *ctx);
 /* Room for n nodes in all, so that puts up to n need no memory.
  * HXQ_E_NOMEM leaves it as it was. */
 hxq_status hxq__ord_reserve(hxq_ordered *o, size_t n);
@@ -402,6 +402,10 @@ hxq_status hxq__db_offset(hxq_db *db, const void *key, uint32_t klen, uint64_t *
  * there: HXQ_E_CORRUPT. */
 hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
                            void *val, uint32_t cap, uint32_t *vlen);
+
+/* Whether the ordered index is built (so that a prefix iterator costs only
+ * the keys it gives). */
+int hxq__db_ordered(const hxq_db *db);
 
 /* The record the iterator is on (after a successful hxq_iter_next). */
 uint64_t hxq__iter_offset(const hxq_iter *it);

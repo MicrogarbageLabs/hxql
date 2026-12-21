@@ -352,6 +352,198 @@ HXTEST(scan_cursors)
     hxq_close(db);
 }
 
+/* ---- scans through the ordered index --------------------------------------------- */
+
+typedef struct counted
+{
+    hxq_storage in;
+    long reads;
+} counted;
+
+static int cn_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    counted *c = (counted *)ctx;
+    c->reads++;
+    return c->in.read(c->in.ctx, at, buf, n);
+}
+static int cn_append(void *ctx, const void *b, size_t n, uint64_t *o)
+{
+    counted *c = (counted *)ctx;
+    return c->in.append(c->in.ctx, b, n, o);
+}
+static int cn_size(void *ctx, uint64_t *sz)
+{
+    counted *c = (counted *)ctx;
+    return c->in.size(c->in.ctx, sz);
+}
+static int cn_sync(void *ctx)
+{
+    counted *c = (counted *)ctx;
+    return c->in.sync(c->in.ctx);
+}
+static int cn_truncate(void *ctx, uint64_t n)
+{
+    counted *c = (counted *)ctx;
+    return c->in.truncate(c->in.ctx, n);
+}
+static void cn_close(void *ctx)
+{
+    counted *c = (counted *)ctx;
+    c->in.close(c->in.ctx);
+}
+
+/* What a scan of coll gives, as "id=json;" text, its ids in the order
+ * given; *ordered: 1 if they came in id order (bytewise). */
+static const char *scan_text(hxq_docs *d, const char *coll, const char *ql, int *ordered)
+{
+    static char out[1 << 15];
+    hxq_cursor *c = NULL;
+    hxq_query *q = NULL;
+    const void *id, *doc;
+    uint32_t idlen, plen = 0;
+    size_t len, at = 0;
+    char prev[64];
+    *ordered = 1;
+    if (ql)
+        HXREQUIRE_EQ_INT(hxq_query_parse(d, ql, strlen(ql), &q, NULL, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_open(d, coll, q, &c), HXQ_OK);
+    out[0] = 0;
+    while (hxq_cursor_next(c, &id, &idlen, &doc, &len) == HXQ_OK) {
+        char *json = NULL;
+        size_t jl = 0;
+        int r;
+        HXREQUIRE(idlen < sizeof prev);
+        r = memcmp(prev, id, plen < idlen ? plen : idlen);
+        if (at && (r > 0 || (r == 0 && plen > idlen)))
+            *ordered = 0;
+        memcpy(prev, id, idlen);
+        plen = idlen;
+        HXREQUIRE_EQ_INT(hxq_doc_get_json(d, coll, id, idlen, &json, &jl), HXQ_OK);
+        at += (size_t)snprintf(out + at, sizeof out - at, "%.*s=%s;", (int)idlen,
+                               (const char *)id, json);
+        hxq_doc_free(d, json);
+    }
+    hxq_cursor_close(c);
+    hxq_query_free(q);
+    return out;
+}
+
+/* The same text with its entries sorted, to compare sets. */
+static int by_str(const void *a, const void *b)
+{
+    return strcmp(*(char *const *)a, *(char *const *)b);
+}
+static const char *as_set(const char *text, char *buf)
+{
+    static char copy[1 << 15];
+    char *e[2048], *p;
+    int n = 0, i;
+    strcpy(copy, text);
+    for (p = strtok(copy, ";"); p && n < 2048; p = strtok(NULL, ";"))
+        e[n++] = p;
+    qsort(e, (size_t)n, sizeof *e, by_str);
+    buf[0] = 0;
+    for (i = 0; i < n; i++) {
+        strcat(buf, e[i]);
+        strcat(buf, ";");
+    }
+    return buf;
+}
+
+/*
+ * With the ordered index built, a scan of a small collection beside a big
+ * one reads only its own keys, in id order, and gives the same documents
+ * as without; so do queries, a drop, and an index's build.
+ */
+HXTEST(scans_through_the_ordered_index)
+{
+    counted cs;
+    hxq_storage st;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d;
+    static char plain[1 << 15], plain_q[1 << 15], set_a[1 << 15], set_b[1 << 15];
+    long before, plain_reads, ord_reads, lone_reads;
+    int i, ordered;
+    uint64_t n = 0;
+    memset(&cs, 0, sizeof cs);
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &cs.in), HXQ_OK);
+    st.read = cn_read;
+    st.append = cn_append;
+    st.size = cn_size;
+    st.sync = cn_sync;
+    st.truncate = cn_truncate;
+    st.close = cn_close;
+    st.ctx = &cs;
+    hxq_options_init(&o);
+    o.storage = &st;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    for (i = 0; i < 400; i++) {
+        char id[16], json[48];
+        sprintf(id, "b%03d", (i * 7) % 400);
+        sprintf(json, "{\"n\":%d}", i);
+        HXREQUIRE_EQ_INT(putj(d, "big", id, json), HXQ_OK);
+    }
+    for (i = 0; i < 12; i++) { /* small, written out of order; and names beside it */
+        char id[16], json[48];
+        sprintf(id, "s%02d", (i * 5) % 12);
+        sprintf(json, "{\"n\":%d,\"m\":%d}", i, i % 3);
+        HXREQUIRE_EQ_INT(putj(d, "small", id, json), HXQ_OK);
+        HXREQUIRE_EQ_INT(putj(d, "smal", id, "{}"), HXQ_OK);
+        HXREQUIRE_EQ_INT(putj(d, "lone", id, json), HXQ_OK); /* no neighbours */
+    }
+    for (i = 0; i < 200; i++) { /* a big neighbour whose name "small" begins */
+        char id[16];
+        sprintf(id, "x%03d", i);
+        HXREQUIRE_EQ_INT(putj(d, "smallx", id, "{}"), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_put(db, "plain", 5, "1", 1), HXQ_OK);
+
+    before = cs.reads;
+    strcpy(plain, scan_text(d, "small", NULL, &ordered));
+    plain_reads = cs.reads - before;
+    strcpy(plain_q, scan_text(d, "small", "m = 1 and n > 2", &ordered));
+
+    { /* build the ordered index */
+        hxq_iter *it = NULL;
+        HXREQUIRE_EQ_INT(hxq_iter_open_range(db, NULL, 0, NULL, 0, 0, &it), HXQ_OK);
+        hxq_iter_close(it);
+    }
+    before = cs.reads;
+    HXCHECK_EQ_STR(as_set(scan_text(d, "small", NULL, &ordered), set_a), as_set(plain, set_b));
+    ord_reads = cs.reads - before;
+    HXCHECK(ordered);
+    HXCHECK(ord_reads * 10 < plain_reads); /* its 12 keys, not all 437 */
+    before = cs.reads;
+    (void)scan_text(d, "lone", NULL, &ordered);
+    lone_reads = cs.reads - before;
+    HXCHECK(ord_reads < 2 * lone_reads); /* and not smallx's 200 */
+    HXCHECK_EQ_STR(as_set(scan_text(d, "small", "m = 1 and n > 2", &ordered), set_a),
+                   as_set(plain_q, set_b));
+    HXCHECK(ordered);
+
+    /* an index built from the collection's keys alone: the same results */
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "small", "n"), HXQ_OK);
+    HXCHECK_EQ_STR(as_set(scan_text(d, "small", "n >= 0 order by n", &ordered), set_a),
+                   as_set(plain, set_b));
+    HXCHECK_EQ_STR(scan_text(d, "small", "n >= 3 and n < 5 order by n", &ordered),
+                   "s03={\"m\":0,\"n\":3};s08={\"m\":1,\"n\":4};");
+
+    /* a drop: that collection only */
+    HXREQUIRE_EQ_INT(hxq_coll_drop(d, "small"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "small", &n), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "smal", &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 12);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "smallx", &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 200);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "big", &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 400);
+    HXCHECK_EQ_UINT(hxq_count(db), 400 + 12 + 12 + 200 + 1); /* small's metadata went too */
+    hxq_docs_close(d);
+    hxq_close(db);
+}
+
 HXTEST(read_only_databases)
 {
     const char *p = test_path("ro.db");
@@ -549,7 +741,7 @@ HXTEST(random_against_model, .timeout_ms = 120000)
 
 /* ---- allocation failure ------------------------------------------------------------------- */
 
-static int script(long fail, int once)
+static int script(long fail, int once, uint32_t flags)
 {
     counting c;
     hxq_allocator a = counting_allocator(&c, fail);
@@ -565,7 +757,7 @@ static int script(long fail, int once)
 
     c.fail_once = once;
     hxq_options_init(&o);
-    o.flags = HXQ_OPEN_RAM;
+    o.flags = HXQ_OPEN_RAM | flags; /* HXQ_OPEN_ORDERED: collections walked by prefix */
     o.alloc = &a;
     s = hxq_open(NULL, &o, &db);
     if (s != HXQ_OK) {
@@ -635,14 +827,16 @@ static int script(long fail, int once)
 HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
 {
     long fail;
-    int once;
-    for (once = 0; once < 2; once++) {
-        for (fail = 0; fail < 5000; fail++)
-            if (script(fail, once))
-                break;
-        HXCHECK(fail < 5000);
-        hxtests_note("%s: %ld allocation points", once ? "once" : "from there on", fail);
-    }
+    int once, ord;
+    for (ord = 0; ord < 2; ord++)
+        for (once = 0; once < 2; once++) {
+            for (fail = 0; fail < 5000; fail++)
+                if (script(fail, once, ord ? HXQ_OPEN_ORDERED : 0))
+                    break;
+            HXCHECK(fail < 5000);
+            hxtests_note("%s%s: %ld allocation points", once ? "once" : "from there on",
+                         ord ? ", ordered" : "", fail);
+        }
 }
 
 HXTESTS_MAIN()

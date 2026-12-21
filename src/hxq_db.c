@@ -186,7 +186,8 @@ static void ord_drop(hxq_db *db)
 
 typedef struct ord_build_ctx
 {
-    hxq_db *db;
+    hxq__key_read_fn read;
+    void *ctx;
     hxq_ordered *o;
     hxq_status s;
 } ord_build_ctx;
@@ -198,32 +199,41 @@ static void ord_visit(const hxq_ientry *e, void *ctx)
     uint32_t n = e->klen < sizeof pre ? e->klen : (uint32_t)sizeof pre;
     if (b->s != HXQ_OK)
         return;
-    b->s = key_read(b->db, e->off, 0, pre, n);
+    b->s = b->read(b->ctx, e->off, 0, pre, n);
     if (b->s == HXQ_OK)
         b->s = hxq__ord_add(b->o, pre, e->klen, e->off);
+}
+
+/* An ordered index of the keys in ix, whose records `read` reads, with
+ * room for `extra` more. */
+static hxq_status ord_build_from(hxq_db *db, const hxq_index *ix, hxq__key_read_fn read,
+                                 void *ctx, size_t extra, hxq_ordered **out)
+{
+    ord_build_ctx b;
+    hxq_status s = hxq__ord_new(&db->mem, hxq__index_count(ix) + extra, read, ctx, &b.o);
+    *out = NULL;
+    if (s != HXQ_OK)
+        return s;
+    b.read = read;
+    b.ctx = ctx;
+    b.s = HXQ_OK;
+    hxq__index_each(ix, ord_visit, &b);
+    if (b.s != HXQ_OK) {
+        hxq__ord_free(b.o);
+        return b.s;
+    }
+    *out = b.o;
+    return HXQ_OK;
 }
 
 /* Build the ordered index from the key index, if it is not built. On
  * failure there is none. */
 static hxq_status ord_build(hxq_db *db)
 {
-    ord_build_ctx b;
-    hxq_status s;
     if (db->ord)
         return HXQ_OK;
     /* and room for the keys an open transaction's rollback puts back */
-    s = hxq__ord_new(&db->mem, hxq__index_count(db->ix) + db->nundo, key_read, db, &b.o);
-    if (s != HXQ_OK)
-        return s;
-    b.db = db;
-    b.s = HXQ_OK;
-    hxq__index_each(db->ix, ord_visit, &b);
-    if (b.s != HXQ_OK) {
-        hxq__ord_free(b.o);
-        return b.s;
-    }
-    db->ord = b.o;
-    return HXQ_OK;
+    return ord_build_from(db, db->ix, key_read, db, db->nundo, &db->ord);
 }
 
 /* The key index changed key (to off, or deleted it): follow, or drop the
@@ -1720,9 +1730,9 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
         db->ord = n->ord; /* built at its open with HXQ_OPEN_ORDERED, else none */
         n->ord = old;
         if (db->ord)
-            hxq__ord_set_ctx(db->ord, &db->mem, db);
+            hxq__ord_set_ctx(db->ord, &db->mem, key_read, db);
         if (n->ord)
-            hxq__ord_set_ctx(n->ord, &n->mem, n);
+            hxq__ord_set_ctx(n->ord, &n->mem, key_read, n);
     }
     hxq_close(n);
     return HXQ_OK;
@@ -2281,9 +2291,21 @@ static void drop_index(hxq_db *db, hxq_index *ix)
     hxq__free(&db->mem, ix, sizeof *ix);
 }
 
-/* The copy is the database now: its index reads from the handle's storage. */
-static void take_index(hxq_db *db, hxq_index *nix, uint64_t end, uint64_t ckpt,
-                       uint64_t ckpt_size)
+/* With HXQ_OPEN_ORDERED, the copy's ordered index, built before the copy
+ * becomes the database (so HXQ_E_NOMEM fails the compaction, changing
+ * nothing); else none. */
+static hxq_status new_ord(hxq_db *db, const hxq_index *nix, hxq_storage *dst,
+                          hxq_ordered **out)
+{
+    *out = NULL;
+    if (!(db->opt.flags & HXQ_OPEN_ORDERED))
+        return HXQ_OK;
+    return ord_build_from(db, nix, key_read_from, dst, 0, out);
+}
+
+/* The copy is the database now: its indexes read from the handle's storage. */
+static void take_index(hxq_db *db, hxq_index *nix, hxq_ordered *nord, uint64_t end,
+                       uint64_t ckpt, uint64_t ckpt_size)
 {
     notes_drop(db); /* records moved */
     db->sec_len = 0;
@@ -2298,8 +2320,9 @@ static void take_index(hxq_db *db, hxq_index *nix, uint64_t end, uint64_t ckpt,
     db->major = HXQ_FORMAT_MAJOR;
     db->dirty = 0;
     ord_drop(db); /* every record moved */
-    if (db->opt.flags & HXQ_OPEN_ORDERED)
-        ord_build(db); /* if it does not fit, it is built when next wanted */
+    db->ord = nord;
+    if (nord)
+        hxq__ord_set_ctx(nord, &db->mem, key_read, db);
 }
 
 static hxq_status compact_check(hxq_db *db)
@@ -2321,11 +2344,14 @@ static hxq_status compact_swap(hxq_db *db, const hxq_storage *dst_in)
 {
     hxq_storage dst = *dst_in, old;
     hxq_index *nix;
+    hxq_ordered *nord = NULL;
     uint64_t end = 0, ck = 0, cksize = 0;
     hxq_status s = new_index(db, &dst, &nix);
     if (s != HXQ_OK)
         return s;
     s = copy_live(db, &dst, nix, &end, &ck, &cksize);
+    if (s == HXQ_OK)
+        s = new_ord(db, nix, &dst, &nord);
     if (s != HXQ_OK) {
         drop_index(db, nix);
         dst.truncate(dst.ctx, 0); /* best effort: give it back empty */
@@ -2333,7 +2359,7 @@ static hxq_status compact_swap(hxq_db *db, const hxq_storage *dst_in)
     }
     old = db->st;
     db->st = dst;
-    take_index(db, nix, end, ck, cksize);
+    take_index(db, nix, nord, end, ck, cksize);
     old.close(old.ctx);
     return HXQ_OK;
 }
@@ -2376,6 +2402,7 @@ hxq_status hxq__compact_raw(hxq_db *db)
 {
     hxq_storage tmp;
     hxq_index *nix;
+    hxq_ordered *nord = NULL;
     uint64_t end = 0, ck = 0, cksize = 0;
     int switched = 0;
     hxq_status s = compact_check(db);
@@ -2404,21 +2431,25 @@ hxq_status hxq__compact_raw(hxq_db *db)
     }
     s = copy_live(db, &tmp, nix, &end, &ck, &cksize);
     if (s == HXQ_OK)
+        s = new_ord(db, nix, &tmp, &nord);
+    if (s == HXQ_OK)
         s = hxq__file_compact_commit(&db->st, &tmp, &switched);
     if (switched == 0) { /* the old file is still the database */
         drop_index(db, nix);
+        hxq__ord_free(nord);
         if (s != HXQ_OK)
             hxq__file_compact_abort(&db->st, &tmp);
         return s;
     }
     if (switched < 0) { /* neither file is usable (Windows) */
         drop_index(db, nix);
+        hxq__ord_free(nord);
         db->failed = 1;
         return s;
     }
     /* Renamed: the new file is the database, even if its directory sync
      * failed; then whether the rename survives a crash is unknown. */
-    take_index(db, nix, end, ck, cksize);
+    take_index(db, nix, nord, end, ck, cksize);
     if (s != HXQ_OK)
         db->failed = 1;
     return s;
@@ -2559,6 +2590,11 @@ hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *kle
     if (s == HXQ_OK)
         *klen = r.klen;
     return s;
+}
+
+int hxq__db_ordered(const hxq_db *db)
+{
+    return db->ord != NULL;
 }
 
 uint64_t hxq__iter_offset(const hxq_iter *it)

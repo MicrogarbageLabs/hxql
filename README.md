@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** eight phases are done, and the ninth (ordered keys) has begun.
+**Status:** nine phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -33,7 +33,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    (below).
 9. **Ordered keys**: ranges and prefixes of keys in key order, forwards
    or backwards, with seeks (`hxq_iter_open_range`,
-   `hxq_iter_open_prefix`, `hxq_iter_seek`).
+   `hxq_iter_open_prefix`, `hxq_iter_seek`;
+   [examples/kv_ordered.c](examples/kv_ordered.c)). With the ordered index
+   built, a document scan reads only its own collection, in id order.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -159,7 +161,9 @@ generation.
 ```sh
 hxql my.db put greeting hello        # creates the database
 hxql my.db get greeting
-hxql my.db keys gr                   # keys starting "gr"
+hxql my.db keys gr                   # keys starting "gr", in key order
+hxql my.db range a m                 # keys from "a" up to "m" ("": unbounded)
+hxql --reverse my.db keys            # backwards
 hxql my.db info                      # format, keys, sizes, checkpoint
 hxql my.db check                     # read and check every record
 hxql my.db dump > keys.jsonl         # JSON lines; base64 for non-UTF-8 bytes

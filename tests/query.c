@@ -22,14 +22,34 @@
 
 /* ---- helpers ----------------------------------------------------------------------- */
 
-static hxq_db *open_ram(void)
+static hxq_db *open_ram_flags(uint32_t flags)
 {
     hxq_options o;
     hxq_db *db = NULL;
     hxq_options_init(&o);
-    o.flags = HXQ_OPEN_RAM;
+    o.flags = HXQ_OPEN_RAM | flags;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     return db;
+}
+
+static hxq_db *open_ram(void)
+{
+    return open_ram_flags(0);
+}
+
+/* Documents in the collections beside "r" in key order ("q", "r!" and
+ * "rr", and "s"), which a walk of "r"'s keys must not meet. */
+static void neighbours(hxq_docs *d)
+{
+    static const char *const names[] = { "q", "r!", "rr", "s" };
+    int i, k;
+    for (i = 0; i < 4; i++)
+        for (k = 0; k < 20; k++) {
+            char id[16];
+            int n = sprintf(id, "k%d", k);
+            HXREQUIRE_EQ_INT(hxq_doc_put_json(d, names[i], id, (uint32_t)n, "{\"a\":1}", 7,
+                                              NULL), HXQ_OK);
+        }
 }
 
 static hxq_docs *docs_of(hxq_db *db)
@@ -1295,10 +1315,14 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
 {
     static char want[8200], got[8200];
     int round, t, checked = 0, nonempty = 0, parsed = 0;
-    for (round = 0; round < 4; round++) {
-        hxq_db *db = open_ram();
+    for (round = 0; round < 6; round++) {
+        /* rounds 4 and 5: the ordered index built, so scans walk the
+         * collection's keys alone, in id order */
+        hxq_db *db = open_ram_flags(round >= 4 ? HXQ_OPEN_ORDERED : 0);
         hxq_docs *d = docs_of(db);
         rng = 0x9E3779B9u ^ (uint32_t)round * 7919u;
+        if (round >= 4)
+            neighbours(d);
         make_docs(d);
         for (t = 0; t < 400; t++) {
             hxq_query *q = nq(d);
@@ -1441,11 +1465,18 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
 {
     static char text[16384], want[8200], got[8200], plain[8200];
     int round, t, i, used = 0, grouped = 0, queries = 0, writes = 0;
-    for (round = 0; round < 3; round++) {
-        hxq_db *db1 = open_ram(), *db2 = open_ram();
+    for (round = 0; round < 4; round++) {
+        /* round 3: both with the ordered index (the indexed one builds its
+         * indexes from the collection's keys alone) */
+        hxq_db *db1 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0),
+               *db2 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0);
         hxq_docs *d[2];
         d[0] = docs_of(db1);
         d[1] = docs_of(db2);
+        if (round == 3) {
+            neighbours(d[0]);
+            neighbours(d[1]);
+        }
         rng = 0x51ED270Bu ^ (uint32_t)round * 104729u;
         if (round != 1) /* declared before the documents, or after */
             for (i = 0; i < 3; i++)

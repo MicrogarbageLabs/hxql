@@ -307,7 +307,7 @@ hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c)
         return HXQ_OK;
     hxq__buf_init(&v, d->mem);
     if (s == HXQ_OK)
-        s = hxq_iter_open(d->db, &it);
+        s = hxq__docs_iter(d, c->name, c->len, &it);
     while (s == HXQ_OK && (s = hxq_iter_next(it, &kp, &kl, &vl)) == HXQ_OK) {
         uint64_t off = hxq__iter_offset(it);
         if (!hxq__docs_in_coll((const uint8_t *)kp, kl, c->name, c->len))

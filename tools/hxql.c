@@ -1,10 +1,11 @@
 /*
  * hxql.c (tools) - the hxql command-line tool, on hxql's public API only.
  *
- *     hxql [--readonly | --shared | --flash BLOCK] DATABASE COMMAND [ARGUMENTS]
+ *     hxql [--readonly | --shared | --flash BLOCK] [--reverse] DATABASE COMMAND [ARGUMENTS]
  *
  * Commands: info, check, get KEY, put KEY VALUE, delete KEY,
- * keys [PREFIX], dump, load, compact, checkpoint, sync, backup FILE; and,
+ * keys [PREFIX], range FROM TO, dump, load, compact, checkpoint, sync,
+ * backup FILE; and,
  * built with documents (HXQ_ENABLE_DOCS), collections, find COLL [QUERY],
  * doc-get COLL ID, doc-put COLL ID JSON, doc-insert COLL JSON,
  * doc-delete COLL ID, index-create COLL PATH, index-drop COLL PATH,
@@ -15,7 +16,8 @@
  * printable ASCII as \xHH (a backslash as \\). dump and load use JSON
  * lines: {"k": ..., "v": ...}, with "k64" / "v64" (base64) for bytes that
  * are not UTF-8. Keys that start with byte 00 (documents) are left out of
- * keys and dump. find, export and import use {"id": ..., "doc": {...}}:
+ * keys, range and dump, which go in key order (on the ordered index:
+ * hxql.h). find, export and import use {"id": ..., "doc": {...}}:
  * the id a number for a number id (8 bytes, below 2^53), else text, or
  * "id64" (base64).
  *
@@ -54,21 +56,23 @@
 #endif
 
 #define USAGE                                                                          \
-    "usage: hxql [--readonly | --shared | --flash BLOCK] DATABASE COMMAND [ARGUMENTS]\n" \
+    "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] DATABASE COMMAND [ARGS]\n" \
     "commands:\n"                                                                      \
     "  info                  format, keys, sizes, checkpoint\n"                       \
     "  check                 read and check every record and value\n"                 \
     "  get KEY               print a value\n"                                         \
     "  put KEY VALUE         set a value (creates the database)\n"                    \
     "  delete KEY            delete a key\n"                                          \
-    "  keys [PREFIX]         list keys\n"                                             \
-    "  dump                  every key and value as JSON lines\n"                     \
+    "  keys [PREFIX]         list keys, in key order\n"                                \
+    "  range FROM TO         keys from FROM up to TO (\"\": unbounded)\n"               \
+    "  dump                  every key and value as JSON lines, in key order\n"       \
     "  load                  JSON lines from standard input, in one transaction\n"    \
     "  compact | checkpoint | sync\n"                                                  \
     "  backup FILE           a compacted copy into a new file\n"                      \
     USAGE_DOCS                                                                         \
     "keys and values: text, or x:HEX\n"                                                \
-    "--flash BLOCK: DATABASE is a raw flash image of BLOCK-byte erase blocks\n"
+    "--flash BLOCK: DATABASE is a raw flash image of BLOCK-byte erase blocks\n"   \
+    "--reverse: keys, range and dump go backwards\n"
 
 typedef struct image
 {
@@ -80,7 +84,7 @@ typedef struct cli
 {
     FILE *in, *out, *err;
     const char *path, *cmd;
-    int readonly, shared;
+    int readonly, shared, reverse;
     hxq_db *db;
     image img;      /* --flash: the image (img.block 0: none) */
     hxq_storage st; /* --flash: a copy of the flash storage the handle uses */
@@ -683,25 +687,31 @@ static int cmd_info(cli *c)
 #endif
 }
 
-/* Iterate the plain keys (not 00...), with prefix, calling fn. */
+/* Iterate the plain keys (not 00...) in key order (--reverse: backwards):
+ * those with prefix, or in [lo, hi) (NULL: unbounded), calling fn. */
 typedef int (*each_fn)(cli *c, const unsigned char *k, uint32_t kl, hxq_iter *it,
                        uint32_t vl);
 
-static int each_key(cli *c, const bytes *prefix, each_fn fn)
+static int each_key(cli *c, const bytes *prefix, const bytes *lo, const bytes *hi,
+                    each_fn fn)
 {
     hxq_iter *it = NULL;
     const void *k;
-    uint32_t kl, vl;
-    hxq_status s = hxq_iter_open(c->db, &it);
+    uint32_t kl, vl, flags = c->reverse ? HXQ_ITER_REVERSE : 0;
+    static const unsigned char plain[1] = { 1 }; /* past the documents' 00 keys */
+    hxq_status s;
     int r = 0;
+    if (prefix)
+        s = hxq_iter_open_prefix(c->db, prefix->p, (uint32_t)prefix->n, flags, &it);
+    else
+        s = hxq_iter_open_range(c->db, lo ? lo->p : plain, lo ? (uint32_t)lo->n : 1,
+                                hi ? hi->p : NULL, hi ? (uint32_t)hi->n : 0, flags, &it);
     if (s != HXQ_OK)
         return fail(c, c->cmd, s);
     while ((s = hxq_iter_next(it, &k, &kl, &vl)) == HXQ_OK) {
         const unsigned char *kb = (const unsigned char *)k;
         if (kl && kb[0] == 0)
             continue; /* documents */
-        if (prefix && (kl < prefix->n || memcmp(kb, prefix->p, prefix->n) != 0))
-            continue;
         r = fn(c, kb, kl, it, vl);
         if (r)
             break;
@@ -836,11 +846,27 @@ static int cmd_keys(cli *c, const char *prefix)
     bytes p;
     int r;
     if (!prefix)
-        return each_key(c, NULL, print_key);
+        return each_key(c, NULL, NULL, NULL, print_key);
     if (arg_bytes(prefix, &p) != 0)
         return usage(c, "bad prefix");
-    r = each_key(c, &p, print_key);
+    r = each_key(c, &p, NULL, NULL, print_key);
     free(p.p);
+    return r;
+}
+
+/* range FROM TO: either may be empty (unbounded). */
+static int cmd_range(cli *c, const char *from, const char *to)
+{
+    bytes lo, hi;
+    int r;
+    lo.p = hi.p = NULL;
+    if ((*from && arg_bytes(from, &lo) != 0) || (*to && arg_bytes(to, &hi) != 0)) {
+        free(lo.p);
+        return usage(c, "bad bound");
+    }
+    r = each_key(c, NULL, *from ? &lo : NULL, *to ? &hi : NULL, print_key);
+    free(lo.p);
+    free(hi.p);
     return r;
 }
 
@@ -1372,6 +1398,7 @@ typedef struct command
 static const command commands[] = {
     { "info", 0, 0, 0, 1 },        { "check", 0, 0, 0, 0 },     { "get", 1, 1, 0, 0 },
     { "put", 2, 2, 2, 0 },         { "delete", 1, 1, 1, 0 },    { "keys", 0, 1, 0, 0 },
+    { "range", 2, 2, 0, 0 },
     { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 0, 1, 1 },
     { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
 #ifdef HXQ_ENABLE_DOCS
@@ -1403,7 +1430,9 @@ static int run_command(cli *c, char **args, int nargs)
     if (is(c, "keys"))
         return cmd_keys(c, nargs ? args[0] : NULL);
     if (is(c, "dump"))
-        return each_key(c, NULL, dump_line);
+        return each_key(c, NULL, NULL, NULL, dump_line);
+    if (is(c, "range"))
+        return cmd_range(c, args[0], args[1]);
     if (is(c, "load"))
         return cmd_load(c);
     if (is(c, "compact"))
@@ -1457,6 +1486,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
     for (i = 1; i < argc && argv[i][0] == '-' && argv[i][1] == '-'; i++) {
         if (strcmp(argv[i], "--readonly") == 0)
             c.readonly = 1;
+        else if (strcmp(argv[i], "--reverse") == 0)
+            c.reverse = 1;
         else if (strcmp(argv[i], "--shared") == 0)
             c.shared = 1;
         else if (strcmp(argv[i], "--flash") == 0) {

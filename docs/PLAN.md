@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is under way: milestone 27 is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -713,5 +713,24 @@ hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
     * `tests/docs.c`: scans with and without the ordered index give the same documents;
     * `tests/query.c`: its model runs again with the ordered index built;
     * `tests/tool.c`: the new commands.
+
+    Done. Changes and findings:
+    * **Every walk of one collection** goes through `hxq__docs_iter`: a prefix iterator over the collection's keys (`00 'd' name 00`) when the ordered index is built, and otherwise every key, as before. That covers scans and queries that read a collection whole, `hxq_coll_drop`, and the build of a secondary index. It never builds the ordered index itself *(default)*, so plain users pay nothing for it.
+    * **Compaction with `HXQ_OPEN_ORDERED`** used to build the new ordered index after switching to the copy, and to ignore a failure there. The documents' allocation sweep, run with the flag, caught one allocation failure that no call reported. Now the index is built over the copy before the switch, so `HXQ_E_NOMEM` fails the compaction and changes nothing. `hxq__ord_set_ctx` takes the read function too, since the copy's index reads the copy until it takes over.
+    * **The tool**:
+      * `keys`, `dump` and the new `range FROM TO` go in key order on an ordered iterator, which starts at byte 01, past the documents' keys;
+      * `--reverse` runs them backwards;
+      * an empty `FROM` or `TO` is unbounded.
+    * **A new example**, `examples/kv_ordered.c`: readings under sensor and big-endian time, read by prefix, newest first, by a time range, and by a reverse seek for "the latest at or before t".
+
+    Tests:
+    * `tests/docs.c`:
+      * a new test counts storage reads: a scan of a 12-document collection beside 400 others reads under a tenth as much with the ordered index, and gives the same documents, in id order;
+      * so do a query, an index built from the collection's keys alone, and a drop that leaves the collections whose names begin the same;
+      * its allocation sweep runs again with `HXQ_OPEN_ORDERED`.
+    * `tests/query.c`: the random model runs two more rounds, and the index comparison one more, with the ordered index built and neighbouring collections (`q`, `r!`, `rr`, `s`) beside `r`.
+    * `tests/tool.c`: key order, prefixes, ranges with empty bounds, `--reverse`, the documents left out (also from a prefix or range that starts at 00), and the dumps' order.
+
+    Mutation checks: 11 of 13 planted bugs caught, 3 of them after tests were added. One of those three dropped the trailing 00 from a collection's prefix: the results stayed right, since every walk still filters by collection, but a scan read its neighbours' keys too, and only counting reads shows it. The two that survive make the tool start its walk at the documents' keys, or pass an empty bound on, rather than skip them: the same output, with more reads.
 
 Not in this phase: a custom key order, the ordered index in checkpoints (it is built from the hash index, reading each key's first bytes once), and counting a range without walking it.

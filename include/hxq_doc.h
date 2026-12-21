@@ -346,8 +346,10 @@ hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
 /* ---- cursors -------------------------------------------------------------------------- */
 
 /*
- * Every document of the collection, in no particular order (today: as
- * they were last written). HXQ_NOT_FOUND if there is no such collection.
+ * Every document of the collection, in no particular order (today: in id
+ * order when the database's ordered index is built, hxql.h, and then
+ * only the collection's keys are read; else as they were last written,
+ * reading every key). HXQ_NOT_FOUND if there is no such collection.
  * While a cursor is open, writes are HXQ_E_BUSY, as with iterators.
  */
 hxq_status hxq_doc_scan(hxq_docs *docs, const char *coll, hxq_cursor **out);

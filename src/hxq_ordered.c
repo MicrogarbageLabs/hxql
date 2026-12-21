@@ -146,9 +146,10 @@ void hxq__ord_free(hxq_ordered *o)
     hxq__free(mem, o, sizeof *o);
 }
 
-void hxq__ord_set_ctx(hxq_ordered *o, hxq_mem *mem, void *ctx)
+void hxq__ord_set_ctx(hxq_ordered *o, hxq_mem *mem, hxq__key_read_fn read, void *ctx)
 {
     o->mem = mem;
+    o->read = read;
     o->ctx = ctx;
 }
 

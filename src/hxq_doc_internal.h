@@ -295,6 +295,12 @@ hxq_status hxq__docs_coll(hxq_docs *d, const char *name,
 int hxq__docs_in_coll(const uint8_t *k, uint32_t kl, const char *name,
                       uint32_t nlen);
 
+/* An iterator for the documents of the collection name[0..nlen): when the
+ * database's ordered index is built, over that collection's keys alone,
+ * in id order; else over every key (keep those hxq__docs_in_coll takes). */
+hxq_status hxq__docs_iter(hxq_docs *d, const char *name, uint32_t nlen,
+                          hxq_iter **it);
+
 /* ---- the builders, for the QL (hxq_ql.c) ------------------------------------------ */
 
 enum { HXQ__Q_CMP, HXQ__Q_IN, HXQ__Q_EXISTS };

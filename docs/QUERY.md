@@ -158,7 +158,11 @@ and `tags[0] = "a"` its first element.
 
 ### Order, limit, offset
 
-Without `order by`, results come in no defined order.
+Without `order by`, results come in no defined order. (Today: a query
+that reads its collection whole reads it in id order when the database's
+ordered index is built, reading only that collection's keys, and else in
+the order the documents were last written, reading every key. Neither is
+promised.)
 
 With `order by k1, k2, ...`, documents are ordered by the value at `k1`,
 then `k2`, ..., then by **id** (bytewise, shorter first on a tie), so the

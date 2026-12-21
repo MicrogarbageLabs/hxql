@@ -467,6 +467,51 @@ HXTEST(backup)
     HXCHECK(strstr(err_buf, "not empty") != NULL);
 }
 
+/* ---- key order ------------------------------------------------------------------------ */
+
+HXTEST(keys_in_order_ranges_and_reverse)
+{
+    static const char *const keys[] = { "b", "a", "ab", "c", "x:ff", "x:01", "aa", "b\\" };
+    size_t i;
+    fresh("o.db");
+    for (i = 0; i < sizeof keys / sizeof keys[0]; i++)
+        HXREQUIRE_EQ_INT(run(NULL, DB("o.db"), "put", keys[i], "v", NULL), 0);
+#ifdef HXQ_ENABLE_DOCS
+    HXREQUIRE_EQ_INT(run(NULL, DB("o.db"), "doc-put", "c", "d", "{}", NULL), 0); /* left out */
+#endif
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "\\x01\na\naa\nab\nb\nb\\\\\nc\n\\xff\n");
+    HXCHECK_EQ_INT(run(NULL, "--reverse", DB("o.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "\\xff\nc\nb\\\\\nb\nab\naa\na\n\\x01\n");
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "keys", "a", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "a\naa\nab\n");
+    HXCHECK_EQ_INT(run(NULL, "--reverse", "--readonly", DB("o.db"), "keys", "a", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "ab\naa\na\n");
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "range", "aa", "b\\", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "aa\nab\nb\n");
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "range", "", "ab", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "\\x01\na\naa\n");
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "range", "c", "", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "c\n\\xff\n");
+    HXCHECK_EQ_INT(run(NULL, "--reverse", DB("o.db"), "range", "a", "b", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "ab\naa\na\n");
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "range", "x:01", "x:02", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "\\x01\n");
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "range", "c", "a", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "");
+    /* a prefix or range that starts at 00, where the documents are */
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "keys", "x:00", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "");
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "range", "x:00", "x:02", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "\\x01\n");
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "range", "x:0", "", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "range", "a", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--reverse", DB("o.db"), "dump", NULL), 0);
+    HXCHECK(strstr(out_buf, "{\"k64\": \"/w==\", \"v\": \"v\"}\n{\"k\": \"c\"") == out_buf);
+    HXCHECK_EQ_INT(run(NULL, DB("o.db"), "dump", NULL), 0);
+    HXCHECK(strstr(out_buf, "{\"k\": \"\\u0001\", \"v\": \"v\"}\n{\"k\": \"a\"") == out_buf);
+}
+
 /* ---- flash images -------------------------------------------------------------------- */
 
 static void sim_to_file(const flash_sim *f, const char *p)
