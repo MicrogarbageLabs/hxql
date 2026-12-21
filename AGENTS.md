@@ -28,6 +28,8 @@ its milestones in order, one commit each.
   the library: it may use stdio and `main`, and uses only the public API.
   All of it is `hxql_main(argc, argv, in, out, err)` (`tools/hxql_tool.h`);
   `tests/tool.c` calls that in-process (built with `-DHXQL_TOOL_NO_MAIN`).
+  Its document commands exist only with `HXQ_ENABLE_DOCS`; `--flash`
+  images are made in the tests with `tests/flash_sim.h`.
 
 ## Tests
 

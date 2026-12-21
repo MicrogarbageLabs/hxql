@@ -134,6 +134,11 @@ static hxq_status open_db(run *r, uint32_t flags, hxq_db **db)
         if (s != HXQ_OK)
             return s;
         r->has_custom = 1;
+        { /* allocates nothing */
+            uint32_t bank = 9, gen = 0;
+            HXCHECK_EQ_INT(hxq_storage_flash_bank(&r->custom, &bank, &gen), HXQ_OK);
+            HXCHECK(bank <= 1 && gen >= 1);
+        }
     }
     if (!r->has_custom) {
         s = hxq_storage_ram(&r->a, &r->custom);

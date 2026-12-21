@@ -546,6 +546,20 @@ hxq_status hxq_storage_flash_other(const hxq_storage *cur, hxq_storage *out)
     return HXQ_OK;
 }
 
+hxq_status hxq_storage_flash_bank(const hxq_storage *st, uint32_t *bank,
+                                  uint32_t *generation)
+{
+    const flash *fl;
+    if (!st || st->read != f_read)
+        return HXQ_E_INVALID;
+    fl = (const flash *)st->ctx;
+    if (bank)
+        *bank = fl->first != 0;
+    if (generation)
+        *generation = fl->gen;
+    return HXQ_OK;
+}
+
 static void fill(hxq_storage *out, flash *fl)
 {
     out->read = f_read;

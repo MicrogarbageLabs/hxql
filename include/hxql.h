@@ -143,6 +143,15 @@ hxq_status hxq_storage_flash(const hxq_flash *flash, const hxq_allocator *alloc,
 hxq_status hxq_storage_flash_other(const hxq_storage *cur, hxq_storage *out);
 
 /*
+ * Which bank of the flash (0, the first half, or 1) the flash storage *st
+ * is on, and its generation. A storage given to hxq_open stays valid
+ * while the database uses it, so a copy of it can be asked. HXQ_E_INVALID
+ * if *st is not a flash storage.
+ */
+hxq_status hxq_storage_flash_bank(const hxq_storage *st, uint32_t *bank,
+                                  uint32_t *generation);
+
+/*
  * A file. flags: HXQ_OPEN_CREATE creates it if missing (otherwise a missing
  * file is HXQ_NOT_FOUND); HXQ_OPEN_READONLY opens it read-only: append and
  * truncate then fail, and sync does nothing; HXQ_OPEN_NOLOCK takes no lock.

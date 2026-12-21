@@ -651,13 +651,19 @@ HXTEST(compaction_into_the_other_bank)
     hxq_db *db = NULL;
     char want[1 << 14];
     hxq_stats a, b;
-    uint32_t i, bank1 = 0;
+    uint32_t i, bank1 = 0, bank = 9, gen = 0;
     flash_init(&f, 512, 200); /* banks of 48000 bytes */
     HXREQUIRE_EQ_INT(open_db(&f, 0, &st, &db), HXQ_OK);
     churn(db, 1300);
     HXREQUIRE_EQ_INT(hxq_get_stats(db, &a), HXQ_OK);
     strcpy(want, dump(db));
+    HXCHECK_EQ_INT(hxq_storage_flash_bank(&st, &bank, &gen), HXQ_OK);
+    HXCHECK_EQ_UINT(bank, 0);
+    HXCHECK_EQ_UINT(gen, 1);
     HXCHECK_EQ_INT(compact_flash(db, &st), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_storage_flash_bank(&st, &bank, &gen), HXQ_OK);
+    HXCHECK_EQ_UINT(bank, 1);
+    HXCHECK_EQ_UINT(gen, 2);
     HXREQUIRE_EQ_INT(hxq_get_stats(db, &b), HXQ_OK);
     HXCHECK(b.log_bytes < a.log_bytes / 5);
     HXCHECK_EQ_STR(dump(db), want);
@@ -673,6 +679,9 @@ HXTEST(compaction_into_the_other_bank)
     HXCHECK_EQ_INT(compact_flash(db, &st), HXQ_OK); /* and back to the first */
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
     HXREQUIRE_EQ_INT(open_db(&f, 0, &st, &db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_storage_flash_bank(&st, &bank, &gen), HXQ_OK);
+    HXCHECK_EQ_UINT(bank, 0);
+    HXCHECK_EQ_UINT(gen, 3);
     HXCHECK_EQ_STR(dump(db), want);
     hxq_close(db);
     HXCHECK_EQ_INT(f.violations, 0);
@@ -687,6 +696,8 @@ HXTEST(other_bank_arguments)
     HXCHECK_EQ_INT(hxq_storage_flash_other(NULL, &out), HXQ_E_INVALID);
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
     HXCHECK_EQ_INT(hxq_storage_flash_other(&ram, &out), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_storage_flash_bank(&ram, NULL, NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_storage_flash_bank(NULL, NULL, NULL), HXQ_E_INVALID);
     ram.close(ram.ctx);
     flash_init(&f, 256, 12);
     for (fail = 0;; fail++) { /* allocation failures */

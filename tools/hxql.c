@@ -1,15 +1,27 @@
 /*
  * hxql.c (tools) - the hxql command-line tool, on hxql's public API only.
  *
- *     hxql [--readonly | --shared] DATABASE COMMAND [ARGUMENTS]
+ *     hxql [--readonly | --shared | --flash BLOCK] DATABASE COMMAND [ARGUMENTS]
  *
  * Commands: info, check, get KEY, put KEY VALUE, delete KEY,
- * keys [PREFIX], dump, load, compact, checkpoint, sync, backup FILE.
- * Keys and values are given as text, or as x: and hex digits. Output
- * escapes bytes that are not printable ASCII as \xHH (a backslash as \\).
- * dump and load use JSON lines: {"k": ..., "v": ...}, with "k64" / "v64"
- * (base64) for bytes that are not UTF-8. Keys that start with byte 00
- * (documents) are left out of keys and dump.
+ * keys [PREFIX], dump, load, compact, checkpoint, sync, backup FILE; and,
+ * built with documents (HXQ_ENABLE_DOCS), collections, find COLL [QUERY],
+ * doc-get COLL ID, doc-put COLL ID JSON, doc-insert COLL JSON,
+ * doc-delete COLL ID, index-create COLL PATH, index-drop COLL PATH,
+ * export COLL, import COLL.
+ *
+ * Keys and values are given as text, or as x: and hex digits; document
+ * ids the same, or #N for a number id. Output escapes bytes that are not
+ * printable ASCII as \xHH (a backslash as \\). dump and load use JSON
+ * lines: {"k": ..., "v": ...}, with "k64" / "v64" (base64) for bytes that
+ * are not UTF-8. Keys that start with byte 00 (documents) are left out of
+ * keys and dump. find, export and import use {"id": ..., "doc": {...}}:
+ * the id a number for a number id (8 bytes, below 2^53), else text, or
+ * "id64" (base64).
+ *
+ * --flash BLOCK: DATABASE is a raw flash image (a file of erase blocks of
+ * BLOCK bytes), mounted with hxq_storage_flash; compact writes its other
+ * bank.
  *
  * Exit status: 0 success, 1 an hxql error (printed), 2 a usage error.
  *
@@ -18,11 +30,31 @@
 #include "hxql_tool.h"
 #include "hxql.h"
 
+#ifdef HXQ_ENABLE_DOCS
+#  include "hxq_doc.h"
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef HXQ_ENABLE_DOCS
+#  define USAGE_DOCS                                                                   \
+    "  collections           collections, their documents and indexes\n"              \
+    "  find COLL [QUERY]     documents matching a query, as JSON lines\n"             \
+    "  doc-get COLL ID       print a document as JSON\n"                              \
+    "  doc-put COLL ID JSON  store a document\n"                                      \
+    "  doc-insert COLL JSON  store a document under the next number id\n"            \
+    "  doc-delete COLL ID    delete a document\n"                                     \
+    "  index-create COLL PATH | index-drop COLL PATH\n"                               \
+    "  export COLL           a collection's documents as JSON lines\n"                \
+    "  import COLL           JSON lines from standard input, in one transaction\n"    \
+    "ids: text, x:HEX, or #N for a number id\n"
+#else
+#  define USAGE_DOCS ""
+#endif
+
 #define USAGE                                                                          \
-    "usage: hxql [--readonly | --shared] DATABASE COMMAND [ARGUMENTS]\n"               \
+    "usage: hxql [--readonly | --shared | --flash BLOCK] DATABASE COMMAND [ARGUMENTS]\n" \
     "commands:\n"                                                                      \
     "  info                  format, keys, sizes, checkpoint\n"                       \
     "  check                 read and check every record and value\n"                 \
@@ -34,7 +66,15 @@
     "  load                  JSON lines from standard input, in one transaction\n"    \
     "  compact | checkpoint | sync\n"                                                  \
     "  backup FILE           a compacted copy into a new file\n"                      \
-    "keys and values: text, or x:HEX\n"
+    USAGE_DOCS                                                                         \
+    "keys and values: text, or x:HEX\n"                                                \
+    "--flash BLOCK: DATABASE is a raw flash image of BLOCK-byte erase blocks\n"
+
+typedef struct image
+{
+    FILE *f;
+    uint32_t block;
+} image;
 
 typedef struct cli
 {
@@ -42,6 +82,11 @@ typedef struct cli
     const char *path, *cmd;
     int readonly, shared;
     hxq_db *db;
+    image img;      /* --flash: the image (img.block 0: none) */
+    hxq_storage st; /* --flash: a copy of the flash storage the handle uses */
+#ifdef HXQ_ENABLE_DOCS
+    hxq_docs *docs;
+#endif
 } cli;
 
 static int fail(cli *c, const char *what, hxq_status s)
@@ -75,6 +120,30 @@ static int hexval(int ch)
     if (ch >= 'A' && ch <= 'F')
         return ch - 'A' + 10;
     return -1;
+}
+
+/* Decimal digits [0, n) of s as a u64. 0, or -1. */
+static int parse_u64(const char *s, size_t n, uint64_t *v)
+{
+    size_t i;
+    *v = 0;
+    if (n == 0 || n > 20)
+        return -1;
+    for (i = 0; i < n; i++) {
+        unsigned d;
+        if (s[i] < '0' || s[i] > '9')
+            return -1;
+        d = (unsigned)(s[i] - '0');
+        if (*v > (UINT64_MAX - d) / 10)
+            return -1;
+        *v = *v * 10 + d;
+    }
+    return 0;
+}
+
+static int parse_number(const char *s, uint64_t *v)
+{
+    return parse_u64(s, strlen(s), v);
 }
 
 /* An argument's bytes: as given, or x: then hex digits. 0, or -1 for bad
@@ -427,19 +496,162 @@ static int parse_kv(const char *line, size_t n, bytes *k, bytes *v)
     return p.i == p.n ? 0 : -1;
 }
 
+/* ---- a flash image: an hxq_flash over a file ------------------------------------ */
+
+static int img_seek(FILE *f, uint64_t addr)
+{
+    if (addr > 0x7FFFFFFFu)
+        return -1;
+    return fseek(f, (long)addr, SEEK_SET);
+}
+
+static int img_read(void *ctx, uint64_t addr, void *buf, size_t n)
+{
+    image *im = (image *)ctx;
+    if (img_seek(im->f, addr) != 0)
+        return -1;
+    return fread(buf, 1, n, im->f) == n ? 0 : -1;
+}
+
+/* As NOR flash does: a program only clears bits. */
+static int img_program(void *ctx, uint64_t addr, const void *buf, size_t n)
+{
+    image *im = (image *)ctx;
+    const unsigned char *b = (const unsigned char *)buf;
+    unsigned char tmp[512];
+    while (n) {
+        size_t k = n < sizeof tmp ? n : sizeof tmp, i;
+        if (img_read(im, addr, tmp, k) != 0)
+            return -1;
+        for (i = 0; i < k; i++)
+            tmp[i] &= b[i];
+        if (img_seek(im->f, addr) != 0 || fwrite(tmp, 1, k, im->f) != k)
+            return -1;
+        addr += k;
+        b += k;
+        n -= k;
+    }
+    return 0;
+}
+
+static int img_erase(void *ctx, uint32_t block)
+{
+    image *im = (image *)ctx;
+    unsigned char ff[512];
+    uint32_t left = im->block;
+    memset(ff, 0xFF, sizeof ff);
+    if (img_seek(im->f, (uint64_t)block * im->block) != 0)
+        return -1;
+    while (left) {
+        size_t k = left < sizeof ff ? left : sizeof ff;
+        if (fwrite(ff, 1, k, im->f) != k)
+            return -1;
+        left -= (uint32_t)k;
+    }
+    return 0;
+}
+
+/* Open the image and mount it into c->st. 0, or the exit status. */
+static int open_image(cli *c, int readonly)
+{
+    hxq_flash fl;
+    long size;
+    hxq_status s;
+    c->img.f = fopen(c->path, readonly ? "rb" : "r+b");
+    if (!c->img.f)
+        return fail(c, c->path, HXQ_NOT_FOUND);
+    if (fseek(c->img.f, 0, SEEK_END) != 0 || (size = ftell(c->img.f)) < 0) {
+        fclose(c->img.f);
+        return fail(c, c->path, HXQ_E_IO);
+    }
+    if (size == 0 || (unsigned long)size % c->img.block != 0) {
+        fprintf(c->err, "hxql: %s: not a whole number of %lu-byte blocks\n", c->path,
+                (unsigned long)c->img.block);
+        fclose(c->img.f);
+        return 1;
+    }
+    memset(&fl, 0, sizeof fl);
+    fl.read = img_read;
+    fl.program = img_program;
+    fl.erase = img_erase;
+    fl.block_size = c->img.block;
+    fl.block_count = (uint32_t)((unsigned long)size / c->img.block);
+    fl.ctx = &c->img;
+    s = hxq_storage_flash(&fl, NULL, &c->st);
+    if (s != HXQ_OK) {
+        fclose(c->img.f);
+        return fail(c, c->path, s);
+    }
+    return 0;
+}
+
 /* ---- commands ------------------------------------------------------------------- */
 
-static hxq_status open_db(cli *c, uint32_t flags)
+/* Open the database. 0, or the exit status. */
+static int open_db(cli *c, uint32_t flags)
 {
     hxq_options o;
+    hxq_status s;
+    int r;
     hxq_options_init(&o);
     o.flags = flags;
     if (c->shared)
         o.flags = HXQ_OPEN_SHARED;
     else if (c->readonly)
         o.flags = HXQ_OPEN_READONLY | (flags & HXQ_OPEN_CHECK_ALL);
-    return hxq_open(c->path, &o, &c->db);
+    if (!c->img.block)
+        s = hxq_open(c->path, &o, &c->db);
+    else {
+        r = open_image(c, (o.flags & HXQ_OPEN_READONLY) != 0);
+        if (r)
+            return r;
+        o.storage = &c->st;
+        s = hxq_open(NULL, &o, &c->db);
+        if (s != HXQ_OK) { /* the storage is still ours */
+            c->st.close(c->st.ctx);
+            fclose(c->img.f);
+        }
+    }
+    return s == HXQ_OK ? 0 : fail(c, c->path, s);
 }
+
+/* hxq_compact_to through the docs handle when there is one. */
+static hxq_status compact_to(cli *c, const hxq_storage *dst)
+{
+#ifdef HXQ_ENABLE_DOCS
+    if (c->docs)
+        return hxq_docs_compact_to(c->docs, dst);
+#endif
+    return hxq_compact_to(c->db, dst);
+}
+
+static int cmd_compact(cli *c)
+{
+    hxq_status s;
+    if (c->img.block) { /* into the other bank */
+        hxq_storage next;
+        s = hxq_storage_flash_other(&c->st, &next);
+        if (s == HXQ_OK) {
+            s = compact_to(c, &next);
+            if (s == HXQ_OK)
+                c->st = next;
+            else
+                next.close(next.ctx);
+        }
+    } else {
+#ifdef HXQ_ENABLE_DOCS
+        s = c->docs ? hxq_docs_compact(c->docs) : hxq_compact(c->db);
+#else
+        s = hxq_compact(c->db);
+#endif
+    }
+    return s == HXQ_OK ? 0 : fail(c, "compact", s);
+}
+
+#ifdef HXQ_ENABLE_DOCS
+static int list_collections(cli *c, const char *prefix);
+static int check_docs(cli *c);
+#endif
 
 static int cmd_info(cli *c)
 {
@@ -456,7 +668,19 @@ static int cmd_info(cli *c)
     else
         fprintf(c->out, "checkpoint none\n");
     fprintf(c->out, "recovered bytes %llu\n", (unsigned long long)st.recovered_bytes);
+    if (c->img.block) {
+        uint32_t bank, gen;
+        s = hxq_storage_flash_bank(&c->st, &bank, &gen);
+        if (s != HXQ_OK)
+            return fail(c, "info", s);
+        fprintf(c->out, "flash bank %lu generation %lu\n", (unsigned long)bank,
+                (unsigned long)gen);
+    }
+#ifdef HXQ_ENABLE_DOCS
+    return list_collections(c, "collection ");
+#else
     return 0;
+#endif
 }
 
 /* Iterate the plain keys (not 00...), with prefix, calling fn. */
@@ -555,7 +779,11 @@ static int cmd_check(cli *c)
     if (s != HXQ_NOT_FOUND)
         return fail(c, "check", s);
     fprintf(c->out, "ok: %ld keys, %llu value bytes\n", keys, bytes_read);
+#ifdef HXQ_ENABLE_DOCS
+    return check_docs(c);
+#else
     return 0;
+#endif
 }
 
 static int cmd_get(cli *c, const char *key)
@@ -675,7 +903,7 @@ static int cmd_backup(cli *c, const char *file)
         fprintf(c->err, "hxql: backup: %s is not empty\n", file);
         return 1;
     }
-    s = hxq_compact_to(c->db, &dst); /* the handle now uses the copy */
+    s = compact_to(c, &dst); /* the handle now uses the copy */
     if (s != HXQ_OK) {
         dst.close(dst.ctx);
         return fail(c, "backup", s);
@@ -684,21 +912,534 @@ static int cmd_backup(cli *c, const char *file)
     return 0;
 }
 
+#ifdef HXQ_ENABLE_DOCS
+/* ---- documents ------------------------------------------------------------------ */
+
+static int number_id(uint64_t v, bytes *b)
+{
+    b->p = (unsigned char *)malloc(8);
+    if (!b->p)
+        return -1;
+    hxq_doc_id(v, b->p);
+    b->n = 8;
+    return 0;
+}
+
+/* An id argument: #N, x:HEX, or text. 0, or -1. */
+static int arg_id(const char *a, bytes *b)
+{
+    uint64_t v;
+    if (a[0] != '#')
+        return arg_bytes(a, b);
+    b->p = NULL;
+    b->n = 0;
+    if (parse_u64(a + 1, strlen(a + 1), &v) != 0)
+        return -1;
+    return number_id(v, b);
+}
+
+/* "id": N for a number id below 2^53 (no text id looks like one: its
+ * first byte would be 00); else "id": "text" or "id64": "base64". */
+static void put_id(FILE *f, const unsigned char *id, uint32_t n)
+{
+    if (n == 8 && id[0] == 0 && id[1] < 0x20) {
+        uint64_t v = 0;
+        uint32_t i;
+        for (i = 0; i < 8; i++)
+            v = v << 8 | id[i];
+        fprintf(f, "\"id\": %llu", (unsigned long long)v);
+    } else {
+        put_field(f, "id", id, n);
+    }
+}
+
+/* {"id": ..., "doc": JSON} */
+static int put_doc_line(cli *c, const char *coll, const void *id, uint32_t idlen)
+{
+    char *json = NULL;
+    size_t len = 0;
+    hxq_status s = hxq_doc_get_json(c->docs, coll, id, idlen, &json, &len);
+    if (s != HXQ_OK)
+        return fail(c, c->cmd, s);
+    fputc('{', c->out);
+    put_id(c->out, (const unsigned char *)id, idlen);
+    fputs(", \"doc\": ", c->out);
+    fwrite(json, 1, len, c->out);
+    fputs("}\n", c->out);
+    hxq_doc_free(c->docs, json);
+    return 0;
+}
+
+static int list_collections(cli *c, const char *prefix)
+{
+    const char *name, *path;
+    uint64_t count;
+    uint32_t i, j;
+    hxq_status s;
+    for (i = 0; (s = hxq_coll_at(c->docs, i, &name, &count)) == HXQ_OK; i++) {
+        fputs(prefix, c->out);
+        put_escaped(c->out, name, strlen(name));
+        fprintf(c->out, " %llu\n", (unsigned long long)count);
+        for (j = 0; hxq_index_at(c->docs, name, j, &path) == HXQ_OK; j++) {
+            fputs("  index ", c->out);
+            put_escaped(c->out, path, strlen(path));
+            fputc('\n', c->out);
+        }
+    }
+    return s == HXQ_NOT_FOUND ? 0 : fail(c, c->cmd, s);
+}
+
+/* find COLL [QUERY] and export COLL. */
+static int cmd_find(cli *c, const char *coll, const char *text)
+{
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    const void *id, *doc;
+    uint32_t idlen;
+    size_t len;
+    hxq_status s;
+    int r = 0;
+    if (text) {
+        size_t at = 0;
+        const char *msg = "";
+        s = hxq_query_parse(c->docs, text, strlen(text), &q, &at, &msg);
+        if (s == HXQ_E_SYNTAX) {
+            fprintf(c->err, "hxql: %s: %s at byte %lu\n", c->cmd, msg, (unsigned long)at);
+            return 1;
+        }
+        if (s != HXQ_OK)
+            return fail(c, c->cmd, s);
+    }
+    s = hxq_query_open(c->docs, coll, q, &cur);
+    if (s != HXQ_OK) { /* NOT_FOUND here: no such collection */
+        hxq_query_free(q);
+        return fail(c, c->cmd, s);
+    }
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK)
+        if ((r = put_doc_line(c, coll, id, idlen)) != 0)
+            break;
+    hxq_cursor_close(cur);
+    hxq_query_free(q);
+    if (!r && s != HXQ_NOT_FOUND)
+        r = fail(c, c->cmd, s);
+    return r;
+}
+
+static int cmd_doc_get(cli *c, const char *coll, const char *ida)
+{
+    bytes id;
+    char *json = NULL;
+    size_t len = 0;
+    hxq_status s;
+    if (arg_id(ida, &id) != 0)
+        return usage(c, "bad id");
+    s = hxq_doc_get_json(c->docs, coll, id.p, (uint32_t)id.n, &json, &len);
+    free(id.p);
+    if (s != HXQ_OK)
+        return fail(c, "doc-get", s);
+    fwrite(json, 1, len, c->out);
+    fputc('\n', c->out);
+    hxq_doc_free(c->docs, json);
+    return 0;
+}
+
+/* A failed JSON write: where it went wrong, when that is known. */
+static int fail_json(cli *c, hxq_status s, size_t at)
+{
+    if (s == HXQ_E_INVALID && at != (size_t)-1) {
+        fprintf(c->err, "hxql: %s: %s (at byte %lu of the JSON)\n", c->cmd,
+                hxq_status_str(s), (unsigned long)at);
+        return 1;
+    }
+    return fail(c, c->cmd, s);
+}
+
+static int cmd_doc_put(cli *c, const char *coll, const char *ida, const char *json)
+{
+    bytes id;
+    size_t at = (size_t)-1;
+    hxq_status s;
+    if (arg_id(ida, &id) != 0)
+        return usage(c, "bad id");
+    s = hxq_doc_put_json(c->docs, coll, id.p, (uint32_t)id.n, json, strlen(json), &at);
+    free(id.p);
+    return s == HXQ_OK ? 0 : fail_json(c, s, at);
+}
+
+static int cmd_doc_insert(cli *c, const char *coll, const char *json)
+{
+    size_t at = (size_t)-1;
+    uint64_t id = 0;
+    hxq_status s = hxq_doc_insert_json(c->docs, coll, json, strlen(json), &id, &at);
+    if (s != HXQ_OK)
+        return fail_json(c, s, at);
+    fprintf(c->out, "%llu\n", (unsigned long long)id);
+    return 0;
+}
+
+static int cmd_doc_delete(cli *c, const char *coll, const char *ida)
+{
+    bytes id;
+    hxq_status s;
+    if (arg_id(ida, &id) != 0)
+        return usage(c, "bad id");
+    s = hxq_doc_delete(c->docs, coll, id.p, (uint32_t)id.n);
+    free(id.p);
+    return s == HXQ_OK ? 0 : fail(c, "doc-delete", s);
+}
+
+/* Past one JSON object (it is checked when stored). 0, or -1. */
+static int skip_object(jp *p)
+{
+    int depth = 0;
+    ws(p);
+    if (p->i >= p->n || p->s[p->i] != '{')
+        return -1;
+    do {
+        char ch;
+        if (p->i >= p->n)
+            return -1;
+        ch = p->s[p->i];
+        if (ch == '"') {
+            bytes t;
+            int bad = json_string(p, &t) != 0;
+            free(t.p);
+            if (bad)
+                return -1;
+            continue;
+        }
+        if (ch == '{' || ch == '[')
+            depth++;
+        else if (ch == '}' || ch == ']')
+            depth--;
+        p->i++;
+    } while (depth > 0);
+    return 0;
+}
+
+/* {"id": N | "text", or "id64": "base64", and "doc": {...}}, in any
+ * order; without an id, *has_id is 0. 0, or -1. */
+static int parse_doc_line(const char *line, size_t n, bytes *id, int *has_id,
+                          size_t *doc_at, size_t *doc_len)
+{
+    jp p;
+    int have_doc = 0;
+    p.s = line;
+    p.n = n;
+    p.i = 0;
+    id->p = NULL;
+    id->n = 0;
+    *has_id = 0;
+    if (!lit(&p, '{'))
+        return -1;
+    do {
+        bytes name;
+        int what; /* 1 id, 2 id64, 3 doc */
+        if (json_string(&p, &name) != 0) {
+            free(name.p);
+            return -1;
+        }
+        what = name.n == 2 && memcmp(name.p, "id", 2) == 0     ? 1
+               : name.n == 4 && memcmp(name.p, "id64", 4) == 0 ? 2
+               : name.n == 3 && memcmp(name.p, "doc", 3) == 0  ? 3
+                                                               : 0;
+        free(name.p);
+        if (!what || !lit(&p, ':') || (what == 3 ? have_doc : *has_id))
+            return -1;
+        ws(&p);
+        if (what == 3) {
+            size_t at = p.i;
+            if (skip_object(&p) != 0)
+                return -1;
+            *doc_at = at;
+            *doc_len = p.i - at;
+            have_doc = 1;
+            continue;
+        }
+        if (what == 1 && p.i < p.n && p.s[p.i] >= '0' && p.s[p.i] <= '9') {
+            size_t at = p.i;
+            uint64_t v;
+            while (p.i < p.n && p.s[p.i] >= '0' && p.s[p.i] <= '9')
+                p.i++;
+            if (parse_u64(p.s + at, p.i - at, &v) != 0 || number_id(v, id) != 0)
+                return -1;
+        } else if (json_string(&p, id) != 0 || (what == 2 && unbase64(id) != 0)) {
+            return -1;
+        }
+        *has_id = 1;
+    } while (lit(&p, ','));
+    if (!lit(&p, '}') || !have_doc)
+        return -1;
+    ws(&p);
+    return p.i == p.n ? 0 : -1;
+}
+
+static int cmd_import(cli *c, const char *coll)
+{
+    char *line = NULL;
+    size_t cap = 0, len = 0;
+    long lineno = 0, n = 0;
+    hxq_status s = hxq_docs_begin(c->docs);
+    int r;
+    if (s != HXQ_OK)
+        return fail(c, "import", s);
+    s = hxq_coll_create(c->docs, coll);
+    if (s != HXQ_OK) {
+        hxq_docs_rollback(c->docs);
+        return fail(c, "import", s);
+    }
+    while ((r = read_line(c->in, &line, &cap, &len)) == 1) {
+        bytes id;
+        int has_id;
+        size_t at = 0, dl = 0, err_at = (size_t)-1;
+        lineno++;
+        if (len == 0)
+            continue;
+        if (parse_doc_line(line, len, &id, &has_id, &at, &dl) != 0) {
+            free(id.p);
+            fprintf(c->err, "hxql: import: line %ld: not {\"id\": ..., \"doc\": {...}}\n",
+                    lineno);
+            hxq_docs_rollback(c->docs);
+            free(line);
+            return 1;
+        }
+        if (has_id)
+            s = hxq_doc_put_json(c->docs, coll, id.p, (uint32_t)id.n, line + at, dl,
+                                 &err_at);
+        else
+            s = hxq_doc_insert_json(c->docs, coll, line + at, dl, NULL, &err_at);
+        free(id.p);
+        if (s != HXQ_OK) {
+            fprintf(c->err, "hxql: import: line %ld: %s\n", lineno, hxq_status_str(s));
+            hxq_docs_rollback(c->docs);
+            free(line);
+            return 1;
+        }
+        n++;
+    }
+    free(line);
+    if (r < 0) {
+        hxq_docs_rollback(c->docs);
+        return fail(c, "import", HXQ_E_NOMEM);
+    }
+    s = hxq_docs_commit(c->docs);
+    if (s != HXQ_OK) {
+        hxq_docs_rollback(c->docs);
+        return fail(c, "import", s);
+    }
+    fprintf(c->out, "imported %ld documents\n", n);
+    return 0;
+}
+
+/* The ids a query gives, in order, each as 4 bytes of length then the
+ * bytes, into *ids (malloc'd); *n of them. 0, or the exit status. */
+static int query_ids(cli *c, const char *coll, const char *text, bytes *ids,
+                     uint64_t *n)
+{
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    const void *id, *doc;
+    uint32_t idlen;
+    size_t len, cap = 0;
+    hxq_status s = hxq_query_parse(c->docs, text, strlen(text), &q, NULL, NULL);
+    ids->p = NULL;
+    ids->n = 0;
+    *n = 0;
+    if (s == HXQ_OK)
+        s = hxq_query_open(c->docs, coll, q, &cur);
+    if (s != HXQ_OK) {
+        hxq_query_free(q);
+        return fail(c, "check", s);
+    }
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        if (ids->n + 4 + idlen > cap) {
+            size_t nc = (cap ? cap * 2 : 256) + idlen + 4;
+            unsigned char *p = (unsigned char *)realloc(ids->p, nc);
+            if (!p) {
+                s = HXQ_E_NOMEM;
+                break;
+            }
+            ids->p = p;
+            cap = nc;
+        }
+        memcpy(ids->p + ids->n, &idlen, 4);
+        memcpy(ids->p + ids->n + 4, id, idlen);
+        ids->n += 4 + idlen;
+        (*n)++;
+    }
+    hxq_cursor_close(cur);
+    hxq_query_free(q);
+    if (s != HXQ_NOT_FOUND) {
+        free(ids->p);
+        ids->p = NULL;
+        return fail(c, "check", s);
+    }
+    return 0;
+}
+
+/* The index on path, built by a query ordered by it, gives the same
+ * documents in the same order as one ordered first by [0], which no
+ * document has (it is a map) and so no index serves: a scan, sorted. */
+static int check_index(cli *c, const char *coll, const char *path, uint64_t count)
+{
+    size_t pl = strlen(path);
+    char *a = (char *)malloc(pl + 16), *b = (char *)malloc(pl + 16);
+    bytes x, y;
+    uint64_t nx = 0, ny = 0;
+    int r = 1;
+    x.p = y.p = NULL;
+    if (!a || !b) {
+        r = fail(c, "check", HXQ_E_NOMEM);
+        goto done;
+    }
+    sprintf(a, "order by %s", path);
+    sprintf(b, "order by [0], %s", path);
+    if ((r = query_ids(c, coll, a, &x, &nx)) != 0 || (r = query_ids(c, coll, b, &y, &ny)) != 0)
+        goto done;
+    if (nx != count || ny != count || x.n != y.n || (x.n && memcmp(x.p, y.p, x.n) != 0)) {
+        fputs("hxql: check: collection ", c->err);
+        put_escaped(c->err, coll, strlen(coll));
+        fputs(", index ", c->err);
+        put_escaped(c->err, path, pl);
+        fprintf(c->err, ": %llu documents through it, %llu in a scan\n",
+                (unsigned long long)nx, (unsigned long long)ny);
+        r = 1;
+    }
+done:
+    free(a);
+    free(b);
+    free(x.p);
+    free(y.p);
+    return r;
+}
+
+/* Every collection: its documents read (and counted), its indexes built
+ * and checked against scans. */
+static int check_docs(cli *c)
+{
+    const char *name, *path;
+    uint64_t count, docs = 0;
+    uint32_t i, j, nix = 0;
+    hxq_status s = hxq_docs_open(c->db, &c->docs);
+    if (s != HXQ_OK)
+        return fail(c, "check: documents", s);
+    for (i = 0; (s = hxq_coll_at(c->docs, i, &name, &count)) == HXQ_OK; i++) {
+        hxq_cursor *cur = NULL;
+        const void *id, *doc;
+        uint32_t idlen;
+        size_t len;
+        uint64_t seen = 0;
+        s = hxq_doc_scan(c->docs, name, &cur);
+        if (s != HXQ_OK)
+            return fail(c, "check", s);
+        while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK)
+            seen++;
+        hxq_cursor_close(cur);
+        if (s != HXQ_NOT_FOUND || seen != count) {
+            fputs("hxql: check: collection ", c->err);
+            put_escaped(c->err, name, strlen(name));
+            if (s != HXQ_NOT_FOUND)
+                fprintf(c->err, ": %s\n", hxq_status_str(s));
+            else
+                fprintf(c->err, ": %llu documents, %llu read\n", (unsigned long long)count,
+                        (unsigned long long)seen);
+            return 1;
+        }
+        docs += count;
+        for (j = 0; hxq_index_at(c->docs, name, j, &path) == HXQ_OK; j++, nix++)
+            if (check_index(c, name, path, count) != 0)
+                return 1;
+    }
+    if (s != HXQ_NOT_FOUND)
+        return fail(c, "check", s);
+    if (i) /* (none: a database of keys alone) */
+        fprintf(c->out, "ok: %lu collections, %llu documents, %lu indexes\n",
+                (unsigned long)i, (unsigned long long)docs, (unsigned long)nix);
+    return 0;
+}
+#endif /* HXQ_ENABLE_DOCS */
+
 /* ---- the command line ------------------------------------------------------------ */
 
 typedef struct command
 {
     const char *name;
-    int min, max;     /* arguments */
-    int writes;       /* opens writable (and creates, for put and load) */
+    int min, max; /* arguments */
+    int writes;   /* opens writable (and creates, for 2) */
+    int docs;     /* attaches a docs handle (when built with documents) */
 } command;
 
 static const command commands[] = {
-    { "info", 0, 0, 0 },       { "check", 0, 0, 0 },       { "get", 1, 1, 0 },
-    { "put", 2, 2, 2 },        { "delete", 1, 1, 1 },      { "keys", 0, 1, 0 },
-    { "dump", 0, 0, 0 },       { "load", 0, 0, 2 },        { "compact", 0, 0, 1 },
-    { "checkpoint", 0, 0, 1 }, { "sync", 0, 0, 1 },        { "backup", 1, 1, 1 },
+    { "info", 0, 0, 0, 1 },        { "check", 0, 0, 0, 0 },     { "get", 1, 1, 0, 0 },
+    { "put", 2, 2, 2, 0 },         { "delete", 1, 1, 1, 0 },    { "keys", 0, 1, 0, 0 },
+    { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 0, 1, 1 },
+    { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
+#ifdef HXQ_ENABLE_DOCS
+    { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },
+    { "doc-put", 3, 3, 2, 1 },     { "doc-insert", 2, 2, 2, 1 }, { "doc-delete", 2, 2, 1, 1 },
+    { "index-create", 2, 2, 2, 1 }, { "index-drop", 2, 2, 1, 1 }, { "export", 1, 1, 0, 1 },
+    { "import", 1, 1, 2, 1 },
+#endif
 };
+
+static int is(const cli *c, const char *name)
+{
+    return strcmp(c->cmd, name) == 0;
+}
+
+static int run_command(cli *c, char **args, int nargs)
+{
+    hxq_status s;
+    if (is(c, "info"))
+        return cmd_info(c);
+    if (is(c, "check"))
+        return cmd_check(c);
+    if (is(c, "get"))
+        return cmd_get(c, args[0]);
+    if (is(c, "put"))
+        return cmd_put(c, args[0], args[1]);
+    if (is(c, "delete"))
+        return cmd_delete(c, args[0]);
+    if (is(c, "keys"))
+        return cmd_keys(c, nargs ? args[0] : NULL);
+    if (is(c, "dump"))
+        return each_key(c, NULL, dump_line);
+    if (is(c, "load"))
+        return cmd_load(c);
+    if (is(c, "compact"))
+        return cmd_compact(c);
+    if (is(c, "checkpoint"))
+        return (s = hxq_checkpoint(c->db)) == HXQ_OK ? 0 : fail(c, "checkpoint", s);
+    if (is(c, "sync"))
+        return (s = hxq_sync(c->db)) == HXQ_OK ? 0 : fail(c, "sync", s);
+    if (is(c, "backup"))
+        return cmd_backup(c, args[0]);
+#ifdef HXQ_ENABLE_DOCS
+    if (is(c, "collections"))
+        return list_collections(c, "");
+    if (is(c, "find") || is(c, "export"))
+        return cmd_find(c, args[0], nargs > 1 ? args[1] : NULL);
+    if (is(c, "doc-get"))
+        return cmd_doc_get(c, args[0], args[1]);
+    if (is(c, "doc-put"))
+        return cmd_doc_put(c, args[0], args[1], args[2]);
+    if (is(c, "doc-insert"))
+        return cmd_doc_insert(c, args[0], args[1]);
+    if (is(c, "doc-delete"))
+        return cmd_doc_delete(c, args[0], args[1]);
+    if (is(c, "index-create"))
+        return (s = hxq_index_create(c->docs, args[0], args[1])) == HXQ_OK
+                   ? 0
+                   : fail(c, "index-create", s);
+    if (is(c, "index-drop"))
+        return (s = hxq_index_drop(c->docs, args[0], args[1])) == HXQ_OK
+                   ? 0
+                   : fail(c, "index-drop", s);
+    if (is(c, "import"))
+        return cmd_import(c, args[0]);
+#endif
+    return usage(c, "unknown command");
+}
 
 int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
 {
@@ -718,7 +1459,14 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
             c.readonly = 1;
         else if (strcmp(argv[i], "--shared") == 0)
             c.shared = 1;
-        else if (strcmp(argv[i], "--help") == 0) {
+        else if (strcmp(argv[i], "--flash") == 0) {
+            uint64_t b;
+            if (i + 1 >= argc || parse_number(argv[i + 1], &b) != 0 || b == 0 ||
+                b > 0x40000000u)
+                return usage(&c, "--flash takes a block size in bytes");
+            c.img.block = (uint32_t)b;
+            i++;
+        } else if (strcmp(argv[i], "--help") == 0) {
             fputs(USAGE, out);
             return 0;
         } else
@@ -726,6 +1474,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
     }
     if (c.readonly && c.shared)
         return usage(&c, "--readonly or --shared, not both");
+    if (c.shared && c.img.block)
+        return usage(&c, "--shared is for files, not flash images");
     if (argc - i < 2)
         return usage(&c, NULL);
     c.path = argv[i];
@@ -741,40 +1491,27 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
         return usage(&c, "wrong number of arguments");
 
     flags = cmd->writes == 2 ? HXQ_OPEN_CREATE : cmd->writes ? 0 : HXQ_OPEN_READONLY;
-    if (strcmp(c.cmd, "check") == 0)
+    if (is(&c, "check"))
         flags |= HXQ_OPEN_CHECK_ALL;
-    s = open_db(&c, flags);
-    if (s != HXQ_OK)
-        return fail(&c, c.path, s);
-
-    if (strcmp(c.cmd, "info") == 0)
-        r = cmd_info(&c);
-    else if (strcmp(c.cmd, "check") == 0)
-        r = cmd_check(&c);
-    else if (strcmp(c.cmd, "get") == 0)
-        r = cmd_get(&c, args[0]);
-    else if (strcmp(c.cmd, "put") == 0)
-        r = cmd_put(&c, args[0], args[1]);
-    else if (strcmp(c.cmd, "delete") == 0)
-        r = cmd_delete(&c, args[0]);
-    else if (strcmp(c.cmd, "keys") == 0)
-        r = cmd_keys(&c, nargs ? args[0] : NULL);
-    else if (strcmp(c.cmd, "dump") == 0)
-        r = each_key(&c, NULL, dump_line);
-    else if (strcmp(c.cmd, "load") == 0)
-        r = cmd_load(&c);
-    else if (strcmp(c.cmd, "compact") == 0)
-        r = (s = hxq_compact(c.db)) == HXQ_OK ? 0 : fail(&c, "compact", s);
-    else if (strcmp(c.cmd, "checkpoint") == 0)
-        r = (s = hxq_checkpoint(c.db)) == HXQ_OK ? 0 : fail(&c, "checkpoint", s);
-    else if (strcmp(c.cmd, "sync") == 0)
-        r = (s = hxq_sync(c.db)) == HXQ_OK ? 0 : fail(&c, "sync", s);
-    else
-        r = cmd_backup(&c, args[0]);
-
+    r = open_db(&c, flags);
+    if (r)
+        return r;
+#ifdef HXQ_ENABLE_DOCS
+    if (cmd->docs && (s = hxq_docs_open(c.db, &c.docs)) != HXQ_OK)
+        r = fail(&c, "documents", s);
+#endif
+    if (!r)
+        r = run_command(&c, args, nargs);
+#ifdef HXQ_ENABLE_DOCS
+    s = hxq_docs_close(c.docs);
+    if (s != HXQ_OK && r == 0)
+        r = fail(&c, "close", s);
+#endif
     s = hxq_close(c.db);
     if (s != HXQ_OK && r == 0)
         r = fail(&c, "close", s);
+    if (c.img.f && fclose(c.img.f) != 0 && r == 0)
+        r = fail(&c, c.path, HXQ_E_IO);
     return r;
 }
 

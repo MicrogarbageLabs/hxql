@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is under way: milestone 25 is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -587,4 +587,39 @@ Decided (2026-12-21): Phase 8 is **`hxql`, a command-line tool** for looking int
     * `find` with queries matches the API;
     * `check` on documents and indexes;
     * a flash image written by the simulated flash, then read and compacted through the tool.
+
+    Done. Changes and findings:
+    * **A new public function**, `hxq_storage_flash_bank`, says which bank a flash storage is on and its generation. The tool keeps a copy of the storage it gave `hxq_open` and asks it, so `info` does not read headers itself.
+    * **Ids in JSON lines**: an 8-byte id below 2^53 (a number id, as `hxq_doc_insert` makes) is a JSON number. Any other id is text, or `"id64"` in base64. A text id never looks like a number, since it would start with byte 00, so every id goes out and comes back as the same bytes.
+    * **`import`**: a line without an id is inserted under the next number id. The collection is made even when the input is empty, inside the transaction, so a failed import leaves no collection either.
+    * **`check` on documents**:
+      * every collection's documents are read through a scan and counted against the collection's count;
+      * each index is checked with two runs of the same order: `order by P`, which the index serves (QUERY.md, rule 2), and `order by [0], P`, which no index can serve, since `[0]` is never in a document (a document is a map), so the second run is a scan, sorted;
+      * the two must give the same ids, in the same order, as many as the count;
+      * the documents line is printed only for a database that has collections.
+    * **Document handles**: the tool attaches one for `info`, `compact`, `checkpoint` and `backup` as well as the document commands. So compactions go through `hxq_docs_compact` / `hxq_docs_compact_to`, and checkpoints carry the collections.
+    * **`--flash BLOCK`**:
+      * the image is read and written with stdio, and a program only clears bits, as on NOR;
+      * `compact` uses `hxq_storage_flash_other`;
+      * an image whose size is not a whole number of blocks is refused, and so is `--shared` with `--flash`;
+      * the image is not created: an erased one (all `FF`) is an empty database.
+    * **JSON's limits**: export cannot keep byte strings (they come out as base64url text) or NaN and infinities (null). The README says so.
+
+    Tests:
+    * `tests/tool.c` (now 20; one POSIX-only):
+      * flash images: written on the simulated flash, read, written and compacted through the tool, then mounted again with keys, documents and the new bank; images that are not images;
+      * an erased image, then twelve compactions back and forth;
+      * a read-only image file under `--readonly`;
+      * every document command, with its errors and how ids print;
+      * export then import of 300 random documents under every kind of id, equal byte for byte, with number ids going on from the same place;
+      * the JSON forms import reads, and 19 bad lines, each leaving nothing behind;
+      * `find` against the API on eight queries, with an index;
+      * `check` finding a document whose CRC is right but whose CBOR is not in the subset.
+    * `tests/flash.c`: banks and generations through compactions, and the argument checks.
+    * `tests/nomem.c`: the new call in its flash script.
+
+    Mutation checks: 22 of 25 planted bugs caught, 3 of them after tests were added. The three that survive cannot be caught while the library is right:
+    * a program that overwrites instead of clearing bits (the library never programs a byte that is not erased);
+    * the index comparison;
+    * the document count comparison.
 

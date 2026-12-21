@@ -3,7 +3,9 @@
  * hxql_main on temporary files: each command's output and exit status,
  * usage errors, dump then load (binary bytes, escapes, all UTF-8 cases),
  * a load that fails half-way leaving nothing, check finding damage,
- * --shared beside a writer, backups.
+ * --shared beside a writer, backups; documents (export then import, find
+ * against the API, check on documents and indexes), and flash images
+ * written by the simulated flash.
  *
  * Public domain (CC0). No warranty.
  */
@@ -11,9 +13,12 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "hxq_internal.h" /* hxq__crc32c, to damage a record by hand */
 #include "../tools/hxql_tool.h"
+#include "flash_sim.h"
 #ifdef HXQ_ENABLE_DOCS
 #  include "hxq_doc.h"
+#  include "doc_gen.h"
 #endif
 
 #include <stdarg.h>
@@ -21,7 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static char out_buf[1 << 16], err_buf[1 << 14];
+static char out_buf[1 << 20], err_buf[1 << 14];
 
 static const char *path(const char *name)
 {
@@ -321,7 +326,7 @@ HXTEST(not_quite_utf8_goes_as_base64)
 
 #ifdef HXQ_ENABLE_DOCS
 /* Documents' keys (00...) are not plain keys: keys and dump leave them
- * out (export, in milestone 26, has them). */
+ * out (export has them). */
 HXTEST(documents_are_not_keys)
 {
     hxq_options o;
@@ -341,7 +346,8 @@ HXTEST(documents_are_not_keys)
     HXCHECK_EQ_INT(run(NULL, DB("dk.db"), "dump", NULL), 0);
     HXCHECK_EQ_STR(out_buf, "{\"k\": \"plain\", \"v\": \"1\"}\n");
     HXCHECK_EQ_INT(run(NULL, DB("dk.db"), "check", NULL), 0); /* checks them, though */
-    HXCHECK_EQ_STR(out_buf, "ok: 2 keys, 5 value bytes\n"); /* a1 61 6e 01, and "1" */
+    HXCHECK_EQ_STR(out_buf, "ok: 2 keys, 5 value bytes\n" /* a1 61 6e 01, and "1" */
+                            "ok: 1 collections, 1 documents, 0 indexes\n");
 }
 #endif
 
@@ -460,5 +466,590 @@ HXTEST(backup)
     HXCHECK_EQ_INT(run(NULL, DB("src.db"), "backup", DB("copy.db"), NULL), 1); /* not empty */
     HXCHECK(strstr(err_buf, "not empty") != NULL);
 }
+
+/* ---- flash images -------------------------------------------------------------------- */
+
+static void sim_to_file(const flash_sim *f, const char *p)
+{
+    FILE *fp = fopen(p, "wb");
+    HXREQUIRE(fp != NULL);
+    HXREQUIRE(fwrite(f->mem, 1, (size_t)f->block_size * f->block_count, fp) ==
+              (size_t)f->block_size * f->block_count);
+    fclose(fp);
+}
+
+static void file_to_sim(const char *p, flash_sim *f)
+{
+    FILE *fp = fopen(p, "rb");
+    HXREQUIRE(fp != NULL);
+    HXREQUIRE(fread(f->mem, 1, (size_t)f->block_size * f->block_count, fp) ==
+              (size_t)f->block_size * f->block_count);
+    HXREQUIRE(fgetc(fp) == EOF);
+    fclose(fp);
+}
+
+static hxq_status open_sim(flash_sim *f, hxq_storage *st, hxq_db **db)
+{
+    hxq_options o;
+    hxq_flash ops = flash_ops(f);
+    hxq_status s = hxq_storage_flash(&ops, NULL, st);
+    if (s != HXQ_OK)
+        return s;
+    hxq_options_init(&o);
+    o.storage = st;
+    o.flags = HXQ_OPEN_CREATE;
+    s = hxq_open(NULL, &o, db);
+    if (s != HXQ_OK)
+        st->close(st->ctx);
+    return s;
+}
+
+/* A database written on the simulated flash, its image read, written and
+ * compacted (into the other bank) through the tool, then mounted again. */
+HXTEST(flash_image)
+{
+    flash_sim f;
+    hxq_storage st;
+    hxq_db *db = NULL;
+    char k[16], v[16], img[1100];
+    uint32_t i, bank = 9, generation = 0, n;
+    snprintf(img, sizeof img, "%s", path("flash.img"));
+    flash_init(&f, 512, 64);
+    HXREQUIRE_EQ_INT(open_sim(&f, &st, &db), HXQ_OK);
+    for (i = 0; i < 50; i++) {
+        sprintf(k, "k%u", (unsigned)i);
+        sprintf(v, "v%u", (unsigned)i);
+        HXREQUIRE_EQ_INT(hxq_put(db, k, (uint32_t)strlen(k), v, (uint32_t)strlen(v)), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_delete(db, "k3", 2), HXQ_OK);
+#ifdef HXQ_ENABLE_DOCS
+    {
+        hxq_docs *d = NULL;
+        HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+        for (i = 0; i < 5; i++)
+            HXREQUIRE_EQ_INT(hxq_doc_insert_json(d, "c", "{\"a\":1}", 7, NULL, NULL), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "a"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    }
+#endif
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    sim_to_file(&f, img);
+
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "flash bank 0 generation 1\n") != NULL);
+#ifdef HXQ_ENABLE_DOCS
+    HXCHECK(strstr(out_buf, "collection c 5\n  index a\n") != NULL);
+#endif
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "get", "k7", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "v7\n");
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "get", "k3", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "put", "new", "x", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "ok: ") == out_buf);
+    HXCHECK_EQ_INT(run(NULL, "--readonly", "--flash", "512", img, "put", "no", "x", NULL), 1);
+    HXCHECK(strstr(err_buf, "read-only") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "flash bank 1 generation 2\n") != NULL);
+    HXCHECK(strstr(out_buf, "checkpoint at ") != NULL); /* a compaction's */
+
+    file_to_sim(img, &f); /* mounted again: the second bank, everything in it */
+    HXREQUIRE_EQ_INT(open_sim(&f, &st, &db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_storage_flash_bank(&st, &bank, &generation), HXQ_OK);
+    HXCHECK_EQ_UINT(bank, 1);
+    HXCHECK_EQ_UINT(generation, 2);
+    for (i = 0; i < 50; i++) {
+        char got[16];
+        sprintf(k, "k%u", (unsigned)i);
+        sprintf(v, "v%u", (unsigned)i);
+        n = 0;
+        if (i == 3) {
+            HXCHECK_EQ_INT(hxq_get(db, k, 2, got, sizeof got, &n), HXQ_NOT_FOUND);
+            continue;
+        }
+        HXCHECK_EQ_INT(hxq_get(db, k, (uint32_t)strlen(k), got, sizeof got, &n), HXQ_OK);
+        HXCHECK(n == strlen(v) && memcmp(got, v, n) == 0);
+    }
+    HXCHECK_EQ_INT(hxq_get(db, "new", 3, v, sizeof v, &n), HXQ_OK);
+#ifdef HXQ_ENABLE_DOCS
+    {
+        hxq_docs *d = NULL;
+        uint64_t count = 0;
+        const char *ip = NULL;
+        HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_coll_info(d, "c", &count), HXQ_OK);
+        HXCHECK_EQ_UINT(count, 5);
+        HXCHECK_EQ_INT(hxq_index_at(d, "c", 0, &ip), HXQ_OK);
+        hxq_docs_close(d);
+    }
+    HXCHECK_EQ_UINT(hxq_count(db), 49 + 1 + 5 + 1); /* and the collection's metadata */
+#else
+    HXCHECK_EQ_UINT(hxq_count(db), 49 + 1);
+#endif
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_INT(f.violations, 0);
+    flash_free(&f);
+
+    /* images that are not */
+    HXCHECK_EQ_INT(run(NULL, "--flash", "500", img, "info", NULL), 1);
+    HXCHECK(strstr(err_buf, "whole number") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "8192", img, "info", NULL), 1); /* 4 blocks */
+    HXCHECK(strstr(err_buf, "invalid") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", DB("no.img"), "info", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "0", img, "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "5x", img, "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--flash", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--shared", "--flash", "512", img, "info", NULL), 2);
+}
+
+/* An erased image is an empty database: the tool makes one in it. Then
+ * compactions back and forth, each erasing blocks written before. */
+HXTEST(flash_image_from_erased)
+{
+    flash_sim f;
+    hxq_storage st;
+    hxq_db *db = NULL;
+    char img[1100], got[8], want[16], gline[64];
+    uint32_t n = 0, round;
+    snprintf(img, sizeof img, "%s", path("erased.img"));
+    flash_init(&f, 256, 16);
+    sim_to_file(&f, img);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "256", img, "put", "a", "1", NULL), 0);
+    for (round = 0; round < 12; round++) {
+        char k[8], v[8];
+        sprintf(k, "r%u", (unsigned)round);
+        sprintf(v, "%u", (unsigned)round);
+        HXCHECK_EQ_INT(run(NULL, "--flash", "256", img, "put", k, v, NULL), 0);
+        HXCHECK_EQ_INT(run(NULL, "--flash", "256", img, "put", "a", v, NULL), 0);
+        HXCHECK_EQ_INT(run(NULL, "--flash", "256", img, "compact", NULL), 0);
+        HXCHECK_EQ_INT(run(NULL, "--flash", "256", img, "dump", NULL), 0);
+        HXCHECK(strstr(out_buf, "{\"k\": \"r0\", \"v\": \"0\"}\n") != NULL);
+    }
+    HXCHECK_EQ_INT(run(NULL, "--flash", "256", img, "info", NULL), 0);
+    sprintf(gline, "flash bank %u generation %u\n", 12u % 2, 13u);
+    HXCHECK(strstr(out_buf, gline) != NULL);
+    file_to_sim(img, &f);
+    HXREQUIRE_EQ_INT(open_sim(&f, &st, &db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_get(db, "a", 1, got, sizeof got, &n), HXQ_OK);
+    sprintf(want, "%u", 11u);
+    HXCHECK(n == strlen(want) && memcmp(got, want, n) == 0);
+    HXCHECK_EQ_UINT(hxq_count(db), 13);
+    hxq_close(db);
+    flash_free(&f);
+}
+
+#ifndef _WIN32
+#  include <sys/stat.h>
+/* --readonly reads an image it may not write. */
+HXTEST(flash_image_read_only_file)
+{
+    flash_sim f;
+    char img[1100];
+    snprintf(img, sizeof img, "%s", path("ro.img"));
+    remove(img);
+    flash_init(&f, 256, 16);
+    sim_to_file(&f, img);
+    flash_free(&f);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "256", img, "put", "a", "1", NULL), 0);
+    HXREQUIRE(chmod(img, 0444) == 0);
+    HXCHECK_EQ_INT(run(NULL, "--readonly", "--flash", "256", img, "get", "a", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "1\n");
+    HXCHECK_EQ_INT(run(NULL, "--flash", "256", img, "put", "b", "2", NULL), 1);
+    chmod(img, 0644);
+}
+#endif
+
+#ifdef HXQ_ENABLE_DOCS
+/* ---- documents ------------------------------------------------------------------------ */
+
+HXTEST(document_commands)
+{
+    fresh("dc.db");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-insert", "people", "{\"name\":\"Ann\",\"age\":31}", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "1\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-insert", "people", "{\"name\":\"Bo\",\"age\":25}", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "2\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-put", "people", "anna", "{\"name\":\"Anna\",\"age\":40}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-put", "people", "x:00ff", "{\"age\":7}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-put", "people", "#77", "{\"age\":1}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "#1", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"age\":31,\"name\":\"Ann\"}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "anna", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"age\":40,\"name\":\"Anna\"}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "x:00FF", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"age\":7}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "x:000000000000004d", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"age\":1}\n"); /* #77 */
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "#9", NULL), 1);
+    HXCHECK(strstr(err_buf, "not found") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "nobody", "#1", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "#", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "#1x", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "#-1", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "#18446744073709551616", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-get", "people", "#18446744073709551615", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-delete", "people", "x:0", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-put", "people", "x:zz", "{}", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-put", "people", "b", "{\"a\": tru}", NULL), 1);
+    HXCHECK(strstr(err_buf, "at byte 6 of the JSON") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-insert", "people", "[1]", NULL), 1);
+    HXCHECK(strstr(err_buf, "invalid") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-put", "people", "a", NULL), 2);
+
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "index-create", "people", "age", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "index-create", "people", "a..b", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "index-create", "tags", "t[0]", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "people 5\n  index age\ntags 0\n  index t[0]\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "\ncollection people 5\n  index age\ncollection tags 0\n  index t[0]\n") != NULL);
+
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "find", "people", "age >= 31 order by age desc", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": \"anna\", \"doc\": {\"age\":40,\"name\":\"Anna\"}}\n"
+                            "{\"id\": 1, \"doc\": {\"age\":31,\"name\":\"Ann\"}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "find", "people", "age < 10 order by age", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 77, \"doc\": {\"age\":1}}\n"
+                            "{\"id64\": \"AP8=\", \"doc\": {\"age\":7}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "find", "people", "age >", NULL), 1);
+    HXCHECK(strstr(err_buf, "at byte 5") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "find", "people", "age = ?", NULL), 1); /* unbound */
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "find", "nobody", NULL), 1);
+    HXCHECK(strstr(err_buf, "not found") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "find", "tags", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "");
+
+    HXCHECK_EQ_INT(run(NULL, "--readonly", DB("dc.db"), "doc-delete", "people", "#2", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-delete", "people", "#2", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "doc-delete", "people", "#2", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "index-drop", "people", "age", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "index-drop", "people", "age", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "people 4\ntags 0\n  index t[0]\n");
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "\nok: 2 collections, 4 documents, 1 indexes\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "compact", NULL), 0); /* through the docs handle */
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "checkpoint at ") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("dc.db"), "export", "people", NULL), 0);
+    HXCHECK(strstr(out_buf, "{\"id\": \"anna\", \"doc\": {\"age\":40,\"name\":\"Anna\"}}\n") != NULL);
+
+    /* how ids print: numbers below 2^53 only; 8 bytes of text stay text */
+    fresh("ids.db");
+    HXCHECK_EQ_INT(run(NULL, DB("ids.db"), "doc-put", "c", "abcdefgh", "{}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ids.db"), "doc-put", "c", "#9007199254740991", "{\"n\":1}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ids.db"), "doc-put", "c", "#9007199254740992", "{\"n\":2}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ids.db"), "doc-put", "c", "#0", "{\"n\":3}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ids.db"), "find", "c", "order by n", NULL), 0);
+    HXCHECK_EQ_STR(out_buf,
+                   "{\"id\": \"abcdefgh\", \"doc\": {}}\n"
+                   "{\"id\": 9007199254740991, \"doc\": {\"n\":1}}\n"
+                   "{\"id\": \"\\u0000 \\u0000\\u0000\\u0000\\u0000\\u0000\\u0000\", \"doc\": {\"n\":2}}\n"
+                   "{\"id\": 0, \"doc\": {\"n\":3}}\n");
+}
+
+/* Random documents (JSON keeps everything in them: no byte strings or
+ * NaN) under every kind of id: exported, imported into a new database,
+ * equal through the API, byte for byte. */
+HXTEST(export_then_import, .timeout_ms = 60000)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    static char exported[1 << 20];
+    uint32_t i, seed = 99;
+    uint64_t c1 = 0, c2 = 0, next1 = 0, next2 = 0;
+    fresh("e1.db");
+    fresh("e2.db");
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE;
+    HXREQUIRE_EQ_INT(hxq_open(path("e1.db"), &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    for (i = 0; i < 300; i++) {
+        gen gd;
+        uint8_t id[12];
+        uint32_t idlen = 0, j, kind = gen_rnd(&seed) % 6;
+        memset(&gd, 0, sizeof gd);
+        gen_doc(&gd, i * 7 + 1, i + 5, 0);
+        switch (kind) {
+        case 0: /* a number id */
+            HXREQUIRE_EQ_INT(hxq_doc_insert(d, "c", gd.out, gd.n, NULL), HXQ_OK);
+            break;
+        case 1: /* text */
+            idlen = (uint32_t)sprintf((char *)id, "t\"%u\\", (unsigned)i);
+            break;
+        case 2: /* bytes */
+            idlen = 1 + gen_rnd(&seed) % 11;
+            for (j = 0; j < idlen; j++)
+                id[j] = (uint8_t)gen_rnd(&seed);
+            break;
+        case 3: /* 8 bytes, 00 then bytes: a number below 2^53, or not */
+        case 4:
+            idlen = 8;
+            for (j = 0; j < 8; j++)
+                id[j] = (uint8_t)gen_rnd(&seed);
+            id[0] = 0;
+            id[1] = (uint8_t)(kind == 3 ? id[1] % 0x20 : 0x1F + id[1] % 0xE0);
+            break;
+        default: /* past 2^53, as a number id may be */
+            hxq_doc_id(((uint64_t)1 << 53) + i, id);
+            idlen = 8;
+            break;
+        }
+        if (idlen)
+            HXREQUIRE_EQ_INT(hxq_doc_put(d, "c", id, idlen, gd.out, gd.n), HXQ_OK);
+        free(gd.out);
+    }
+    HXREQUIRE_EQ_INT(hxq_doc_put_json(d, "other", "x", 1, "{\"a\":1}", 7, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_coll_info(d, "c", &c1), HXQ_OK);
+    hxq_docs_close(d);
+    hxq_close(db);
+
+    HXREQUIRE_EQ_INT(run(NULL, DB("e1.db"), "export", "c", NULL), 0);
+    HXREQUIRE(strlen(out_buf) < sizeof exported - 1);
+    strcpy(exported, out_buf);
+    HXCHECK(strstr(exported, "\"other\"") == NULL);
+    HXCHECK(strstr(exported, "{\"id64\": ") != NULL);
+    HXCHECK_EQ_INT(run(exported, DB("e2.db"), "import", "c", NULL), 0);
+    {
+        char want[64];
+        sprintf(want, "imported %llu documents\n", (unsigned long long)c1);
+        HXCHECK_EQ_STR(out_buf, want);
+    }
+
+    { /* the same documents, the same bytes */
+        hxq_db *a = NULL, *b = NULL;
+        hxq_docs *da = NULL, *dbb = NULL;
+        hxq_cursor *cur = NULL;
+        const void *id, *doc;
+        uint32_t idlen;
+        size_t len;
+        uint64_t seen = 0;
+        o.flags = HXQ_OPEN_READONLY;
+        HXREQUIRE_EQ_INT(hxq_open(path("e1.db"), &o, &a), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_open(path("e2.db"), &o, &b), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(a, &da), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(b, &dbb), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_coll_info(dbb, "c", &c2), HXQ_OK);
+        HXCHECK_EQ_UINT(c2, c1);
+        HXCHECK_EQ_INT(hxq_coll_info(dbb, "other", &c2), HXQ_NOT_FOUND);
+        HXREQUIRE_EQ_INT(hxq_doc_scan(da, "c", &cur), HXQ_OK);
+        while (hxq_cursor_next(cur, &id, &idlen, &doc, &len) == HXQ_OK) {
+            void *got = NULL;
+            size_t gl = 0;
+            HXCHECK_EQ_INT(hxq_doc_get(dbb, "c", id, idlen, &got, &gl), HXQ_OK);
+            HXCHECK(gl == len && got && memcmp(got, doc, len) == 0);
+            hxq_doc_free(dbb, got);
+            seen++;
+        }
+        hxq_cursor_close(cur);
+        HXCHECK_EQ_UINT(seen, c1);
+        hxq_docs_close(da);
+        hxq_docs_close(dbb);
+        hxq_close(a);
+        hxq_close(b);
+    }
+    /* a number id goes on from the same place */
+    HXCHECK_EQ_INT(run(NULL, DB("e1.db"), "doc-insert", "c", "{}", NULL), 0);
+    next1 = strtoull(out_buf, NULL, 10);
+    HXCHECK_EQ_INT(run(NULL, DB("e2.db"), "doc-insert", "c", "{}", NULL), 0);
+    next2 = strtoull(out_buf, NULL, 10);
+    HXCHECK_EQ_UINT(next1, next2);
+    HXCHECK(next1 > ((uint64_t)1 << 53));
+}
+
+HXTEST(import_reads_json)
+{
+    fresh("ij.db");
+    HXCHECK_EQ_INT(run("{\"doc\": {\"n\": [1, {\"x\": \"}]\"}]}, \"id\": 5}\n"
+                       "\r\n"
+                       "{ \"id64\" : \"AP8=\" , \"doc\":{}}\r\n"
+                       "{\"doc\": {\"auto\": true}}\n"
+                       "{\"id\": \"t\\u00e9\", \"doc\": {}}\n",
+                       DB("ij.db"), "import", "c", NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "imported 4 documents\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ij.db"), "doc-get", "c", "#5", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"n\":[1,{\"x\":\"}]\"}]}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ij.db"), "doc-get", "c", "x:00ff", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ij.db"), "doc-get", "c", "#6", NULL), 0); /* inserted */
+    HXCHECK_EQ_STR(out_buf, "{\"auto\":true}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ij.db"), "doc-get", "c", "x:74c3a9", NULL), 0);
+    HXCHECK_EQ_INT(run("", DB("ij.db"), "import", "empty", NULL), 0); /* it makes the collection */
+    HXCHECK_EQ_INT(run(NULL, DB("ij.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "c 4\nempty 0\n");
+}
+
+/* A bad line anywhere: nothing of the import stays. */
+HXTEST(an_import_that_fails_leaves_nothing)
+{
+    static const char *const bad[] = {
+        "{\"id\": 1}",                              /* no document */
+        "{\"id\": 1, \"id\": 2, \"doc\": {}}",      /* an id twice */
+        "{\"id\": 1, \"id64\": \"AA==\", \"doc\": {}}",
+        "{\"id\": 1, \"doc\": {}, \"doc\": {}}",
+        "{\"id\": 1, \"doc\": [1]}",                /* not an object */
+        "{\"id\": 1, \"doc\": 1}",
+        "{\"id\": 1, \"doc\": {\"a\":}}",           /* not JSON */
+        "{\"id\": 1, \"doc\": {\"a\":1]}",
+        "{\"id\": 1, \"doc\": {\"a\":\"1}}",
+        "{\"id\": 1, \"doc\": {\"a\":1}",
+        "{\"id\": 1, \"doc\": {}} junk",
+        "{\"id\": 1, \"doc\": {}, \"x\": 1}",
+        "{\"id\": -1, \"doc\": {}}",
+        "{\"id\": 1.5, \"doc\": {}}",
+        "{\"id\": 18446744073709551616, \"doc\": {}}",
+        "{\"id64\": \"A\", \"doc\": {}}",
+        "{\"id\": \"\", \"doc\": {}}",             /* an empty id: the put fails */
+        "{\"id\": \"q\", \"doc\": {\"a\": 1, \"a\": 2}}",
+        "[]",
+    };
+    size_t i;
+    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        char input[512];
+        fresh("if.db");
+        HXREQUIRE_EQ_INT(run(NULL, DB("if.db"), "doc-put", "c", "keep", "{}", NULL), 0);
+        snprintf(input, sizeof input, "{\"id\": \"a\", \"doc\": {}}\n%s\n{\"id\": \"b\", \"doc\": {}}\n",
+                 bad[i]);
+        HXCHECK_EQ_INT(run(input, DB("if.db"), "import", "c", NULL), 1);
+        HXCHECK(strstr(err_buf, "line 2") != NULL);
+        if (i < 3) /* not the form, before any document is stored */
+            HXCHECK(strstr(err_buf, "not {") != NULL);
+        HXCHECK_EQ_INT(run(NULL, DB("if.db"), "export", "c", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "{\"id\": \"keep\", \"doc\": {}}\n");
+        HXCHECK_EQ_INT(run(input, DB("if.db"), "import", "new", NULL), 1);
+        HXCHECK_EQ_INT(run(NULL, DB("if.db"), "collections", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "c 1\n"); /* not even the collection */
+    }
+}
+
+/* What find prints is what the API's query gives, in its order. */
+HXTEST(find_matches_the_api)
+{
+    static const char *const queries[] = {
+        NULL,
+        "n < 30",
+        "g = 3 order by n desc",
+        "s >= \"t5\" order by s, n limit 7 offset 2",
+        "g in [1, 2] and n > 50 order by g desc, n",
+        "g = 4 or s = \"t1\"",
+        "n >= 90 and g != 2",
+        "order by g limit 3",
+    };
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    static char want[1 << 16];
+    size_t qi;
+    uint32_t i;
+    fresh("fq.db");
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE;
+    HXREQUIRE_EQ_INT(hxq_open(path("fq.db"), &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "g"), HXQ_OK);
+    for (i = 0; i < 100; i++) {
+        char id[16], json[96];
+        int jl;
+        sprintf(id, "d%u", (unsigned)i);
+        jl = sprintf(json, "{\"n\": %u, \"g\": %u, \"s\": \"t%u\"}", (unsigned)i,
+                     (unsigned)(i * 5 % 7), (unsigned)(i % 13));
+        HXREQUIRE_EQ_INT(hxq_doc_put_json(d, "c", id, (uint32_t)strlen(id), json, (size_t)jl, NULL),
+                         HXQ_OK);
+    }
+    hxq_docs_close(d);
+    hxq_close(db);
+    for (qi = 0; qi < sizeof queries / sizeof queries[0]; qi++) {
+        hxq_query *q = NULL;
+        hxq_cursor *cur = NULL;
+        const void *id, *doc;
+        uint32_t idlen;
+        size_t len, at = 0;
+        int lines = 0;
+        o.flags = HXQ_OPEN_READONLY;
+        HXREQUIRE_EQ_INT(hxq_open(path("fq.db"), &o, &db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+        if (queries[qi])
+            HXREQUIRE_EQ_INT(hxq_query_parse(d, queries[qi], strlen(queries[qi]), &q, NULL, NULL),
+                             HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "c", q, &cur), HXQ_OK);
+        want[0] = 0;
+        while (hxq_cursor_next(cur, &id, &idlen, &doc, &len) == HXQ_OK) {
+            char *json = NULL;
+            size_t jl = 0;
+            HXREQUIRE_EQ_INT(hxq_doc_get_json(d, "c", id, idlen, &json, &jl), HXQ_OK);
+            at += (size_t)sprintf(want + at, "{\"id\": \"%.*s\", \"doc\": %s}\n", (int)idlen,
+                                  (const char *)id, json);
+            hxq_doc_free(d, json);
+            lines++;
+        }
+        hxq_cursor_close(cur);
+        hxq_query_free(q);
+        hxq_docs_close(d);
+        hxq_close(db);
+        HXCHECK(lines > 0);
+        if (queries[qi])
+            HXCHECK_EQ_INT(run(NULL, DB("fq.db"), "find", "c", queries[qi], NULL), 0);
+        else
+            HXCHECK_EQ_INT(run(NULL, DB("fq.db"), "find", "c", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, want);
+    }
+}
+
+/* The record holding `mark` in the file: a byte of its value changed and
+ * its CRC made right again, so only reading the document finds it. */
+static void damage_document(const char *file, const char *mark, unsigned char to)
+{
+    static unsigned char img[1 << 16];
+    FILE *f = fopen(file, "r+b");
+    size_t n, at, rec = 32, ml = strlen(mark);
+    HXREQUIRE(f != NULL);
+    n = fread(img, 1, sizeof img, f);
+    HXREQUIRE(n < sizeof img);
+    for (at = 0; at + ml <= n && memcmp(img + at, mark, ml) != 0; at++)
+        ;
+    HXREQUIRE(at + ml <= n);
+    for (;;) { /* the record it is in */
+        size_t size = 20 + hxq__get_u16(img + rec + 2) + hxq__get_u32(img + rec + 4);
+        if (at < rec + size)
+            break;
+        rec += size;
+        HXREQUIRE(rec + 20 <= n);
+    }
+    img[at - 1] = to; /* the text's head */
+    {
+        size_t kv = hxq__get_u16(img + rec + 2) + (size_t)hxq__get_u32(img + rec + 4);
+        uint32_t crc = hxq__crc32c(0, img + rec, 16);
+        crc = hxq__crc32c(crc, img + rec + 20, kv);
+        hxq__put_u32(img + rec + 16, crc);
+    }
+    rewind(f);
+    HXREQUIRE(fwrite(img, 1, n, f) == n);
+    fclose(f);
+}
+
+HXTEST(check_documents)
+{
+    fresh("cdoc.db");
+    HXREQUIRE_EQ_INT(run("{\"id\": 1, \"doc\": {\"a\": 3, \"b\": \"zzmark\"}}\n"
+                         "{\"id\": 2, \"doc\": {\"a\": 1, \"b\": [2]}}\n"
+                         "{\"id\": 3, \"doc\": {\"b\": null}}\n"
+                         "{\"id\": 4, \"doc\": {\"a\": \"x\", \"b\": 1.5}}\n",
+                         DB("cdoc.db"), "import", "p", NULL),
+                     0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("cdoc.db"), "index-create", "p", "a", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("cdoc.db"), "index-create", "p", "b[0]", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("cdoc.db"), "doc-put", "q", "k", "{}", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("cdoc.db"), "put", "plain", "1", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("cdoc.db"), "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "\nok: 2 collections, 5 documents, 2 indexes\n") != NULL);
+    /* a document that is no longer CBOR in hxql's subset (an indefinite
+     * length), in a record whose CRC is right */
+    damage_document(path("cdoc.db"), "zzmark", 0x7F);
+    HXCHECK_EQ_INT(run(NULL, DB("cdoc.db"), "keys", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("cdoc.db"), "check", NULL), 1);
+    HXCHECK(strstr(out_buf, "ok: ") == out_buf); /* every record is whole */
+    HXCHECK(strstr(err_buf, "corrupt") != NULL);
+}
+#endif /* HXQ_ENABLE_DOCS */
 
 HXTESTS_MAIN()

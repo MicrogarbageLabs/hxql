@@ -6,8 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** seven phases are done, and the eighth (a command-line tool) has
-begun.
+**Status:** eight phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -30,6 +29,8 @@ begun.
 7. **Flash storage**: `hxq_storage_flash` keeps the log on raw NOR-style
    flash (`hxq_flash`: read, program, erase), in two banks that compaction
    alternates between, spreading wear.
+8. **The command-line tool** `hxql`, for keys, documents and flash images
+   (below).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -138,6 +139,9 @@ if (hxq_storage_flash_other(&st, &next) == HXQ_OK) {
 }
 ```
 
+`hxq_storage_flash_bank` says which bank a flash storage is on, and its
+generation.
+
 ## The command-line tool
 
 `make tool` builds `build/hxql`, which works on a database from the shell:
@@ -154,8 +158,35 @@ hxql my.db backup copy.db            # a compacted copy
 hxql --shared my.db keys             # beside a running writer
 ```
 
-Keys and values are text, or `x:` and hex digits. `hxql --help` lists the
-rest.
+Built with documents (the default), it works on them too:
+
+```sh
+hxql my.db doc-insert people '{"name": "Ann", "age": 31}'   # prints the new id
+hxql my.db doc-put people ann '{"name": "Ann", "age": 31}'
+hxql my.db doc-get people '#1'       # #N: a number id
+hxql my.db index-create people age
+hxql my.db find people 'age >= 30 order by age desc limit 10'
+hxql my.db collections               # names, counts, indexes
+hxql my.db export people > people.jsonl   # {"id": ..., "doc": {...}} lines
+hxql other.db import people < people.jsonl
+```
+
+`check` then also reads every document, and builds every index and
+checks it against a scan. JSON cannot hold everything a document can:
+byte strings come out of `export` as base64url text, and NaN and
+infinities as null.
+
+With `--flash BLOCK`, the database is a raw flash image, read out of a
+device: a file of erase blocks of `BLOCK` bytes. `info` names its current
+bank and generation, and `compact` writes the other bank:
+
+```sh
+hxql --flash 4096 dump.bin info
+hxql --flash 4096 dump.bin compact
+```
+
+Keys and values are text, or `x:` and hex digits; document ids the same,
+or `#N`. `hxql --help` lists the rest.
 
 ## Using it
 
