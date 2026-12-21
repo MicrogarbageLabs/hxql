@@ -217,6 +217,7 @@ typedef struct hxq__collection
     uint64_t count;   /* documents */
     uint64_t next_id; /* for hxq_doc_insert; 0: none left */
     int has_meta;     /* hxq_coll_create wrote its 00 'm' key */
+    int touched;      /* written in the open transaction */
     hxq__cindex *ix;  /* declared indexes: NULL, or room for HXQ_MAX_INDEXES */
     uint32_t nix, cix;
 } hxq__collection;
@@ -235,6 +236,9 @@ struct hxq_docs
     uint32_t queries; /* hxq_query_new'd and not freed */
     hxq_buf old;      /* the document a write replaces (index upkeep) */
     uint8_t *ikeys;   /* 2 * HXQ_MAX_INDEXES keys: old and new, per index */
+    int txn;          /* a transaction is open */
+    hxq__collection *saved; /* the collections as they were at its begin */
+    uint32_t nsaved;
 };
 
 /* Free every index of collection c (declared and built). */

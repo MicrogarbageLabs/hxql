@@ -265,6 +265,15 @@ hxq_status hxq__compact_to_raw(hxq_db *db, const hxq_storage *dst);
  * hxq_close and hxq_compact are HXQ_E_BUSY. */
 hxq_status hxq__db_attach(hxq_db *db, int delta);
 hxq_mem *hxq__db_mem(hxq_db *db);
+/* How many docs handles are attached. */
+uint32_t hxq__db_attached(const hxq_db *db);
+
+/* A transaction of the documents layer: begun while a docs handle is
+ * attached, and ended only through these (hxq_commit and hxq_rollback
+ * are HXQ_E_BUSY for it, as they are for the layer on a plain one). */
+hxq_status hxq__begin_raw(hxq_db *db);
+hxq_status hxq__commit_raw(hxq_db *db);
+hxq_status hxq__rollback_raw(hxq_db *db);
 void hxq__db_limits(const hxq_db *db, uint32_t *max_key, uint32_t *max_value);
 
 /* Where key's live record starts (HXQ_NOT_FOUND if it has none). */

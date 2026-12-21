@@ -213,6 +213,180 @@ static void saw_id(collection *c, const uint8_t *id, uint32_t idlen)
         c->next_id = v == UINT64_MAX ? 0 : v + 1;
 }
 
+/* ---- transactions: the collections as they were ------------------------------------- */
+
+/*
+ * A transaction's writes change the collections at once, as any write
+ * does. At its begin the collections are copied (names, counts, next ids,
+ * declared indexes, but no built index); a rollback puts the copy back,
+ * with the built indexes of the collections the transaction did not touch
+ * moved over (their records did not move). The others are built again
+ * when next wanted. So a rollback needs no memory.
+ */
+
+static void colls_free(hxq_docs *d, collection *c, uint32_t n, uint32_t cap)
+{
+    uint32_t i;
+    for (i = 0; i < n; i++) {
+        hxq__docs_ix_free(d, &c[i]);
+        hxq__free(d->mem, c[i].name, (size_t)c[i].len + 1);
+    }
+    hxq__free(d->mem, c, (size_t)cap * sizeof *c);
+}
+
+static void saved_free(hxq_docs *d)
+{
+    colls_free(d, d->saved, d->nsaved, d->nsaved);
+    d->saved = NULL;
+    d->nsaved = 0;
+}
+
+/* A copy of collection c into *o (zeroed by the caller), its indexes
+ * declared but not built. */
+static hxq_status coll_copy(hxq_docs *d, const collection *c, collection *o)
+{
+    uint32_t i;
+    o->name = (char *)hxq__alloc(d->mem, (size_t)c->len + 1);
+    if (!o->name)
+        return HXQ_E_NOMEM;
+    memcpy(o->name, c->name, (size_t)c->len + 1);
+    o->len = c->len;
+    o->count = c->count;
+    o->next_id = c->next_id;
+    o->has_meta = c->has_meta;
+    if (!c->ix)
+        return HXQ_OK;
+    o->ix = (hxq__cindex *)hxq__alloc(d->mem, (size_t)c->cix * sizeof *o->ix);
+    if (!o->ix)
+        return HXQ_E_NOMEM;
+    o->cix = c->cix;
+    for (i = 0; i < c->nix; i++) {
+        hxq__cindex *x = &o->ix[i];
+        hxq_status s;
+        x->tlen = c->ix[i].tlen;
+        x->ix = NULL;
+        x->path = NULL;
+        x->text = (char *)hxq__alloc(d->mem, x->tlen + 1);
+        if (!x->text)
+            return HXQ_E_NOMEM;
+        memcpy(x->text, c->ix[i].text, x->tlen + 1);
+        o->nix = i + 1; /* so that hxq__docs_ix_free frees it */
+        s = hxq__path_parse(d->mem, x->text, x->tlen, &x->path, NULL);
+        if (s != HXQ_OK)
+            return s; /* it parsed when it was declared: only NOMEM */
+    }
+    return HXQ_OK;
+}
+
+static hxq_status saved_take(hxq_docs *d)
+{
+    uint32_t i;
+    d->saved = NULL;
+    d->nsaved = 0;
+    if (d->n == 0)
+        return HXQ_OK;
+    d->saved = (collection *)hxq__alloc_array(d->mem, d->n, sizeof *d->saved);
+    if (!d->saved)
+        return HXQ_E_NOMEM;
+    memset(d->saved, 0, (size_t)d->n * sizeof *d->saved);
+    for (i = 0; i < d->n; i++) {
+        hxq_status s = coll_copy(d, &d->c[i], &d->saved[i]);
+        if (s != HXQ_OK) {
+            colls_free(d, d->saved, i + 1, d->n);
+            d->saved = NULL;
+            return s;
+        }
+    }
+    d->nsaved = d->n;
+    return HXQ_OK;
+}
+
+/* The copy becomes the collections; needs no memory. */
+static void saved_restore(hxq_docs *d)
+{
+    uint32_t i, j;
+    for (i = 0; i < d->nsaved; i++) {
+        collection *o = &d->saved[i];
+        int found;
+        collection *c;
+        j = coll_find(d, o->name, o->len, &found);
+        if (!found)
+            continue;
+        c = &d->c[j];
+        if (c->touched)
+            continue;
+        for (j = 0; j < o->nix && j < c->nix; j++) /* the same declarations */
+            if (hxq__path_eq(o->ix[j].path, c->ix[j].path)) {
+                o->ix[j].ix = c->ix[j].ix;
+                c->ix[j].ix = NULL;
+            }
+    }
+    colls_free(d, d->c, d->n, d->cap);
+    d->c = d->saved;
+    d->n = d->cap = d->nsaved;
+    d->saved = NULL;
+    d->nsaved = 0;
+}
+
+static void untouch(hxq_docs *d)
+{
+    uint32_t i;
+    for (i = 0; i < d->n; i++)
+        d->c[i].touched = 0;
+}
+
+hxq_status hxq_docs_begin(hxq_docs *docs)
+{
+    hxq_status s;
+    if (!docs)
+        return HXQ_E_INVALID;
+    if (docs->txn || docs->cursors || hxq__db_attached(docs->db) > 1)
+        return HXQ_E_BUSY;
+    s = saved_take(docs);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq__begin_raw(docs->db);
+    if (s != HXQ_OK) {
+        saved_free(docs);
+        return s;
+    }
+    untouch(docs);
+    docs->txn = 1;
+    return HXQ_OK;
+}
+
+hxq_status hxq_docs_commit(hxq_docs *docs)
+{
+    hxq_status s;
+    if (!docs)
+        return HXQ_E_INVALID;
+    if (!docs->txn)
+        return HXQ_E_INVALID;
+    if (docs->cursors)
+        return HXQ_E_BUSY;
+    s = hxq__commit_raw(docs->db);
+    if (s != HXQ_OK)
+        return s; /* still open (or the handle failed: roll back) */
+    saved_free(docs);
+    docs->txn = 0;
+    return HXQ_OK;
+}
+
+hxq_status hxq_docs_rollback(hxq_docs *docs)
+{
+    hxq_status s;
+    if (!docs)
+        return HXQ_E_INVALID;
+    if (!docs->txn)
+        return HXQ_E_INVALID;
+    if (docs->cursors)
+        return HXQ_E_BUSY;
+    s = hxq__rollback_raw(docs->db);
+    saved_restore(docs);
+    docs->txn = 0;
+    return s;
+}
+
 /* ---- the handle ---------------------------------------------------------------- */
 
 static void docs_free(hxq_docs *d)
@@ -223,6 +397,7 @@ static void docs_free(hxq_docs *d)
         hxq__free(d->mem, d->c[i].name, (size_t)d->c[i].len + 1);
     }
     hxq__free(d->mem, d->c, (size_t)d->cap * sizeof *d->c);
+    saved_free(d);
     hxq__free(d->mem, d->key, d->max_key);
     if (d->ikeys)
         hxq__free(d->mem, d->ikeys, IKEYS_BYTES);
@@ -319,6 +494,8 @@ hxq_status hxq_docs_close(hxq_docs *docs)
         return HXQ_OK;
     if (docs->cursors || docs->queries)
         return HXQ_E_BUSY;
+    if (docs->txn)
+        hxq_docs_rollback(docs);
     hxq__db_attach(docs->db, -1);
     docs_free(docs);
     return HXQ_OK;
@@ -358,6 +535,7 @@ hxq_status hxq_coll_create(hxq_docs *docs, const char *name)
         return s;
     if (docs->c[idx].has_meta)
         return HXQ_OK;
+    docs->c[idx].touched = 1;
     s = meta_key(docs, name, nlen, &klen);
     if (s == HXQ_OK)
         s = hxq__put_raw(docs->db, docs->key, klen, &empty_map, 1);
@@ -427,6 +605,7 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
     idx = coll_find(docs, name, nlen, &found);
     if (!found)
         return HXQ_NOT_FOUND;
+    docs->c[idx].touched = 1;
     /* the collection's built indexes go (no upkeep while its documents do);
      * if the drop stops part-way, they are built again when needed */
     {
@@ -555,6 +734,7 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path)
         return s;
     }
     c = &docs->c[idx];
+    c->touched = 1;
     for (i = 0; i < c->nix; i++)
         if (hxq__path_eq(c->ix[i].path, p)) {
             hxq__path_free(docs->mem, p);
@@ -630,6 +810,7 @@ hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *path)
     hxq__path_free(docs->mem, p);
     if (!c || i == c->nix)
         return HXQ_NOT_FOUND;
+    c->touched = 1;
     s = meta_encode(docs, c, i, NULL, 0);
     if (s == HXQ_OK)
         s = meta_key(docs, coll, nlen, &klen);
@@ -695,6 +876,7 @@ static hxq_status store(hxq_docs *d, const char *name, uint32_t nlen,
     if (s != HXQ_OK)
         return s;
     c = &d->c[idx];
+    c->touched = 1;
     if (id_out) {
         if (c->next_id == 0) {
             s = HXQ_E_TOO_LARGE; /* every number id is taken */
@@ -900,6 +1082,7 @@ hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
     idx = coll_find(docs, coll, nlen, &found);
     if (!found)
         return HXQ_NOT_FOUND;
+    docs->c[idx].touched = 1;
     {
         hxq__ixchange ch;
         s = hxq__docs_ix_prepare(docs, &docs->c[idx], docs->key, klen, NULL, 0, &ch);

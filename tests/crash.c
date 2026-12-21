@@ -408,6 +408,8 @@ typedef struct
 } doc_write;
 
 static doc_write dw[DOC_MAXW];
+static char dallowed[DOC_MAXW + 1]; /* prefixes that end outside a transaction */
+static int dtxn_commits, dtxn_rollbacks, dtxn_open;
 static const char *const dcoll[2] = { "c", "cc" };
 
 /* The state after the first n writes: json[coll][id], "" if absent. */
@@ -537,7 +539,8 @@ static void doc_trial(uint32_t seed)
     hxq_db *db = NULL;
     hxq_docs *d = NULL;
     int nw = 0, synced = 0, steps, i, j, found = -1;
-    uint64_t next[2] = { 1, 1 };
+    int in_txn = 0, txn_from = 0;
+    uint64_t next[2] = { 1, 1 }, next_saved[2] = { 1, 1 };
 
     rng = seed;
     live_m.size = live_m.durable = 0;
@@ -549,12 +552,42 @@ static void doc_trial(uint32_t seed)
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    dallowed[0] = 1;
     steps = 1 + (int)(rnd() % 40);
     for (i = 0; i < steps && nw < DOC_MAXW; i++) {
-        uint32_t r = rnd() % 10;
+        uint32_t r = rnd() % 10, t = rnd() % 8;
         doc_write *w = &dw[nw];
         char key[8];
         uint32_t kl;
+        if (t == 0 && !in_txn) {
+            HXREQUIRE_EQ_INT(hxq_docs_begin(d), HXQ_OK);
+            in_txn = 1;
+            txn_from = nw;
+            memcpy(next_saved, next, sizeof next);
+            continue;
+        }
+        if (t == 0 && in_txn) {
+            HXREQUIRE_EQ_INT(hxq_docs_commit(d), HXQ_OK);
+            in_txn = 0;
+            dallowed[nw] = 1;
+            dtxn_commits++;
+            continue;
+        }
+        if (t == 1 && in_txn && rnd() % 2) {
+            HXREQUIRE_EQ_INT(hxq_docs_rollback(d), HXQ_OK);
+            in_txn = 0;
+            nw = txn_from; /* they never happened, and their number ids */
+            memcpy(next, next_saved, sizeof next); /* are handed out again */
+            doc_replay(nw, model);
+            HXCHECK(docs_match(d, model));
+            HXCHECK(index_order_matches(d, model));
+            dtxn_rollbacks++;
+            continue;
+        }
+        if (r < 2 && in_txn) {
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_E_BUSY);
+            continue;
+        }
         if (r < 2) {
             HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
             synced = nw;
@@ -585,7 +618,10 @@ static void doc_trial(uint32_t seed)
                                               strlen(w->json), NULL), HXQ_OK);
         }
         nw++;
+        dallowed[nw] = !in_txn;
     }
+    if (in_txn && nw > txn_from)
+        dtxn_open++;
     crash(&live_m, &crashed_m);
     hxq_docs_close(d);
     hxq_close(db);
@@ -597,6 +633,8 @@ static void doc_trial(uint32_t seed)
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
     for (j = nw; j >= synced; j--) {
+        if (!dallowed[j])
+            continue;
         doc_replay(j, model);
         if (docs_match(d, model)) {
             found = j;
@@ -626,6 +664,9 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
     HXREQUIRE(live_m.data && crashed_m.data);
     for (seed = 1; seed <= 1500; seed++)
         doc_trial(seed * 2246822519u);
+    hxtests_note("document transactions: %d committed, %d rolled back, %d open at the crash",
+                 dtxn_commits, dtxn_rollbacks, dtxn_open);
+    HXCHECK(dtxn_commits > 200 && dtxn_rollbacks > 100 && dtxn_open > 100);
     free(live_m.data);
     free(crashed_m.data);
 }

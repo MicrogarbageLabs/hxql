@@ -20,7 +20,8 @@
  *
  * Every write is one key-value write, all or nothing, durable after
  * hxq_sync as any other; except hxq_coll_drop, which deletes document by
- * document (a crash part-way leaves the rest: drop again).
+ * document (a crash part-way leaves the rest: drop again), unless it is
+ * in a transaction (below).
  *
  * Public domain (CC0). No warranty.
  */
@@ -51,6 +52,32 @@ hxq_status hxq_docs_close(hxq_docs *docs);
 /* hxq_compact for a database with a docs handle attached. */
 hxq_status hxq_docs_compact(hxq_docs *docs);
 
+/*
+ * Transactions: everything written through the docs handle between
+ * hxq_docs_begin and hxq_docs_commit (documents, collections, index
+ * declarations, a whole hxq_coll_drop) takes effect together or not at
+ * all, across a crash too, as hxql.h's transactions do; plain hxq_put /
+ * hxq_delete on the same database are part of it. Reads and queries see
+ * its writes. hxq_docs_rollback puts the store and the collections back
+ * as they were at hxq_docs_begin; it needs no memory. Indexes of the
+ * collections the transaction wrote to are built again when next wanted.
+ *
+ * hxq_docs_begin copies the collections' names, counts and index
+ * declarations (HXQ_E_NOMEM if that copy does not fit), and is
+ * HXQ_E_BUSY with a transaction or a cursor open, or while another docs
+ * handle is attached to the database; HXQ_E_READONLY, HXQ_E_FORMAT as
+ * hxq_begin. With a docs handle attached, use these, not hxq_begin:
+ * hxq_begin, hxq_commit and hxq_rollback are HXQ_E_BUSY. A commit that
+ * fails leaves the transaction open; a rollback's I/O error fails the
+ * database handle. hxq_docs_commit and hxq_docs_rollback are HXQ_E_BUSY
+ * while a cursor is open, HXQ_E_INVALID with no transaction open;
+ * hxq_docs_close rolls an open one back. hxq_docs_compact is HXQ_E_BUSY
+ * inside one.
+ */
+hxq_status hxq_docs_begin(hxq_docs *docs);
+hxq_status hxq_docs_commit(hxq_docs *docs);
+hxq_status hxq_docs_rollback(hxq_docs *docs);
+
 /* Free what hxq_doc_get / hxq_doc_get_json returned. NULL is fine. */
 void hxq_doc_free(hxq_docs *docs, void *p);
 
@@ -68,7 +95,7 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name);
 hxq_status hxq_coll_info(hxq_docs *docs, const char *name, uint64_t *count);
 
 /* The i-th collection in name order (bytewise): its name (valid until the
- * next write through this handle) and document count. HXQ_NOT_FOUND past
+ * next write or rollback through this handle) and document count. HXQ_NOT_FOUND past
  * the last. */
 hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
                        uint64_t *count);

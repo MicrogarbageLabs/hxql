@@ -61,6 +61,7 @@ struct hxq_db
     uint64_t txn;       /* the open transaction's id, or 0 */
     uint64_t txn_start; /* where it began: the log is cut back to here */
     int txn_dirty;      /* db->dirty when it began */
+    int txn_docs;       /* the documents layer began it, and ends it */
     undo_entry *undo;   /* its writes, in order */
     size_t nundo, undo_cap;
     int readonly;
@@ -633,7 +634,7 @@ hxq_status hxq_close(hxq_db *db)
     if (db->iters || db->docs)
         return HXQ_E_BUSY; /* they hold pointers into the handle */
     if (db->txn)
-        s = hxq_rollback(db);
+        s = hxq__rollback_raw(db);
     if (!db->readonly && !db->failed)
         s = sync_now(db);
     db->st.close(db->st.ctx);
@@ -752,9 +753,13 @@ static void txn_end(hxq_db *db)
     db->undo = NULL;
     db->nundo = db->undo_cap = 0;
     db->txn = 0;
+    db->txn_docs = 0;
 }
 
-hxq_status hxq_begin(hxq_db *db)
+/* docs: the documents layer begins it (and a docs handle may be
+ * attached); else a docs handle must not be, as a rollback would leave
+ * its state stale. */
+static hxq_status begin(hxq_db *db, int docs)
 {
     if (!db)
         return HXQ_E_INVALID;
@@ -762,7 +767,7 @@ hxq_status hxq_begin(hxq_db *db)
         return HXQ_E_IO;
     if (db->readonly)
         return HXQ_E_READONLY;
-    if (db->txn || db->docs)
+    if (db->txn || (db->docs && !docs))
         return HXQ_E_BUSY;
     if (db->major < 3)
         return HXQ_E_FORMAT;
@@ -771,26 +776,49 @@ hxq_status hxq_begin(hxq_db *db)
     db->txn = ++db->last_txn;
     db->txn_start = db->end;
     db->txn_dirty = db->dirty;
+    db->txn_docs = docs;
     return HXQ_OK;
 }
 
-static hxq_status txn_check(hxq_db *db)
+hxq_status hxq_begin(hxq_db *db)
+{
+    return begin(db, 0);
+}
+
+hxq_status hxq__begin_raw(hxq_db *db)
+{
+    return begin(db, 1);
+}
+
+static hxq_status txn_check(hxq_db *db, int docs)
 {
     if (!db)
         return HXQ_E_INVALID;
     if (!db->txn)
         return HXQ_E_INVALID;
-    if (db->iters)
-        return HXQ_E_BUSY;
+    if (db->iters || db->txn_docs != docs)
+        return HXQ_E_BUSY; /* a documents transaction ends through the layer */
     return HXQ_OK;
 }
 
 hxq_status hxq_commit(hxq_db *db)
 {
+    hxq_status s = txn_check(db, 0);
+    return s == HXQ_OK ? hxq__commit_raw(db) : s;
+}
+
+hxq_status hxq_rollback(hxq_db *db)
+{
+    hxq_status s = txn_check(db, 0);
+    return s == HXQ_OK ? hxq__rollback_raw(db) : s;
+}
+
+hxq_status hxq__commit_raw(hxq_db *db)
+{
     uint8_t rec[HXQ_COMMIT_SIZE];
     uint64_t at;
     int was_dirty;
-    hxq_status s = txn_check(db);
+    hxq_status s = txn_check(db, db ? db->txn_docs : 0);
     if (s != HXQ_OK)
         return s;
     if (db->failed)
@@ -822,9 +850,9 @@ hxq_status hxq_commit(hxq_db *db)
     return HXQ_OK;
 }
 
-hxq_status hxq_rollback(hxq_db *db)
+hxq_status hxq__rollback_raw(hxq_db *db)
 {
-    hxq_status s = txn_check(db);
+    hxq_status s = txn_check(db, db ? db->txn_docs : 0);
     size_t i;
     if (s != HXQ_OK)
         return s;
@@ -1472,6 +1500,11 @@ hxq_status hxq__db_attach(hxq_db *db, int delta)
         db->docs--;
     }
     return HXQ_OK;
+}
+
+uint32_t hxq__db_attached(const hxq_db *db)
+{
+    return db->docs;
 }
 
 hxq_mem *hxq__db_mem(hxq_db *db)

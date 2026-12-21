@@ -10,7 +10,8 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 the log), put, get, get_alloc, delete, exists, count, iteration, sync,
 stats, compaction and close, on the RAM or file storage adapters (POSIX
 and Win32) or your own; sync markers, crash recovery, and file locking.
-Phase 4 has begun with transactions on the key-value store (format 3.0). Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
+Phase 4 is done too: transactions (format 3.0), on keys and on
+documents. Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
 is done too: documents in named collections, CBOR or JSON in, canonical
 CBOR or JSON out, number ids; queries (comparisons, `in`, `exists`, and /
 or / not, parameters, order by, limit, offset) built in C or written in a
@@ -50,7 +51,9 @@ one.
   the index as they were.
 * **Transactions.** Between `hxq_begin` and `hxq_commit`, writes take
   effect together or not at all, across a crash too; `hxq_rollback` puts
-  everything back. Reads see the open transaction's writes.
+  everything back. Reads see the open transaction's writes. With a docs
+  handle attached, `hxq_docs_begin` / `hxq_docs_commit` /
+  `hxq_docs_rollback` do the same for documents, collections and indexes.
 * **Writes are durable after `hxq_sync`** (or `hxq_close`), or at once with
   `HXQ_OPEN_SYNC_WRITES`. Each sync after a write appends a small sync
   marker, so recovery can tell lost unsynced writes from damage. A failed

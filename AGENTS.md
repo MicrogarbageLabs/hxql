@@ -48,7 +48,8 @@ its milestones in order, one commit each.
   together. An index must never change a query's results.
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
-  unfinished transaction must vanish at the next open.
+  unfinished transaction must vanish at the next open. `tests/doctxn.c`
+  does the same for documents (a docs build only).
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

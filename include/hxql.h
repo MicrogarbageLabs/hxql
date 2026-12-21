@@ -260,8 +260,10 @@ hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
  * open and as it was without that write. One transaction at a time.
  *
  * hxq_begin: HXQ_E_BUSY if one is open already, or while a docs handle is
- * attached (hxq_doc.h); HXQ_E_READONLY on a read-only handle; HXQ_E_FORMAT
- * on a file of format 1 or 2 (hxq_compact upgrades it).
+ * attached (use hxq_docs_begin, hxq_doc.h, which covers plain writes too;
+ * hxq_commit and hxq_rollback are HXQ_E_BUSY for its transaction);
+ * HXQ_E_READONLY on a read-only handle; HXQ_E_FORMAT on a file of format
+ * 1 or 2 (hxq_compact upgrades it).
  *
  * hxq_commit appends the transaction's commit record. It is then durable
  * at the next hxq_sync or hxq_close, all of it; with HXQ_OPEN_SYNC_WRITES
