@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is under way: milestone 23 is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -500,3 +500,24 @@ Decided (2026-12-20): Phase 7 is a **storage adapter for raw flash**, which the 
     * compaction cut at every program and erase (the old bank, or the new one whole, never a mix);
     * the documents layer on flash;
     * wear over many compactions.
+
+    Done. `hxq_storage_flash_other` in `include/hxql.h`, and `hxq_docs_compact_to` in `include/hxq_doc.h`, since `hxq_docs_compact` handles only files and RAM. Changes and findings:
+    * The header is version 2: the generation is at offset 12, inside the CRC, and the commit word at 28, outside it.
+    * A flash needs at least 6 blocks, two banks of 3.
+    * A new bank's generation is one more than the highest seen in either bank, not just the current one. A compaction that was cut short and then tried again must not share a generation with the leftovers of the first try.
+    * A new bank starts taking blocks at a point spread by its generation. Starting at its first block wore the same blocks out at every compaction while the rest went unused (0 to 75 erases over 150 compactions, before).
+    * The milestone-23 layout (version 1, unreleased) reads as free blocks.
+
+    Tests in `tests/flash.c`:
+    * a compaction into the other bank and back, across remounts;
+    * the other bank's arguments and allocation failures;
+    * a power cut at each of the 213 operations of a first compaction and the 248 of a second (whose erase meets an older generation). Every mount gave the old bank or the new one, whole and with the same keys, and a compaction after it worked;
+    * wear over 150 compactions: every block erased 42 to 53 times;
+    * documents on flash, compacted with `hxq_docs_compact_to` and reopened from the new bank's checkpoint.
+    * a cut-back inside block 0 of a committed bank (its copy carries the commit word, even once the old copy is reused);
+    * blocks reused in the second bank;
+    * a committed leftover of an older generation in the current bank, which is ignored.
+
+    Mutation checks: 13 planted bugs; the tests catch 10. The other 3 are safeguards the full erase before a compaction makes unreachable: the generation filter at mount (its test plants a leftover by hand), and a new bank's generation going above every leftover.
+
+Phase 7 is complete.

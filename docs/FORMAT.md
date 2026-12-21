@@ -282,27 +282,37 @@ a stream truncated by damage exactly there is accepted, shorter.
 ## On raw flash (hxq_storage_flash)
 
 A storage, not the format: on raw NOR-style flash, hxql's stream above is
-kept in logical blocks of `block_size - 32` bytes, each in one erase block
-after a 32-byte header:
+kept in one of two banks, the flash's halves. In a bank it is kept in
+logical blocks of `block_size - 32` bytes, each in one erase block after a
+32-byte header:
 
 | offset | size | field |
 |---:|---:|---|
 | 0 | 4 | `48 58 51 46` (`"HXQF"`) |
-| 4 | 2 | version, 1 |
+| 4 | 2 | version, 2 |
 | 6 | 2 | 0 |
 | 8 | 4 | the logical block number |
-| 12 | 4 | 0 |
+| 12 | 4 | the bank's generation |
 | 16 | 8 | the sequence number |
 | 24 | 4 | CRC32C of bytes 0..23 |
-| 28 | 4 | `FF FF FF FF` (reserved) |
+| 28 | 4 | the commit word: `FF FF FF FF` until the bank is committed, then 0 (logical block 0 only) |
 
-A block whose header fails these checks is free. The stream is logical
-blocks 0, 1, 2, ..., each the valid copy with the highest sequence number,
-for as long as each next block's sequence is higher than the one before
-it. Its length is the last block's data up to its last byte that is not
-`FF`. A writer gives every header a sequence higher than any before it,
+A block whose header fails these checks is free. The current bank is the
+one whose logical block 0 has a commit word that is not all `FF`, with the
+higher generation (with none committed: the first bank). In it, only blocks
+of its generation count. The stream is logical blocks 0, 1, 2, ..., each the
+valid copy with the highest sequence number, for as long as each next
+block's sequence is higher than the one before it. Its length is the last
+block's data up to its last byte that is not `FF`.
+
+A writer gives every header a sequence higher than any before it. It
 programs a block's header before its data when it extends the stream, and
-after its data when it copies a block to cut the stream back.
+after its data when it copies a block to cut the stream back. It programs
+the commit word at the bank's first sync; a header written later for
+logical block 0 carries it programmed. A compaction erases the other bank,
+writes the stream there with a generation above every one in either bank,
+and commits it with its last sync. A cut before that leaves the old bank
+current.
 
 ## Worked example
 

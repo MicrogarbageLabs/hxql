@@ -53,6 +53,9 @@ hxq_status hxq_docs_close(hxq_docs *docs);
 
 /* hxq_compact for a database with a docs handle attached. */
 hxq_status hxq_docs_compact(hxq_docs *docs);
+/* hxq_compact_to for a database with a docs handle attached (its storage
+ * a custom one: flash, say). */
+hxq_status hxq_docs_compact_to(hxq_docs *docs, const hxq_storage *dst);
 
 /*
  * Transactions: everything written through the docs handle between

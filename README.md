@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** six phases are done, and the seventh (flash storage) has begun.
+**Status:** all seven planned phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -26,8 +26,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    follows it, not the whole log. They carry the documents layer's
    collections, and a shared reader's `hxq_docs_refresh` follows the
    writer record by record.
-7. **Flash storage**, under way: `hxq_storage_flash` keeps the log on raw
-   NOR-style flash (`hxq_flash`: read, program, erase), spreading wear.
+7. **Flash storage**: `hxq_storage_flash` keeps the log on raw NOR-style
+   flash (`hxq_flash`: read, program, erase), in two banks that compaction
+   alternates between, spreading wear.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -120,10 +121,21 @@ o.storage = &st;
 hxq_open(NULL, &o, &db);   /* the handle takes the storage over */
 ```
 
-Each erase block holds 32 bytes of header and `block_size - 32` bytes of
-the log, and one block is kept free. When the flash fills, writes fail
-until a compaction; compacting into a second bank of the flash is the
-next milestone.
+The flash is two banks, its halves: the database lives in one. Each erase
+block holds 32 bytes of header and `block_size - 32` bytes of the log, and
+one block is kept free. When the bank fills, writes fail until a
+compaction, which writes the other bank and switches to it, atomically
+across a power cut:
+
+```c
+hxq_storage next;
+if (hxq_storage_flash_other(&st, &next) == HXQ_OK) {
+    if (hxq_compact_to(db, &next) == HXQ_OK)   /* hxq_docs_compact_to with documents */
+        st = next;
+    else
+        next.close(next.ctx);
+}
+```
 
 ## Using it
 

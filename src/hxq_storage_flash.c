@@ -1,12 +1,22 @@
 /*
  * hxq_storage_flash.c - an hxq_storage on raw NOR-style flash (hxq_flash).
  *
- * The storage's bytes are cut into logical blocks of D = block_size - 32
- * bytes, each held in one physical erase block after a 32-byte header:
+ * The flash is two banks, its first and second halves; one holds the
+ * database, and a compaction writes the other. In a bank, the storage's
+ * bytes are cut into logical blocks of D = block_size - 32 bytes, each held
+ * in one physical erase block after a 32-byte header:
  *
- *     0  "HXQF"           4  version 1 (u16)   6  0 (u16)
- *     8  logical block (u32)                    12 0 (u32)
- *     16 sequence (u64)   24 CRC32C of 0..23   28 FF FF FF FF (reserved)
+ *     0  "HXQF"           4  version 2 (u16)   6  0 (u16)
+ *     8  logical block (u32)                    12 the bank's generation (u32)
+ *     16 sequence (u64)   24 CRC32C of 0..23   28 commit word (u32)
+ *
+ * A bank's generation is one more than the bank it was compacted from.
+ * Its commit word, in logical block 0's header, stays FF FF FF FF until
+ * the bank's first sync and is then programmed to 0; a header written
+ * later for logical block 0 carries it programmed. A mount takes the
+ * committed bank with the higher generation, and reads only that
+ * generation's blocks in it. A compaction cut short never committed its
+ * bank, so the old one stays current.
  *
  * A mount reads every header, takes for each logical block the copy with
  * the highest sequence, and keeps logical block L + 1 only while its
@@ -28,7 +38,7 @@
 #include <string.h>
 
 #define HDR 32
-#define VERSION 1
+#define VERSION 2
 #define CHUNK 256
 
 enum { B_FREE, B_ERASED, B_USED }; /* free: maybe not erased */
@@ -37,7 +47,11 @@ typedef struct flash
 {
     hxq_mem mem;
     hxq_flash f;
-    uint32_t B, D, N;  /* block size, data per block, block count */
+    uint32_t B, D, N;  /* block size, data per block, blocks in the bank */
+    uint32_t first;    /* the bank's first block */
+    uint32_t gen;      /* its generation */
+    uint32_t max_gen;  /* the highest generation seen in either bank */
+    int committed;     /* its commit word is programmed */
     uint32_t *map;     /* logical block -> physical, nmap of them */
     uint32_t nmap;
     uint8_t *state;    /* B_* per physical block */
@@ -51,9 +65,10 @@ typedef struct flash
 
 static const uint8_t magic[4] = { 'H', 'X', 'Q', 'F' };
 
+/* Where bank block p starts. */
 static uint64_t base(const flash *fl, uint32_t p)
 {
-    return (uint64_t)p * fl->B;
+    return ((uint64_t)fl->first + p) * fl->B;
 }
 
 static int fl_read(flash *fl, uint64_t addr, void *buf, size_t n)
@@ -66,24 +81,37 @@ static int fl_program(flash *fl, uint64_t addr, const void *buf, size_t n)
     return n && fl->f.program(fl->f.ctx, addr, buf, n) != 0 ? -1 : 0;
 }
 
-static void header_encode(uint8_t h[HDR], uint32_t logical, uint64_t seq)
+/* A header for logical block `logical` of this bank; logical block 0's
+ * carries the commit word programmed once the bank is committed. */
+static void header_encode(const flash *fl, uint8_t h[HDR], uint32_t logical,
+                          uint64_t seq)
 {
     memset(h, 0, HDR);
     memcpy(h, magic, sizeof magic);
     hxq__put_u16(h + 4, VERSION);
     hxq__put_u32(h + 8, logical);
+    hxq__put_u32(h + 12, fl->gen);
     hxq__put_u64(h + 16, seq);
     hxq__put_u32(h + 24, hxq__crc32c(0, h, 24));
-    memset(h + 28, 0xFF, 4);
+    memset(h + 28, logical == 0 && fl->committed ? 0x00 : 0xFF, 4);
 }
 
-static int header_ok(const uint8_t h[HDR], uint32_t *logical, uint64_t *seq)
+typedef struct hinfo
+{
+    uint32_t logical, gen;
+    uint64_t seq;
+    int committed; /* the commit word is not all FF (programmed, maybe cut) */
+} hinfo;
+
+static int header_ok(const uint8_t h[HDR], hinfo *i)
 {
     if (memcmp(h, magic, sizeof magic) != 0 || hxq__get_u16(h + 4) != VERSION ||
         hxq__get_u32(h + 24) != hxq__crc32c(0, h, 24))
         return 0;
-    *logical = hxq__get_u32(h + 8);
-    *seq = hxq__get_u64(h + 16);
+    i->logical = hxq__get_u32(h + 8);
+    i->gen = hxq__get_u32(h + 12);
+    i->seq = hxq__get_u64(h + 16);
+    i->committed = hxq__get_u32(h + 28) != 0xFFFFFFFFu;
     return 1;
 }
 
@@ -122,7 +150,7 @@ static int take_block(flash *fl, int for_copy, uint32_t *out)
             e = erased(fl, base(fl, p), fl->B);
             if (e < 0)
                 return -1;
-            if (!e && fl->f.erase(fl->f.ctx, p) != 0)
+            if (!e && fl->f.erase(fl->f.ctx, fl->first + p) != 0)
                 return -1;
         }
         fl->state[p] = B_USED;
@@ -150,7 +178,7 @@ static int new_block(flash *fl, uint32_t L, int for_copy, uint32_t *out)
     uint32_t p;
     if (take_block(fl, for_copy, &p) != 0)
         return -1;
-    header_encode(h, L, ++fl->seq);
+    header_encode(fl, h, L, ++fl->seq);
     if (fl_program(fl, base(fl, p), h, HDR) != 0) {
         drop_block(fl, p); /* half programmed: erased on reuse */
         return -1;
@@ -220,9 +248,17 @@ static int f_size(void *ctx, uint64_t *size)
     return 0;
 }
 
+/* Programs are synchronous: a sync only commits the bank, the first time
+ * (for a compaction's new bank, that is at its very end). */
 static int f_sync(void *ctx)
 {
-    (void)ctx; /* programs are synchronous */
+    flash *fl = (flash *)ctx;
+    static const uint8_t zero[4] = { 0, 0, 0, 0 };
+    if (fl->committed || fl->nmap == 0)
+        return 0;
+    if (fl_program(fl, base(fl, fl->map[0]) + 28, zero, sizeof zero) != 0)
+        return -1;
+    fl->committed = 1;
     return 0;
 }
 
@@ -275,7 +311,7 @@ static int f_truncate(void *ctx, uint64_t size)
             }
             i += k;
         }
-        header_encode(h, L, ++fl->seq); /* last: until here, the old block holds */
+        header_encode(fl, h, L, ++fl->seq); /* last: until here, the old block holds */
         if (fl_program(fl, base(fl, p), h, HDR) != 0) {
             drop_block(fl, p);
             return -1;
@@ -320,12 +356,15 @@ static hxq_status mount(flash *fl)
         uint8_t h[HDR];
         uint32_t l;
         uint64_t q;
+        hinfo hi;
         if (fl_read(fl, base(fl, p), h, HDR) != 0) {
             s = HXQ_E_IO;
             break;
         }
-        if (!header_ok(h, &l, &q) || l >= fl->N)
-            continue; /* free, or garbage: erased on reuse */
+        if (!header_ok(h, &hi) || hi.gen != fl->gen || hi.logical >= fl->N)
+            continue; /* free, garbage, or another generation: erased on reuse */
+        l = hi.logical;
+        q = hi.seq;
         if (q > fl->seq)
             fl->seq = q;
         if (best[l] == UINT32_MAX || q > best_seq[l]) {
@@ -342,6 +381,14 @@ static hxq_status mount(flash *fl)
         fl->last = best[L];
     }
     fl->nmap = L;
+    if (s == HXQ_OK && fl->nmap) { /* is the bank committed? */
+        uint8_t h[HDR];
+        hinfo hi;
+        if (fl_read(fl, base(fl, fl->map[0]), h, HDR) != 0)
+            s = HXQ_E_IO;
+        else
+            fl->committed = header_ok(h, &hi) && hi.committed;
+    }
     if (s == HXQ_OK && fl->nmap) { /* the last block's data, trailing FF trimmed */
         uint64_t at = base(fl, fl->map[fl->nmap - 1]) + HDR;
         uint32_t used = fl->D;
@@ -366,42 +413,141 @@ static hxq_status mount(flash *fl)
     return s;
 }
 
+/* A storage on bank `bank` (0 or 1), generation gen, not yet mounted. */
+static flash *flash_new(hxq_mem *mem, const hxq_flash *f, int bank, uint32_t gen)
+{
+    flash *fl = (flash *)hxq__alloc(mem, sizeof *fl);
+    if (!fl)
+        return NULL;
+    memset(fl, 0, sizeof *fl);
+    fl->mem = *mem;
+    fl->f = *f;
+    fl->B = f->block_size;
+    fl->D = f->block_size - HDR;
+    fl->N = f->block_count / 2;
+    fl->first = bank ? fl->N : 0;
+    fl->gen = gen;
+    fl->max_gen = gen;
+    fl->nfree = fl->N;
+    /* Where a new bank starts taking blocks: spread by generation, so that
+     * compactions, which may fill a bank only in part, wear all of it.
+     * (A mount carries on from the last block in use instead.) */
+    fl->last = (uint32_t)(((uint64_t)gen * 0x9E3779B1u) % fl->N);
+    fl->map = (uint32_t *)hxq__alloc_array(mem, fl->N, sizeof *fl->map);
+    fl->state = (uint8_t *)hxq__alloc(mem, fl->N);
+    if (!fl->map || !fl->state) {
+        f_close(fl);
+        return NULL;
+    }
+    memset(fl->state, B_FREE, fl->N);
+    return fl;
+}
+
+/*
+ * Which bank holds the database: the committed one with the higher
+ * generation; with neither committed (a new database, never synced),
+ * bank 0 at its highest generation. *max_gen: the highest generation in
+ * either bank, so a new bank's is above every leftover.
+ */
+static hxq_status choose_bank(const hxq_flash *f, int *bank, uint32_t *gen,
+                              uint32_t *max_gen)
+{
+    uint32_t half = f->block_count / 2, p, best = 0, any0 = 0;
+    int b = -1;
+    *max_gen = 0;
+    for (p = 0; p < 2 * half; p++) {
+        uint8_t h[HDR];
+        hinfo hi;
+        if (f->read(f->ctx, (uint64_t)p * f->block_size, h, HDR) != 0)
+            return HXQ_E_IO;
+        if (!header_ok(h, &hi))
+            continue;
+        if (hi.gen > *max_gen)
+            *max_gen = hi.gen;
+        if (p < half && hi.gen > any0)
+            any0 = hi.gen;
+        if (hi.logical == 0 && hi.committed && hi.gen > best) {
+            best = hi.gen;
+            b = p >= half;
+        }
+    }
+    if (b < 0) { /* nothing committed */
+        *bank = 0;
+        *gen = any0 ? any0 : 1;
+    } else {
+        *bank = b;
+        *gen = best;
+    }
+    if (*gen > *max_gen)
+        *max_gen = *gen;
+    return HXQ_OK;
+}
+
+static int f_read(void *ctx, uint64_t at, void *buf, size_t n);
+
+static void fill(hxq_storage *out, flash *fl);
+
 hxq_status hxq_storage_flash(const hxq_flash *f, const hxq_allocator *alloc,
                              hxq_storage *out)
 {
     hxq_mem mem;
     flash *fl;
     hxq_status s;
+    int bank;
+    uint32_t gen, max_gen;
 
     if (!f || !out || !f->read || !f->program || !f->erase || f->block_size < 256 ||
-        f->block_count < 3 || f->block_size > 0x40000000u)
+        f->block_count < 6 || f->block_size > 0x40000000u)
         return HXQ_E_INVALID;
     s = hxq__mem_init(&mem, alloc);
     if (s != HXQ_OK)
         return s;
-    fl = (flash *)hxq__alloc(&mem, sizeof *fl);
+    s = choose_bank(f, &bank, &gen, &max_gen);
+    if (s != HXQ_OK)
+        return s;
+    fl = flash_new(&mem, f, bank, gen);
     if (!fl)
         return HXQ_E_NOMEM;
-    memset(fl, 0, sizeof *fl);
-    fl->mem = mem;
-    fl->f = *f;
-    fl->B = f->block_size;
-    fl->D = f->block_size - HDR;
-    fl->N = f->block_count;
-    fl->nfree = fl->N;
-    fl->last = fl->N - 1; /* the first block taken is block 0 */
-    fl->map = (uint32_t *)hxq__alloc_array(&mem, fl->N, sizeof *fl->map);
-    fl->state = (uint8_t *)hxq__alloc(&mem, fl->N);
-    if (fl->map && fl->state) {
-        memset(fl->state, B_FREE, fl->N);
-        s = mount(fl);
-    } else {
-        s = HXQ_E_NOMEM;
-    }
+    fl->max_gen = max_gen;
+    s = mount(fl);
     if (s != HXQ_OK) {
         f_close(fl);
         return s;
     }
+    fill(out, fl);
+    return HXQ_OK;
+}
+
+hxq_status hxq_storage_flash_other(const hxq_storage *cur, hxq_storage *out)
+{
+    const flash *c;
+    flash *fl;
+    hxq_mem mem;
+    uint32_t p;
+    if (!cur || !out || cur->read != f_read)
+        return HXQ_E_INVALID;
+    c = (const flash *)cur->ctx;
+    if (c->max_gen == UINT32_MAX)
+        return HXQ_E_TOO_LARGE;
+    mem = c->mem;
+    fl = flash_new(&mem, &c->f, c->first == 0, c->max_gen + 1);
+    if (!fl)
+        return HXQ_E_NOMEM;
+    for (p = 0; p < fl->N; p++) { /* the whole bank erased, now */
+        int e = erased(fl, base(fl, p), fl->B);
+        if (e < 0 || (!e && fl->f.erase(fl->f.ctx, fl->first + p) != 0)) {
+            f_close(fl);
+            return HXQ_E_IO;
+        }
+        fl->state[p] = B_ERASED;
+    }
+    ((flash *)c)->max_gen = fl->gen; /* the next one goes higher still */
+    fill(out, fl);
+    return HXQ_OK;
+}
+
+static void fill(hxq_storage *out, flash *fl)
+{
     out->read = f_read;
     out->append = f_append;
     out->size = f_size;
@@ -409,5 +555,4 @@ hxq_status hxq_storage_flash(const hxq_flash *f, const hxq_allocator *alloc,
     out->truncate = f_truncate;
     out->close = f_close;
     out->ctx = fl;
-    return HXQ_OK;
 }

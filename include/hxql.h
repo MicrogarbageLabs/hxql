@@ -104,20 +104,43 @@ const char *hxq_status_str(hxq_status s);
 hxq_status hxq_storage_ram(const hxq_allocator *alloc, hxq_storage *out);
 
 /*
- * Raw NOR-style flash (hxq_flash, hxq_storage.h), mounted: an erased
- * region is an empty storage. The log is kept in logical blocks, each in
- * one erase block with a 32-byte header (block_size - 32 bytes of data
- * each); a cut-back copies a block, so unsynced data hxql drops is never
+ * Raw NOR-style flash (hxq_flash, hxq_storage.h), mounted. The flash is
+ * two banks, its halves: the database is in one, and a compaction writes
+ * the other. In a bank the log is kept in logical blocks, each in one
+ * erase block with a 32-byte header (block_size - 32 bytes of data each);
+ * a cut-back copies a block, so unsynced data hxql drops is never
  * programmed over. Blocks are taken round robin and erased just before
- * reuse, so wear spreads. One block is kept free for those copies. When
- * the flash is full, an append fails (HXQ_E_IO): compact. sync has
- * nothing to do (programs are synchronous). A mount trims trailing FF
- * bytes, which hxql's synced data never ends with. HXQ_E_INVALID for a
- * geometry under the minimums, HXQ_E_IO if a read fails. The hxq_flash is
- * copied: it need not outlive the call.
+ * reuse, so wear spreads; one is kept free for those copies. When the
+ * bank is full, an append fails (HXQ_E_IO): compact. A sync programs
+ * nothing (programs are synchronous) except, the first time, the bank's
+ * commit word: a mount takes the committed bank with the higher
+ * generation. A mount trims trailing FF bytes, which hxql's synced data
+ * never ends with. An erased flash is an empty storage. HXQ_E_INVALID for
+ * a geometry under the minimums (256-byte blocks, 6 of them), HXQ_E_IO if
+ * a read fails. The hxq_flash is copied: it need not outlive the call.
  */
 hxq_status hxq_storage_flash(const hxq_flash *flash, const hxq_allocator *alloc,
                              hxq_storage *out);
+
+/*
+ * The other bank of the flash storage *cur, erased now, as an empty
+ * storage of the next generation: give it to hxq_compact_to (or
+ * hxq_docs_compact_to), which on success makes it the database's storage
+ * and closes *cur; on failure close it yourself. A compaction cut short
+ * never commits the new bank, so a mount keeps the old one.
+ *
+ *     hxq_storage next;
+ *     if (hxq_storage_flash_other(&cur, &next) == HXQ_OK) {
+ *         if (hxq_compact_to(db, &next) == HXQ_OK)
+ *             cur = next;            (the storage the handle uses now)
+ *         else
+ *             next.close(next.ctx);
+ *     }
+ *
+ * HXQ_E_INVALID if *cur is not a flash storage; HXQ_E_IO if an erase or
+ * read fails; HXQ_E_NOMEM.
+ */
+hxq_status hxq_storage_flash_other(const hxq_storage *cur, hxq_storage *out);
 
 /*
  * A file. flags: HXQ_OPEN_CREATE creates it if missing (otherwise a missing

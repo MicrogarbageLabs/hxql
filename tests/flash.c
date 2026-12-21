@@ -15,6 +15,9 @@
 #include "hxq_internal.h"
 #include "test_alloc.h"
 #include "flash_sim.h"
+#ifdef HXQ_ENABLE_DOCS
+#  include "hxq_doc.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,7 +59,7 @@ HXTEST(arguments)
     ops.block_size = 255;
     HXCHECK_EQ_INT(hxq_storage_flash(&ops, NULL, &st), HXQ_E_INVALID);
     ops = flash_ops(&f);
-    ops.block_count = 2;
+    ops.block_count = 5; /* two banks of at least 3 */
     HXCHECK_EQ_INT(hxq_storage_flash(&ops, NULL, &st), HXQ_E_INVALID);
     ops = flash_ops(&f);
     ops.erase = NULL;
@@ -140,7 +143,7 @@ HXTEST(full_flash)
     hxq_storage st;
     uint8_t b[1000];
     uint64_t n = 0;
-    flash_init(&f, 256, 6); /* 224 bytes a block; one kept free for copies */
+    flash_init(&f, 256, 12); /* a bank of 6, 224 bytes a block; one kept free */
     memset(b, 0x11, sizeof b);
     HXREQUIRE_EQ_INT(mount(&f, &st), HXQ_OK);
     while (st.append(st.ctx, b, 100, NULL) == 0)
@@ -258,6 +261,13 @@ static hxq_status open_db(flash_sim *f, uint32_t ckpt, hxq_storage *st, hxq_db *
     if (s != HXQ_OK)
         st->close(st->ctx);
     return s;
+}
+
+static uint64_t stats_log(hxq_db *db)
+{
+    hxq_stats st;
+    HXCHECK_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    return st.log_bytes;
 }
 
 static int db_is(hxq_db *db, const slot *m)
@@ -493,7 +503,7 @@ HXTEST(wear_spreads)
         HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
     }
     hxq_close(db);
-    for (i = 0; i < 64; i++) {
+    for (i = 0; i < 32; i++) { /* the bank in use */
         if (f.erases[i] < lo)
             lo = f.erases[i];
         if (f.erases[i] > hi)
@@ -526,7 +536,7 @@ HXTEST(wear_spreads_across_remounts)
         HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
     }
-    for (i = 0; i < 64; i++) {
+    for (i = 0; i < 32; i++) { /* the bank in use */
         if (f.erases[i] < lo)
             lo = f.erases[i];
         if (f.erases[i] > hi)
@@ -570,7 +580,8 @@ HXTEST(a_header_whose_crc_fails)
     /* block 5: logical 0, sequence 1000, a wrong CRC */
     memset(h, 0, sizeof h);
     memcpy(h, "HXQF", 4);
-    h[4] = 1;
+    h[4] = 2;                   /* version 2 */
+    hxq__put_u32(h + 12, 1);    /* bank 0's generation */
     hxq__put_u64(h + 16, 1000);
     hxq__put_u32(h + 24, hxq__crc32c(0, h, 24) ^ 1);
     memset(h + 28, 0xFF, 4);
@@ -586,5 +597,398 @@ HXTEST(a_header_whose_crc_fails)
     st.close(st.ctx);
     flash_free(&f);
 }
+
+/* ---- two banks and compaction --------------------------------------------- */
+
+static void churn(hxq_db *db, int rounds)
+{
+    int i;
+    for (i = 0; i < rounds; i++) {
+        char k[16], v[24];
+        sprintf(k, "k%d", i % NK);
+        sprintf(v, "v%d", i);
+        HXREQUIRE_EQ_INT(hxq_put(db, k, (uint32_t)strlen(k), v, (uint32_t)strlen(v)),
+                         HXQ_OK);
+    }
+}
+
+/* Every key and value, as one string. */
+static const char *dump(hxq_db *db)
+{
+    static char out[1 << 14];
+    size_t at = 0;
+    int i;
+    out[0] = 0;
+    for (i = 0; i < NK; i++) {
+        char k[16], v[32];
+        uint32_t n = 0;
+        sprintf(k, "k%d", i);
+        if (hxq_get(db, k, (uint32_t)strlen(k), v, sizeof v, &n) == HXQ_OK)
+            at += (size_t)sprintf(out + at, "%s=%.*s;", k, (int)n, v);
+    }
+    return out;
+}
+
+/* Compact db, whose storage is *cur, into the other bank. */
+static hxq_status compact_flash(hxq_db *db, hxq_storage *cur)
+{
+    hxq_storage next;
+    hxq_status s = hxq_storage_flash_other(cur, &next);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq_compact_to(db, &next);
+    if (s == HXQ_OK)
+        *cur = next;
+    else
+        next.close(next.ctx);
+    return s;
+}
+
+HXTEST(compaction_into_the_other_bank)
+{
+    flash_sim f;
+    hxq_storage st;
+    hxq_db *db = NULL;
+    char want[1 << 14];
+    hxq_stats a, b;
+    uint32_t i, bank1 = 0;
+    flash_init(&f, 512, 200); /* banks of 48000 bytes */
+    HXREQUIRE_EQ_INT(open_db(&f, 0, &st, &db), HXQ_OK);
+    churn(db, 1300);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &a), HXQ_OK);
+    strcpy(want, dump(db));
+    HXCHECK_EQ_INT(compact_flash(db, &st), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &b), HXQ_OK);
+    HXCHECK(b.log_bytes < a.log_bytes / 5);
+    HXCHECK_EQ_STR(dump(db), want);
+    for (i = 100; i < 200; i++) /* the second bank holds it now */
+        bank1 += f.mem[(size_t)i * 512] != 0xFF;
+    HXCHECK(bank1 > 0);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_db(&f, 0, &st, &db), HXQ_OK); /* the mount picks it */
+    HXCHECK_EQ_STR(dump(db), want);
+    HXCHECK_EQ_UINT(stats_log(db), b.log_bytes);
+    churn(db, 500);
+    strcpy(want, dump(db));
+    HXCHECK_EQ_INT(compact_flash(db, &st), HXQ_OK); /* and back to the first */
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_db(&f, 0, &st, &db), HXQ_OK);
+    HXCHECK_EQ_STR(dump(db), want);
+    hxq_close(db);
+    HXCHECK_EQ_INT(f.violations, 0);
+    flash_free(&f);
+}
+
+HXTEST(other_bank_arguments)
+{
+    hxq_storage ram, out;
+    flash_sim f;
+    long fail;
+    HXCHECK_EQ_INT(hxq_storage_flash_other(NULL, &out), HXQ_E_INVALID);
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_storage_flash_other(&ram, &out), HXQ_E_INVALID);
+    ram.close(ram.ctx);
+    flash_init(&f, 256, 12);
+    for (fail = 0;; fail++) { /* allocation failures */
+        counting c;
+        hxq_allocator a = counting_allocator(&c, -1);
+        hxq_flash ops = flash_ops(&f);
+        hxq_storage st;
+        hxq_status s;
+        HXREQUIRE_EQ_INT(hxq_storage_flash(&ops, &a, &st), HXQ_OK);
+        c.calls = 0;
+        c.fail_after = fail;
+        s = hxq_storage_flash_other(&st, &out);
+        if (s == HXQ_OK)
+            out.close(out.ctx);
+        else
+            HXCHECK_EQ_INT(s, HXQ_E_NOMEM);
+        st.close(st.ctx);
+        HXCHECK_EQ_UINT(c.live, 0);
+        if (c.failures == 0)
+            break;
+    }
+    HXCHECK(fail >= 2);
+    flash_free(&f);
+}
+
+/*
+ * A compaction cut at flash operation k (every one in turn, through the
+ * other bank's erase, its writes and its commit): the mount gives the
+ * old bank or the new one, whole, with the same keys; and a compaction
+ * after it works. Done twice: into a fresh bank, and back into a bank with
+ * an older generation in it.
+ */
+static int cut_compaction(long k, int second, int *old_bank, int *new_bank)
+{
+    flash_sim f;
+    hxq_storage st;
+    hxq_db *db = NULL;
+    char want[1 << 14];
+    uint64_t before, compacted;
+    hxq_status s;
+    int came;
+    flash_init(&f, 256, 100); /* banks of 11200 bytes */
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    churn(db, 300);
+    if (second) { /* the first compaction, whole: the next goes back */
+        HXREQUIRE_EQ_INT(compact_flash(db, &st), HXQ_OK);
+        churn(db, 200);
+    }
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    strcpy(want, dump(db));
+    before = stats_log(db);
+    f.cut_at = f.ops + k;
+    s = compact_flash(db, &st);
+    came = f.dead;
+    if (!came)
+        HXREQUIRE_EQ_INT(s, HXQ_OK);
+    compacted = came ? 0 : stats_log(db);
+    hxq_close(db);
+    flash_revive(&f);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    HXCHECK_EQ_STR(dump(db), want);
+    if (stats_log(db) == before)
+        (*old_bank)++;
+    else
+        (*new_bank)++;
+    if (!came)
+        HXCHECK_EQ_UINT(stats_log(db), compacted);
+    /* and on from there: a compaction (over any leftovers), writes */
+    HXREQUIRE_EQ_INT(compact_flash(db, &st), HXQ_OK);
+    churn(db, 50);
+    strcpy(want, dump(db));
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    HXCHECK_EQ_STR(dump(db), want);
+    hxq_close(db);
+    HXCHECK_EQ_INT(f.violations, 0);
+    flash_free(&f);
+    return came;
+}
+
+HXTEST(compaction_cut_at_every_operation, .timeout_ms = 300000)
+{
+    int second;
+    for (second = 0; second < 2; second++) {
+        long k;
+        int old_bank = 0, new_bank = 0;
+        for (k = 0; cut_compaction(k, second, &old_bank, &new_bank); k++)
+            HXREQUIRE(k < 100000);
+        hxtests_note("%s compaction: %ld cuts; %d mounts kept the old bank, %d the new",
+                     second ? "a second" : "a first", k, old_bank, new_bank);
+        HXCHECK(old_bank > 10 && new_bank > 0);
+    }
+}
+
+/* A cut-back inside logical block 0 of a committed bank copies the block:
+ * the copy must carry the commit word, or the next mount would go back to
+ * the older bank. */
+HXTEST(a_cut_back_in_block_0_keeps_the_bank_committed)
+{
+    flash_sim f;
+    hxq_storage st;
+    hxq_db *db = NULL;
+    char want[1 << 14];
+    int i;
+    flash_init(&f, 1024, 20);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    for (i = 0; i < 300; i++) /* the first bank: a long log of three keys */
+        HXREQUIRE_EQ_INT(hxq_put(db, i % 2 ? "k0" : "k3", 2, "value", 5), HXQ_OK);
+    HXREQUIRE_EQ_INT(compact_flash(db, &st), HXQ_OK);
+    HXREQUIRE(stats_log(db) < 1024 - 32 - 100); /* all of it in block 0 */
+    HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put(db, "k1", 2, "gone", 4), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK); /* cut back, in block 0 */
+    HXREQUIRE_EQ_INT(hxq_put(db, "k2", 2, "kept", 4), HXQ_OK);
+    /* Go round the bank, so the old copy of block 0 is erased and reused:
+     * from then on only the new copy can say the bank is committed. */
+    {
+        static char v[900];
+        int r;
+        memset(v, 'x', sizeof v - 1);
+        for (r = 0; r < 20; r++) {
+            HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+            for (i = 0; i < 4; i++)
+                HXREQUIRE_EQ_INT(hxq_put(db, "t", 1, v, sizeof v - 1), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
+        }
+    }
+    strcpy(want, dump(db));
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    HXCHECK_EQ_STR(dump(db), want);
+    hxq_close(db);
+    HXCHECK_EQ_INT(f.violations, 0);
+    flash_free(&f);
+}
+
+/* Cut-backs in the second bank reuse its blocks: they are erased there,
+ * not in the first bank. */
+HXTEST(blocks_reused_in_the_second_bank)
+{
+    flash_sim f;
+    hxq_storage st;
+    hxq_db *db = NULL;
+    char want[1 << 14];
+    static char v[600];
+    int round, i;
+    memset(v, 'w', sizeof v - 1);
+    flash_init(&f, 512, 64);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    churn(db, 100);
+    HXREQUIRE_EQ_INT(compact_flash(db, &st), HXQ_OK); /* now in the second bank */
+    strcpy(want, dump(db));
+    for (round = 0; round < 100; round++) {
+        HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+        for (i = 0; i < 8; i++)
+            HXREQUIRE_EQ_INT(hxq_put(db, "t", 1, v, sizeof v - 1), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    HXCHECK_EQ_STR(dump(db), want);
+    hxq_close(db);
+    HXCHECK_EQ_INT(f.violations, 0);
+    { /* the second bank's blocks went round, but those holding its data */
+        int went = 0;
+        for (i = 32; i < 64; i++)
+            went += f.erases[i] > 0;
+        hxtests_note("%d of the second bank's 32 blocks erased and reused", went);
+        HXCHECK(went >= 24); /* about 7 hold the data and its checkpoint */
+    }
+    flash_free(&f);
+}
+
+/* A block of an older generation in the current bank (a leftover) is not
+ * part of it, even as logical block 0 with the highest sequence. */
+HXTEST(a_leftover_of_another_generation)
+{
+    flash_sim f;
+    hxq_storage st;
+    hxq_db *db = NULL;
+    char want[1 << 14];
+    uint8_t h[32];
+    uint32_t p;
+    flash_init(&f, 512, 40);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    churn(db, 100);
+    HXREQUIRE_EQ_INT(compact_flash(db, &st), HXQ_OK); /* second bank, generation 2 */
+    strcpy(want, dump(db));
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    for (p = 20; p < 40; p++) /* an erased block of the second bank */
+        if (f.mem[(size_t)p * 512] == 0xFF)
+            break;
+    HXREQUIRE(p < 40);
+    memset(h, 0, sizeof h);
+    memcpy(h, "HXQF", 4);
+    h[4] = 2;
+    hxq__put_u32(h + 12, 1); /* generation 1 */
+    hxq__put_u64(h + 16, 1u << 30);
+    hxq__put_u32(h + 24, hxq__crc32c(0, h, 24));
+    memset(h + 28, 0, 4); /* committed, as it once was */
+    memcpy(f.mem + (size_t)p * 512, h, sizeof h);
+    memset(f.mem + (size_t)p * 512 + 32, 0x00, 64);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    HXCHECK_EQ_STR(dump(db), want);
+    hxq_close(db);
+    flash_free(&f);
+}
+
+HXTEST(wear_over_compactions)
+{
+    flash_sim f;
+    hxq_storage st;
+    hxq_db *db = NULL;
+    uint32_t lo = UINT32_MAX, hi = 0, i;
+    int round;
+    flash_init(&f, 512, 40);
+    HXREQUIRE_EQ_INT(open_db(&f, HXQ_CHECKPOINT_NEVER, &st, &db), HXQ_OK);
+    for (round = 0; round < 150; round++) {
+        churn(db, 120);
+        HXREQUIRE_EQ_INT(compact_flash(db, &st), HXQ_OK);
+    }
+    hxq_close(db);
+    for (i = 0; i < 40; i++) {
+        if (f.erases[i] < lo)
+            lo = f.erases[i];
+        if (f.erases[i] > hi)
+            hi = f.erases[i];
+    }
+    hxtests_note("erases per block over 150 compactions: %u to %u", lo, hi);
+    HXCHECK(lo > 20);
+    HXCHECK(hi <= 2 * lo);
+    HXCHECK_EQ_INT(f.violations, 0);
+    flash_free(&f);
+}
+
+#ifdef HXQ_ENABLE_DOCS
+/* Documents on flash: written, indexed, compacted into the other bank,
+ * reopened from the new bank's checkpoint; queries give the same. */
+static const char *query_ids(hxq_docs *d, const char *text)
+{
+    static char out[4096];
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    const void *id;
+    uint32_t idlen;
+    size_t at = 0;
+    HXREQUIRE_EQ_INT(hxq_query_parse(d, text, strlen(text), &q, NULL, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_open(d, "c", q, &cur), HXQ_OK);
+    while (hxq_cursor_next(cur, &id, &idlen, NULL, NULL) == HXQ_OK && at + 16 < sizeof out)
+        at += (size_t)sprintf(out + at, "%u,", (unsigned)((const uint8_t *)id)[idlen - 1]);
+    out[at] = 0;
+    hxq_cursor_close(cur);
+    hxq_query_free(q);
+    return out;
+}
+
+HXTEST(documents_on_flash)
+{
+    flash_sim f;
+    hxq_storage st, next;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    char want[4096];
+    uint64_t n = 0;
+    int i;
+    flash_init(&f, 1024, 120);
+    HXREQUIRE_EQ_INT(open_db(&f, 0, &st, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    for (i = 0; i < 400; i++) {
+        char j[48];
+        sprintf(j, "{\"n\":%d,\"s\":\"%d\"}", (i * 37) % 101, i);
+        HXREQUIRE_EQ_INT(hxq_doc_insert_json(d, "c", j, strlen(j), NULL, NULL), HXQ_OK);
+        if (i % 3 == 2) {
+            uint8_t id[8];
+            hxq_doc_id((uint64_t)i, id);
+            HXREQUIRE_EQ_INT(hxq_doc_delete(d, "c", id, 8), HXQ_OK);
+        }
+    }
+    strcpy(want, query_ids(d, "n >= 20 and n < 60 order by n desc"));
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_E_BUSY); /* docs attached */
+    HXREQUIRE_EQ_INT(hxq_storage_flash_other(&st, &next), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_compact_to(d, &next), HXQ_OK);
+    st = next;
+    HXCHECK_EQ_STR(query_ids(d, "n >= 20 and n < 60 order by n desc"), want);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_db(&f, 0, &st, &db), HXQ_OK);
+    {
+        hxq_stats s;
+        hxq_get_stats(db, &s);
+        HXCHECK(s.checkpoint_at > 0); /* the compaction's */
+    }
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "c", &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 400 - 133);
+    HXCHECK_EQ_STR(query_ids(d, "n >= 20 and n < 60 order by n desc"), want);
+    hxq_docs_close(d);
+    hxq_close(db);
+    HXCHECK_EQ_INT(f.violations, 0);
+    flash_free(&f);
+}
+#endif
 
 HXTESTS_MAIN()

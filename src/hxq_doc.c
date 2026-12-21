@@ -833,6 +833,19 @@ hxq_status hxq_docs_close(hxq_docs *docs)
     return HXQ_OK;
 }
 
+hxq_status hxq_docs_compact_to(hxq_docs *docs, const hxq_storage *dst)
+{
+    hxq_status s;
+    if (!docs)
+        return HXQ_E_INVALID;
+    if (docs->cursors)
+        return HXQ_E_BUSY;
+    s = hxq__compact_to_raw(docs->db, dst);
+    if (s == HXQ_OK) /* records moved: indexes are built again when needed */
+        hxq__docs_ix_unbuild(docs);
+    return s;
+}
+
 hxq_status hxq_docs_compact(hxq_docs *docs)
 {
     if (!docs)
