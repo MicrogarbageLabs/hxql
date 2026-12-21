@@ -249,6 +249,12 @@ hxq_status hxq__file_compact_commit(hxq_storage *st, hxq_storage *tmp,
 void hxq__file_compact_abort(const hxq_storage *st, hxq_storage *tmp);
 void hxq__file_remove_leftover(const hxq_storage *st);
 
+/* For a shared reader: if the path now names another file than `st` reads
+ * (a writer compacted), open that one read-only and unlocked as *out, and
+ * *replaced = 1. No file there, or the same one: *replaced = 0. */
+hxq_status hxq__file_reopen_if_replaced(const hxq_storage *st, hxq_storage *out,
+                                        int *replaced);
+
 /* ---- the store, for the documents layer (hxq_db.c) ---------------------- */
 
 /* hxq_put / hxq_delete without the reserved-key check: keys starting with

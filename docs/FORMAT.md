@@ -219,6 +219,15 @@ transaction's COMMIT and the sync after it reached the medium leaves an
 unfinished transaction with no marker after it: it is dropped, all of it.
 A transaction is all or nothing.
 
+**Readers beside a writer.** A reader that runs while a writer appends
+(hxql's shared readers) reads only up to the stream's last valid marker:
+a writer never cuts the stream back below its last marker (a rollback, an
+undone write and recovery all cut only after it; a compaction writes a
+new stream), and only whole transactions come before a marker. It finds
+that marker by searching back from the end, and treats whatever follows
+it as not there yet. A record it cannot read whole after the marker is
+the writer still appending, not damage; damage before it is.
+
 What this cannot see: a crash that loses the last marker together with
 everything after the previous synced point looks like an unsynced tail, so
 a stream truncated by damage exactly there is accepted, shorter.

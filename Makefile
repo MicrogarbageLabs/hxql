@@ -71,7 +71,7 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
-TEST_SUITES := core format index storage kv txn nomem crash lockfcntl
+TEST_SUITES := core format index storage kv txn shared nomem crash lockfcntl
 ifeq ($(DOCS),1)
 TEST_SUITES += cbor json docs query ql dindex doctxn
 endif
@@ -82,6 +82,7 @@ SRC_index  := tests/index.c $(CORE)
 SRC_storage := tests/storage.c $(CORE)
 SRC_kv      := tests/kv.c $(CORE)
 SRC_txn     := tests/txn.c $(CORE)
+SRC_shared  := tests/shared.c $(CORE)
 SRC_nomem   := tests/nomem.c $(CORE)
 SRC_crash   := tests/crash.c $(CORE)
 # storage.c again, with the POSIX file lock forced onto fcntl record locks
@@ -141,7 +142,16 @@ WIN_SUITES := $(filter-out lockfcntl,$(TEST_SUITES)) # POSIX-only variant
 test-win: $(WIN_SUITES:%=$(WT)/run_tests_%.exe)
 	@for t in $(WIN_SUITES); do echo "== $$t (windows)"; $(WINE) $(WT)/run_tests_$$t.exe || exit 1; done
 
+# ---- threads under ThreadSanitizer (POSIX): a writer and shared readers ------------------
+TS := $(B)/tsan
+$(TS)/run_tests_threads: tests/threads.c $(CORE) $(WIN_HXDS) $(wildcard include/*.h src/*.h tests/*.h)
+	@mkdir -p $(@D)
+	$(CC) $(TWARN) -O1 -g -fsanitize=thread -pthread $(TINC) tests/threads.c $(CORE) $(WIN_HXDS) -o $@
+# setarch -R: newer kernels randomise mmap more than TSan accepts
+test-tsan: $(TS)/run_tests_threads
+	setarch -R $(TS)/run_tests_threads
+
 clean:
 	rm -rf $(B)
 
-.PHONY: all lib examples test test-alone test-win clean
+.PHONY: all lib examples test test-alone test-win test-tsan clean

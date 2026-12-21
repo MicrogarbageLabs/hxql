@@ -235,6 +235,22 @@ static hxq_status os_open_tmp(const file *f, fd_t *out)
     return os_create(f->tmp, CREATE_ALWAYS, 0, out);
 }
 
+/* The file the path names now, read-only. */
+static hxq_status os_create_ro(const file *f, fd_t *out)
+{
+    return os_create(f->path, OPEN_EXISTING, 1, out);
+}
+
+/* Are a and b the same file? -1 if that cannot be told. */
+static int os_same(fd_t a, fd_t b)
+{
+    BY_HANDLE_FILE_INFORMATION x, y;
+    if (!GetFileInformationByHandle(a, &x) || !GetFileInformationByHandle(b, &y))
+        return -1;
+    return x.dwVolumeSerialNumber == y.dwVolumeSerialNumber &&
+           x.nFileIndexHigh == y.nFileIndexHigh && x.nFileIndexLow == y.nFileIndexLow;
+}
+
 static int os_move(const file *f)
 {
     return MoveFileExW(f->tmp, f->path,
@@ -245,13 +261,16 @@ static int os_move(const file *f)
  * Rename the temp over the database. Windows may refuse to replace a file
  * that is open (without POSIX rename semantics), so if the first try fails
  * the old handle is closed (*closed_old) and the rename tried again; if
- * that fails too, the old file is reopened and relocked. (Not seen under
- * wine, whose rename always succeeds: unverified on real Windows.)
- * 0: renamed; -1: not renamed, f->fd the old file; -3: not renamed, and the
- * old file could not be reopened: the storage is lost.
+ * that fails too, the old file is reopened and relocked. Another handle
+ * on the file (a shared reader) makes Windows refuse the rename (seen under
+ * wine): -4 then, so that the compaction is HXQ_E_BUSY.
+ * 0: renamed; -1: not renamed, f->fd the old file; -4: the same, refused
+ * because the file is in use; -3: not renamed, and the old file could not
+ * be reopened: the storage is lost.
  */
 static int os_replace(file *f, int *closed_old)
 {
+    DWORD err;
     *closed_old = 0;
     if (os_move(f))
         return 0;
@@ -261,10 +280,13 @@ static int os_replace(file *f, int *closed_old)
     *closed_old = 1;
     if (os_move(f))
         return 0;
+    err = GetLastError();
     if (os_create(f->path, OPEN_EXISTING, 0, &f->fd) == HXQ_OK) {
         if (!f->locked || os_lock(f->fd, 1) == HXQ_OK) {
             *closed_old = 0;
-            return -1;
+            return (err == ERROR_ACCESS_DENIED || err == ERROR_SHARING_VIOLATION)
+                       ? -4
+                       : -1;
         }
         os_close(f->fd);
     }
@@ -461,6 +483,15 @@ static hxq_status os_open(file *f, uint32_t flags, fd_t *out)
     return HXQ_OK;
 }
 
+static hxq_status os_create_ro(const file *f, fd_t *out)
+{
+    int fd = os_open_raw(f->path, O_RDONLY);
+    if (fd < 0)
+        return errno == ENOENT ? HXQ_NOT_FOUND : HXQ_E_IO;
+    *out = fd;
+    return HXQ_OK;
+}
+
 static hxq_status os_open_tmp(const file *f, fd_t *out)
 {
     int fd = os_open_raw(f->tmp, O_RDWR | O_CREAT | O_TRUNC);
@@ -484,6 +515,14 @@ static int os_replace(file *f, int *closed_old)
 static void os_remove_tmp(const file *f)
 {
     unlink(f->tmp);
+}
+
+static int os_same(fd_t a, fd_t b)
+{
+    struct stat x, y;
+    if (fstat(a, &x) != 0 || fstat(b, &y) != 0)
+        return -1;
+    return x.st_dev == y.st_dev && x.st_ino == y.st_ino;
 }
 
 #endif
@@ -513,9 +552,14 @@ static int file_append(void *ctx, const void *buf, size_t n, uint64_t *offset)
     return 0;
 }
 
+/* A writable file's size is what this adapter wrote; a read-only one may
+ * grow under it (a shared reader's writer), so it is asked again. */
 static int file_size(void *ctx, uint64_t *size)
 {
-    *size = ((file *)ctx)->size;
+    file *f = (file *)ctx;
+    if (f->readonly && os_size(f->fd, &f->size) != 0)
+        return -1;
+    *size = f->size;
     return 0;
 }
 
@@ -648,8 +692,8 @@ hxq_status hxq__file_compact_commit(hxq_storage *st, hxq_storage *tmp,
     int closed_old, r = os_replace(f, &closed_old);
 
     *switched = 0;
-    if (r == -1)
-        return HXQ_E_IO; /* nothing changed: the caller aborts */
+    if (r == -1 || r == -4) /* nothing changed: the caller aborts */
+        return r == -4 ? HXQ_E_BUSY : HXQ_E_IO;
     if (r == -3) {
         *switched = -1; /* the old file is lost: the caller fails the handle */
         f->fd = t->fd;  /* the temp's descriptor, so close has one to close */
@@ -669,6 +713,56 @@ hxq_status hxq__file_compact_commit(hxq_storage *st, hxq_storage *tmp,
     hxq__free(&mem, t, sizeof *t);
     *switched = 1;
     return r == 0 ? HXQ_OK : HXQ_E_IO;
+}
+
+hxq_status hxq__file_reopen_if_replaced(const hxq_storage *st, hxq_storage *out,
+                                        int *replaced)
+{
+    const file *f = (const file *)st->ctx;
+    hxq_mem mem = f->mem;
+    file *n;
+    fd_t fd;
+    int same;
+    hxq_status s;
+
+    *replaced = 0;
+    s = os_create_ro(f, &fd);
+    if (s == HXQ_NOT_FOUND)
+        return HXQ_OK; /* no file there now: keep reading this one */
+    if (s != HXQ_OK)
+        return s;
+    same = os_same(f->fd, fd);
+    if (same != 0) {
+        os_close(fd);
+        return same < 0 ? HXQ_E_IO : HXQ_OK;
+    }
+    n = (file *)hxq__alloc(&mem, sizeof *n);
+    if (n) {
+        memset(n, 0, sizeof *n);
+        n->names = (name_t *)hxq__alloc(&mem, f->names_bytes);
+    }
+    if (!n || !n->names) {
+        if (n)
+            hxq__free(&mem, n, sizeof *n);
+        os_close(fd);
+        return HXQ_E_NOMEM;
+    }
+    memcpy(n->names, f->names, f->names_bytes);
+    n->names_bytes = f->names_bytes;
+    n->path = n->names + (f->path - f->names);
+    n->tmp = n->names + (f->tmp - f->names);
+    n->dir = f->dir ? n->names + (f->dir - f->names) : NULL;
+    n->mem = mem;
+    n->fd = fd;
+    n->readonly = 1;
+    n->locked = 0;
+    if (os_size(fd, &n->size) != 0) {
+        file_close(n);
+        return HXQ_E_IO;
+    }
+    file_fill(out, n);
+    *replaced = 1;
+    return HXQ_OK;
 }
 
 void hxq__file_remove_leftover(const hxq_storage *st)

@@ -49,8 +49,13 @@ hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out)
     r = *in;
 
     if (r.flags & ~(HXQ_OPEN_CREATE | HXQ_OPEN_READONLY | HXQ_OPEN_RAM |
-                    HXQ_OPEN_SYNC_WRITES | HXQ_OPEN_NOLOCK))
+                    HXQ_OPEN_SYNC_WRITES | HXQ_OPEN_NOLOCK | HXQ_OPEN_SHARED))
         return HXQ_E_INVALID;
+    if (r.flags & HXQ_OPEN_SHARED) {
+        if (r.flags & HXQ_OPEN_CREATE)
+            return HXQ_E_INVALID;
+        r.flags |= HXQ_OPEN_READONLY;
+    }
     if ((r.flags & HXQ_OPEN_RAM) &&
         ((r.flags & HXQ_OPEN_READONLY) || r.storage))
         return HXQ_E_INVALID;

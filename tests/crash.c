@@ -8,6 +8,8 @@
  * trials compact (hxq_compact_to) onto a second medium along the way. Some
  * writes are in transactions: a prefix never ends inside one, a rolled
  * back one never happened, and one still open at the crash must vanish.
+ * A shared reader follows the writer, and must always see exactly the
+ * state at the last sync; so must one opened on the crashed image.
  *
  * Public domain (CC0). No warranty.
  */
@@ -208,6 +210,20 @@ static int db_matches(hxq_db *db, const slot *s)
 
 static medium live_m, alt_m, crashed_m, hurt_m;
 static int compactions, txn_commits, txn_rollbacks, txn_open_at_crash;
+static int reader_checks;
+
+/* A shared reader on medium m. */
+static hxq_db *open_reader(medium *m, hxq_storage *st)
+{
+    hxq_options o;
+    hxq_db *rd = NULL;
+    *st = storage_of(m);
+    hxq_options_init(&o);
+    o.storage = st;
+    o.flags = HXQ_OPEN_SHARED;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &rd), HXQ_OK);
+    return rd;
+}
 static uint8_t *hurt_buf;
 static write_op writes[MAXW];
 static char allowed[MAXW + 1]; /* a prefix of this many writes may be the state */
@@ -223,6 +239,8 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     char k[256];
     int nw = 0, synced = 0, steps, i, j, sync_writes, found = -1;
     int in_txn = 0, txn_from = 0;
+    hxq_db *rd;
+    hxq_storage rst;
     medium *cur;
     int readonly;
 
@@ -236,6 +254,7 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     o.storage = &st;
     o.flags = sync_writes ? HXQ_OPEN_SYNC_WRITES : 0;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    rd = open_reader(cur, &rst);
 
     allowed[0] = 1;
     steps = 1 + (int)(rnd() % 40);
@@ -277,6 +296,8 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
             dst = storage_of(next);
             HXREQUIRE_EQ_INT(hxq_compact_to(db, &dst), HXQ_OK);
             cur = next;
+            hxq_close(rd); /* a custom storage: no path to follow */
+            rd = open_reader(cur, &rst);
             synced = nw; /* a compaction's log is synced */
             compactions++;
             continue;
@@ -309,7 +330,14 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
         allowed[nw] = !in_txn;
         if (sync_writes && !in_txn)
             synced = nw;
+        if (rnd() % 3 == 0) { /* the reader: exactly the last sync */
+            HXREQUIRE_EQ_INT(hxq_refresh(rd), HXQ_OK);
+            replay(writes, synced, model);
+            HXREQUIRE(db_matches(rd, model));
+            reader_checks++;
+        }
     }
+    hxq_close(rd);
     if (in_txn && nw > txn_from)
         txn_open_at_crash++;
 
@@ -333,6 +361,12 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
         HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_E_CORRUPT);
         (*damaged)++;
     }
+
+    /* Before any writer recovers it, a shared reader sees the last sync. */
+    rd = open_reader(&crashed_m, &rst);
+    replay(writes, synced, model);
+    HXREQUIRE(db_matches(rd, model));
+    hxq_close(rd);
 
     readonly = (int)(rnd() % 2);
     st = storage_of(&crashed_m);
@@ -389,6 +423,8 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     hxtests_note("transactions: %d committed, %d rolled back, %d open at the crash",
                  txn_commits, txn_rollbacks, txn_open_at_crash);
     HXCHECK(txn_commits > 300 && txn_rollbacks > 100 && txn_open_at_crash > 100);
+    hxtests_note("%d checks of a shared reader along the way", reader_checks);
+    HXCHECK(reader_checks > 5000);
     free(live_m.data);
     free(alt_m.data);
     free(crashed_m.data);

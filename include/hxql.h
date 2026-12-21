@@ -51,6 +51,8 @@ typedef enum hxq_status
 #define HXQ_OPEN_NOLOCK   0x10u /* the file adapter takes no lock: for file
                                    systems without locks; you keep writers
                                    apart yourself */
+#define HXQ_OPEN_SHARED   0x20u /* a reader beside a writer: read-only, no
+                                   lock, sees the last sync (hxq_refresh) */
 
 /* Limits. The defaults apply when an option is 0; the caps are hard. */
 #define HXQ_DEFAULT_MAX_KEY   (1u << 10) /* 1 KiB */
@@ -102,8 +104,9 @@ hxq_status hxq_storage_ram(const hxq_allocator *alloc, hxq_storage *out);
  *
  * Locking: a writable open takes an exclusive lock on the file, a read-only
  * one a shared lock, held until close; a conflict is HXQ_E_LOCKED. So one
- * writer, or any number of readers. A process that dies lets its locks go.
- * Linux and Windows: two opens in one process conflict too. Other POSIX
+ * writer, or any number of readers. (hxq_open with HXQ_OPEN_SHARED opens
+ * the file with HXQ_OPEN_NOLOCK: a shared reader keeps nobody out.) A
+ * process that dies lets its locks go. Linux and Windows: two opens in one process conflict too. Other POSIX
  * systems use fcntl record locks, which only keep other processes out, and
  * which a process loses when it closes any descriptor of that file: do not
  * open one database twice in one process there.
@@ -230,8 +233,9 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
  * except: if the rename happened but the directory sync after it failed,
  * the handle uses the new log and turns failed (HXQ_E_IO), as after any
  * failed sync. Needs memory for a second index while it runs.
- * HXQ_E_BUSY while an iterator or a transaction is open, HXQ_E_READONLY on
- * a read-only handle.
+ * HXQ_E_BUSY while an iterator or a transaction is open, or (Windows) while
+ * a shared reader has the file open, which keeps Windows from renaming over
+ * it; HXQ_E_READONLY on a read-only handle.
  */
 hxq_status hxq_compact(hxq_db *db);
 
@@ -285,6 +289,32 @@ hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
 hxq_status hxq_begin(hxq_db *db);
 hxq_status hxq_commit(hxq_db *db);
 hxq_status hxq_rollback(hxq_db *db);
+
+/* ---- shared readers ----------------------------------------------------------- */
+
+/*
+ * A reader that runs beside a writer: open with HXQ_OPEN_SHARED (which is
+ * read-only; with HXQ_OPEN_CREATE it is HXQ_E_INVALID). It takes no lock,
+ * so it never keeps a writer out, and no writer keeps it out; a plain
+ * read-only open still does both. It sees the database as of the writer's
+ * last hxq_sync (or hxq_close, or synced write or commit): never part of a
+ * transaction, never a write that is still unsynced. A database of format
+ * 1 (no sync markers) is HXQ_E_FORMAT.
+ *
+ * hxq_refresh catches up to the writer's newest sync, all or nothing:
+ * HXQ_E_NOMEM leaves the reader where it was; HXQ_E_CORRUPT if synced data
+ * is damaged (nothing changes); a read error turns the handle failed. If
+ * the writer compacted, the file now at the path is read from scratch,
+ * into a second index swapped in when done (the reader keeps the old,
+ * intact file until then). On Windows a writer cannot compact while a
+ * shared reader has the file open (HXQ_E_BUSY). HXQ_E_BUSY while an iterator or a docs handle
+ * is open on the reader; HXQ_E_INVALID on a handle that is not shared.
+ *
+ * Handles share nothing: a writer handle and shared readers in one
+ * process may each be used from their own thread (one thread at a time
+ * per handle).
+ */
+hxq_status hxq_refresh(hxq_db *db);
 
 /* ---- iteration ---------------------------------------------------------------- */
 

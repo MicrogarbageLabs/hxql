@@ -1,7 +1,8 @@
 /*
  * nomem: allocation failure at every allocation hxql makes. One script uses
  * the whole API: open, puts that grow the storage and the index, overwrites,
- * deletes, transactions (committed and rolled back), get_alloc, iteration, compaction, close, and a reopen that
+ * deletes, transactions (committed and rolled back), get_alloc, a shared
+ * reader's refreshes (files), iteration, compaction, close, and a reopen that
  * rebuilds. It runs
  * once per allocation, with that allocation failing, until a run makes no
  * failing call. Each storage (RAM, RAM with HXQ_OPEN_SYNC_WRITES, file, a
@@ -266,6 +267,82 @@ static void transaction(run *r, hxq_db *db, int commit)
     agree(r, db);
 }
 
+/*
+ * Refresh a shared reader whose state is `seen_*` (the model when it last
+ * refreshed): it then agrees with the model, or (NOMEM) still with what it
+ * saw; in the fail-once mode a second try must work.
+ */
+static void refresh_reader(run *r, hxq_db *rd, int *seen_present,
+                           char (*seen_val)[48])
+{
+    static int now_present[NK];
+    static char now_val[NK][48];
+    hxq_status s = hxq_refresh(rd);
+    if (!ok_or_nomem(r, s, HXQ_OK)) {
+        memcpy(now_present, r->present, sizeof now_present);
+        memcpy(now_val, r->val, sizeof now_val);
+        memcpy(r->present, seen_present, sizeof now_present);
+        memcpy(r->val, seen_val, sizeof now_val);
+        agree(r, rd); /* where it was */
+        memcpy(r->present, now_present, sizeof now_present);
+        memcpy(r->val, now_val, sizeof now_val);
+        if (!r->c.fail_once)
+            return;
+        HXREQUIRE_EQ_INT(hxq_refresh(rd), HXQ_OK);
+    }
+    agree(r, rd);
+    memcpy(seen_present, r->present, sizeof now_present);
+    memcpy(seen_val, r->val, sizeof now_val);
+}
+
+/* A shared reader beside a writer on the file: it sees what the writer
+ * synced, and a refresh (or, after a compaction, the switch to the new
+ * file) that fails for memory leaves it where it was. */
+static void shared_reader(run *r)
+{
+    static int seen_present[NK];
+    static char seen_val[NK][48];
+    hxq_db *rd, *db;
+    char v[48];
+    int i;
+
+    rd = open_retry(r, HXQ_OPEN_SHARED);
+    if (!rd)
+        return;
+    agree(r, rd);
+    memcpy(seen_present, r->present, sizeof seen_present);
+    memcpy(seen_val, r->val, sizeof seen_val);
+    db = open_retry(r, 0);
+    if (!db) {
+        hxq_close(rd);
+        return;
+    }
+    for (i = 0; i < NK; i += 2) { /* new keys: the reader's index grows */
+        sprintf(v, "for the reader %d", i);
+        put(r, db, i, v);
+    }
+    del(r, db, 3);
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK); /* a file's marker needs no memory */
+    refresh_reader(r, rd, seen_present, seen_val);
+#ifdef _WIN32
+    /* Windows will not rename over the file while the reader has it. */
+    {
+        hxq_status c = hxq_compact(db); /* or out of memory before that */
+        if (c == HXQ_E_NOMEM)
+            r->nomems++;
+        else
+            HXREQUIRE_EQ_INT(c, HXQ_E_BUSY);
+    }
+#else
+    compact(r, db);
+#endif
+    put(r, db, 7, "after the compaction");
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    refresh_reader(r, rd, seen_present, seen_val);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(rd), HXQ_OK);
+}
+
 static void script(run *r)
 {
     hxq_db *db;
@@ -317,6 +394,8 @@ static void script(run *r)
     get_alloc_all(r, db);
     iterate(r, db, 1);
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+
+    shared_reader(r);
 }
 
 /* One run with allocation `fail` failing; returns 1 if it never came. */

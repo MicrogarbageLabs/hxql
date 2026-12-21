@@ -721,6 +721,40 @@ HXTEST(damage_in_and_around_transactions)
     }
 }
 
+/* A read that fails while a writable open scans transactions is an I/O
+ * error: never damage, so nothing is cut off. */
+HXTEST(read_errors_at_open_cut_nothing)
+{
+    uint8_t img[1024];
+    uint64_t t2, end;
+    size_t n = two_transactions(img, sizeof img, &t2, &end);
+    long k;
+    int ios = 0;
+    for (k = 0;; k++) {
+        spy f;
+        hxq_storage st;
+        hxq_db *db = NULL;
+        hxq_status s;
+        spy_load(&f, &st, img, n);
+        f.fail_read = k;
+        s = open_on(&st, 0, &db);
+        f.paused = 1; /* the checks below read without failing */
+        if (s == HXQ_OK) {
+            HXCHECK_EQ_STR(dump(db), "a=2;b=1;c=2;");
+            hxq_close(db);
+        } else {
+            HXCHECK_EQ_INT(s, HXQ_E_IO);
+            HXCHECK_EQ_UINT(spy_size(&f), n); /* untouched */
+            ios++;
+        }
+        spy_free(&f);
+        if (s == HXQ_OK && f.reads <= k)
+            break; /* the failing read never came */
+        HXREQUIRE(k < 10000);
+    }
+    HXCHECK(ios > 10);
+}
+
 /* Build a 3.0 log by hand: records appended to img at *n. */
 static void add_rec(uint8_t *img, size_t *n, uint8_t op, uint64_t txn,
                     const char *k, const char *v)

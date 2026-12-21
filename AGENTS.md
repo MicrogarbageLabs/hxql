@@ -50,6 +50,10 @@ its milestones in order, one commit each.
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`
   does the same for documents (a docs build only).
+- `tests/shared.c` covers shared readers (`HXQ_OPEN_SHARED`, `hxq_refresh`):
+  a reader sees exactly the writer's state at its last sync. `make
+  test-tsan` runs `tests/threads.c` (a writer and readers on threads)
+  under ThreadSanitizer, POSIX only, outside `make test`.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

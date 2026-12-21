@@ -11,7 +11,7 @@ the log), put, get, get_alloc, delete, exists, count, iteration, sync,
 stats, compaction and close, on the RAM or file storage adapters (POSIX
 and Win32) or your own; sync markers, crash recovery, and file locking.
 Phase 4 is done too: transactions (format 3.0), on keys and on
-documents. Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
+documents. Phase 5 has begun: shared readers beside a writer, on keys. Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
 is done too: documents in named collections, CBOR or JSON in, canonical
 CBOR or JSON out, number ids; queries (comparisons, `in`, `exists`, and /
 or / not, parameters, order by, limit, offset) built in C or written in a
@@ -75,11 +75,15 @@ one.
   over the database, so a crash leaves one or the other), and
   `hxq_compact_to` does it into a storage of yours. Nothing compacts
   behind your back. The index is rebuilt in memory on every open.
-* **One writer, or many readers.** A file is locked while open: a second
-  writer, or a writer while readers have it, gets `HXQ_E_LOCKED`, in this
-  process or another (on Linux and Windows; elsewhere on POSIX, only other
-  processes are kept out). `HXQ_OPEN_NOLOCK` skips the lock. A handle is
-  not thread-safe: one thread at a time.
+* **One writer, and readers beside it.** A file is locked while open: a
+  second writer, or a writer while plain read-only handles have it, gets
+  `HXQ_E_LOCKED`, in this process or another (on Linux and Windows;
+  elsewhere on POSIX, only other processes are kept out).
+  `HXQ_OPEN_NOLOCK` skips the lock. A shared reader (`HXQ_OPEN_SHARED`)
+  takes none: it runs beside the writer, in another process or thread,
+  sees the database as of the writer's last sync (never part of a
+  transaction), and catches up with `hxq_refresh`. A handle is not
+  thread-safe, but handles share nothing: one thread per handle.
 
 ## Using it
 
@@ -96,6 +100,7 @@ make test-alone   # the same binaries without hxci
 make lib          # build/libhxql.a (DOCS=0: without the documents layer)
 make examples     # build/examples/kv_basic
 make test-win     # the suites for Windows (MinGW-w64), run under wine
+make test-tsan    # a writer and shared readers on threads, under ThreadSanitizer
 ```
 
 Tests use [hxci](https://github.com/MicrogarbageLabs/hxci)'s `hxtests.h`

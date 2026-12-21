@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is under way: milestone 19 is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -283,3 +283,74 @@ The documents layer keeps state beside the log (collections, ids, secondary inde
 18. Documents in transactions: `hxq_docs_begin` / `hxq_docs_commit` / `hxq_docs_rollback` *(default)*, with the layer's state (collections, next ids, secondary indexes) put back by a rollback. Tests: random document writes in transactions, queries after rollbacks equal to those before, with and without indexes, the crash simulator over document transactions, nomem. Done. A docs transaction is a store transaction the layer begins (`hxq__begin_raw`) and alone ends: `hxq_commit` / `hxq_rollback` are `HXQ_E_BUSY` for it, and `hxq_begin` stays `HXQ_E_BUSY` while a docs handle is attached, so with documents every transaction goes through the layer (plain `hxq_put` / `hxq_delete` inside it are part of it). `hxq_docs_begin` is also `HXQ_E_BUSY` with a cursor open or a second docs handle attached (which a rollback would leave stale). Each collection notes whether the open transaction wrote to it, to know which built indexes stay valid. Tests: `tests/doctxn.c` (commit and reopen, a rollback back to the same collections, counts, number ids, index declarations, queries and log size, which built indexes survive (moved only onto the same declaration), the status rules, a collection drop all or nothing and cut at every byte, 20000 random steps on a database with an index and one without against a model, 165 allocation points failed once and from there on, ending in a commit or a rollback); `tests/crash.c`'s 1500 document power cuts now include transactions, committed, rolled back (checked in memory too) and open at the crash.
 
 Phase 4 is complete.
+
+## 11. Phase 5: concurrent readers
+
+Decided (2026-12-20): Phase 5 lets **readers run while a writer writes**, on the same file, in other processes or in the same one. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### Shape
+
+* **Shared readers** *(default)*: a new open flag, `HXQ_OPEN_SHARED`, implies `HXQ_OPEN_READONLY`. A shared reader sees the database as of the writer's last sync marker, and catches up with `hxq_refresh(db)`. It never blocks the writer, and the writer never blocks it. A plain read-only open is unchanged: it still excludes a writer, and still reads valid records past the last marker.
+* **Why the last marker is safe to read up to**: no writer ever cuts the log back below its last valid marker. A rollback cuts back only a transaction, and a transaction holds no marker. A failed write's undo and recovery's truncation both start past the last marker. Compaction writes a new file and renames it over the old one. So everything up to a marker stays put while the writer goes on, and a marker only ever follows whole transactions. A shared reader therefore sees only synced (or syncing) single writes and whole committed transactions. It never sees part of a transaction, or a write that a rollback will take back.
+* **Threads**: handles share nothing (no globals), so a writer handle and shared reader handles in one process can each be used from their own thread. One handle is still one thread at a time. This is documented, and a test runs it under ThreadSanitizer (POSIX).
+* **Formats**: a shared open of a 1.x file, which has no markers, is `HXQ_E_FORMAT`. 2.0 and 3.0 files work.
+
+### Refresh
+
+* `hxq_refresh(db)` on a shared handle: check the records after the reader's end up to the furthest valid marker, then apply them. A record that cannot be read whole past that marker is the writer still appending, not damage. Damage before a marker is `HXQ_E_CORRUPT`, as at open.
+* **All or nothing**: room in the index is reserved for every PUT in the span before anything is applied, so `HXQ_E_NOMEM` leaves the reader where it was. An I/O error fails the handle. `HXQ_E_BUSY` while an iterator is open on the reader (its index must hold still). `HXQ_E_INVALID` on a handle that is not shared.
+* **Compaction**: the writer's compaction renames a new file over the old one. The reader's open file stays the old file, intact and frozen, so the reader keeps reading the database as it was. A refresh that finds the path now names another file *(default)* opens the new one, scans it into a new index, and swaps both in, as compaction itself does: on any failure the reader keeps the old file. Custom storages have no path: their refresh only reads what was appended.
+* **Windows**: renaming over a file that a reader has open needs every handle to allow deleting. The adapter already opens with `FILE_SHARE_DELETE`; whether the rename succeeds is to be checked under wine. If Windows refuses, the writer's compaction returns `HXQ_E_BUSY` while shared readers have the file *(default)*.
+
+### Locks
+
+* A writer takes the exclusive lock as now, and a plain read-only open takes the shared lock, so they still exclude each other.
+* A shared reader takes no lock: nothing it does needs excluding. A writer that opens after a crash truncates only past the last marker and deletes only a leftover `<path>.compact`, so a shared reader is never hurt by it.
+
+### Documents
+
+* A docs handle on a shared database is read-only: every write is `HXQ_E_READONLY`, and transactions too. Queries work as on any handle.
+* `hxq_docs_refresh(docs)` refreshes the database, then *(default)* rebuilds the layer's state (collections, counts, ids, index declarations) by the open's scan into a new table, swapped in on success. Built indexes are built again when next wanted. This costs time in proportion to the documents; keeping indexes up to date record by record is left for later. If the KV refresh succeeds and the docs rebuild runs out of memory, the docs handle is marked stale, and every later docs call tries the rebuild again first (`HXQ_E_NOMEM` until it fits). A query never sees collections that disagree with the store.
+
+### Milestones (each a separate commit)
+
+19. Shared readers on the key-value store: `HXQ_OPEN_SHARED`, reading up to the last marker, `hxq_refresh` (all or nothing), the lock rules, compaction seen by a refresh. Tests:
+    * a writer and shared readers as separate handles in one process, and across `fork`;
+    * random runs where, after every refresh, a reader equals the writer's state at its last sync (the model keeps the state at each sync), with transactions committed, rolled back and left open;
+    * a custom storage that shows a reader half of an append;
+    * compaction under open readers, including Windows under wine;
+    * a writer that crashes while readers are open (the crash simulator);
+    * allocation failure in a refresh (nomem);
+    * a writer thread and reader threads under ThreadSanitizer (POSIX).
+
+    Done. `HXQ_OPEN_SHARED` (it implies `HXQ_OPEN_READONLY`; with `HXQ_OPEN_CREATE` or `HXQ_OPEN_RAM` it is `HXQ_E_INVALID`) and `hxq_refresh` in `include/hxql.h`. Changes and findings:
+    * The last marker is found by searching back from the end in 4 KiB pieces that overlap by a marker's size less one.
+    * A writer may cut its unsynced tail back (a rollback) while a reader reads it, so a read that fails during that search is tried again with the storage's new size, up to 8 times.
+    * A refresh checks the new records first, counting the puts, reserves that many index slots, then applies them. A read error in the apply step fails the handle.
+    * The file adapter asks the OS for a read-only file's size again at each `size()` call.
+    * A compaction seen by a refresh: the file now at the path is opened as a second shared handle, whose storage and index are swapped in.
+    * Windows (wine) refuses to rename over a file another handle has open, so a writer's compaction is `HXQ_E_BUSY` while shared readers have the file, as planned for that case.
+    * Found and fixed a bug from milestone 17: a read error at a transaction's first record or at its COMMIT was taken for damage, so a writable open could cut committed transactions off as an unsynced tail. Read errors now pass through.
+
+    Tests: `tests/shared.c` covers:
+    * handles in one process on a file;
+    * a log opened, and refreshed as it grows, at every cut;
+    * a last marker across a read piece;
+    * a tail that shrinks while read;
+    * damage before a marker;
+    * read failures in a refresh;
+    * compaction under readers (Windows: `HXQ_E_BUSY`);
+    * allocation failures in a refresh, plain and after a compaction;
+    * a writer in a forked process.
+
+    Elsewhere:
+    * `tests/threads.c`, run by `make test-tsan`: three reader threads and a writer thread.
+    * `tests/txn.c`: read errors at every read of a writable open never cut anything.
+    * `tests/nomem.c`'s file script has a shared reader.
+    * `tests/crash.c`: a shared reader follows each trial (11729 checks), and one opens each crashed image before any writer recovers it.
+20. Documents for shared readers: read-only docs handles on shared databases, `hxq_docs_refresh`, the stale state after a failed rebuild. Tests:
+    * queries on a reader equal the same queries on the writer at its last sync, with and without indexes, through document writes, transactions, index declarations, collection drops and compaction;
+    * allocation failure at every step of a refresh.
+
+Not in this phase: refreshing on its own (a reader decides when), snapshots inside a writer handle, readers on another machine.
+

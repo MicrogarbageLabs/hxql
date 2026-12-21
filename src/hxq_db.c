@@ -20,6 +20,10 @@
  * puts the index back and cuts the log back to the transaction's start.
  * The scan at open applies a transaction only when it reaches its COMMIT.
  *
+ * Shared readers (HXQ_OPEN_SHARED) read the log only up to its last sync
+ * marker: no writer ever cuts the log back below one, so that part holds
+ * still while a writer appends. hxq_refresh reads on to the newest marker.
+ *
  * Public domain (CC0). No warranty.
  */
 #include "hxq_internal.h"
@@ -65,6 +69,9 @@ struct hxq_db
     undo_entry *undo;   /* its writes, in order */
     size_t nundo, undo_cap;
     int readonly;
+    int shared;       /* HXQ_OPEN_SHARED: reads up to the last marker */
+    int counting;     /* a refresh's check: count the PUTs it passes */
+    uint64_t counted;
     int failed;       /* log and index may disagree: refuse everything */
 };
 
@@ -225,8 +232,11 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
     if (crc != r.crc)
         return HXQ_E_CORRUPT;
     *next = kat + r.klen + r.vlen;
-    if (!apply)
+    if (!apply) {
+        if (db->counting && r.op == HXQ_OP_PUT)
+            db->counted++;
         return HXQ_OK;
+    }
 
     if (r.op == HXQ_OP_PUT)
         s = hxq__index_put(db->ix, db->keybuf, r.klen, off, r.vlen);
@@ -249,7 +259,7 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
  * another transaction or none, a marker, a COMMIT that is not its own).
  */
 static hxq_status scan_txn(hxq_db *db, uint64_t first, uint64_t txn,
-                           uint64_t *next)
+                           int apply, uint64_t *next)
 {
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     uint8_t commit[HXQ_COMMIT_SIZE];
@@ -259,6 +269,8 @@ static hxq_status scan_txn(hxq_db *db, uint64_t first, uint64_t txn,
 
     for (;;) {
         s = read_header(db, off, hdr, &r);
+        if (s != HXQ_OK && s != HXQ_E_CORRUPT && s != HXQ_E_TOO_LARGE)
+            return s; /* a read error: nothing about the log */
         if (s == HXQ_OK && r.op == HXQ_OP_COMMIT)
             break;
         if (s == HXQ_OK && (r.txn != txn || r.op == HXQ_OP_SYNC))
@@ -272,7 +284,7 @@ static hxq_status scan_txn(hxq_db *db, uint64_t first, uint64_t txn,
         s = hxq__commit_check(commit, txn, first);
     if (s != HXQ_OK)
         return s;
-    for (n = first; n < off;) {
+    for (n = first; apply && n < off;) {
         s = scan_record(db, n, 1, &n);
         if (s != HXQ_OK)
             return s;
@@ -387,33 +399,106 @@ static hxq_status recover(hxq_db *db, uint64_t at)
     return HXQ_OK;
 }
 
-/* The transaction id of the record at off: 0 for a single write, a
- * marker, a 1.x or 2.0 file (which ignore the field), or damage (which
- * scan_record then finds). */
-static uint64_t txn_at(hxq_db *db, uint64_t off)
+/* *txn: the transaction id of the record at off: 0 for a single write, a
+ * marker, a 1.x or 2.0 file (which ignore the field), or a header that is
+ * damaged or too large (which scan_record then judges). A read error is
+ * returned: it says nothing about the log. */
+static hxq_status txn_at(hxq_db *db, uint64_t off, uint64_t *txn)
 {
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
-    if (db->major < 3 || read_header(db, off, hdr, &r) != HXQ_OK ||
-        (r.op != HXQ_OP_PUT && r.op != HXQ_OP_DELETE))
-        return 0;
-    return r.txn;
+    hxq_status s;
+    *txn = 0;
+    if (db->major < 3)
+        return HXQ_OK;
+    s = read_header(db, off, hdr, &r);
+    if (s == HXQ_E_CORRUPT || s == HXQ_E_TOO_LARGE)
+        return HXQ_OK;
+    if (s == HXQ_OK && (r.op == HXQ_OP_PUT || r.op == HXQ_OP_DELETE))
+        *txn = r.txn;
+    return s;
+}
+
+/* Check (apply 0) or apply the records in [from, db->end). *at: where
+ * the first that failed starts. */
+static hxq_status scan_span(hxq_db *db, uint64_t from, int apply, uint64_t *at)
+{
+    uint64_t off = from;
+    while (off < db->end) {
+        uint64_t next = off, txn;
+        hxq_status s = txn_at(db, off, &txn);
+        if (s == HXQ_OK)
+            s = txn ? scan_txn(db, off, txn, apply, &next)
+                    : scan_record(db, off, apply, &next);
+        if (s != HXQ_OK) {
+            *at = off;
+            return s;
+        }
+        off = next;
+    }
+    return HXQ_OK;
 }
 
 static hxq_status rebuild(hxq_db *db)
 {
-    uint64_t off = HXQ_HEADER_SIZE;
-    while (off < db->end) {
-        uint64_t next = off, txn = txn_at(db, off);
-        hxq_status s = txn ? scan_txn(db, off, txn, &next)
-                           : scan_record(db, off, 1, &next);
-        if (s == HXQ_E_CORRUPT)
-            return recover(db, off);
+    uint64_t at = 0;
+    hxq_status s = scan_span(db, HXQ_HEADER_SIZE, 1, &at);
+    return s == HXQ_E_CORRUPT ? recover(db, at) : s;
+}
+
+/*
+ * The end of the last valid sync marker in [from, to), searched for from
+ * the end back (a marker names its own offset, so no record boundary is
+ * needed); 0 if there is none.
+ */
+static hxq_status last_marker(hxq_db *db, uint64_t from, uint64_t to,
+                              uint64_t *end)
+{
+    uint64_t hi = to;
+    *end = 0;
+    while (hi >= from && hi - from >= HXQ_SYNC_SIZE) {
+        uint64_t lo = hi - from > SCRATCH ? hi - SCRATCH : from;
+        size_t n = (size_t)(hi - lo), i = n - HXQ_SYNC_SIZE + 1;
+        hxq_status s = st_read(db, lo, db->scratch, n);
         if (s != HXQ_OK)
             return s;
-        off = next;
+        while (i-- > 0) {
+            const uint8_t *p = db->scratch + i;
+            if (p[0] == HXQ_OP_SYNC && hxq__sync_check(p, lo + i) == HXQ_OK) {
+                *end = lo + i + HXQ_SYNC_SIZE;
+                return HXQ_OK;
+            }
+        }
+        if (lo == from)
+            break;
+        hi = lo + HXQ_SYNC_SIZE - 1; /* overlap: every position is tried */
     }
     return HXQ_OK;
+}
+
+#define SEEN_TRIES 8
+
+/*
+ * Where a shared reader's view can end: past the newest valid marker at
+ * or after `from` (*end 0 if there is none). The storage's size is asked
+ * again first. A writer may cut back its unsynced tail (a rollback)
+ * while this reads it, and a read there then comes up short: so a failed
+ * read is tried again, with the new size, a few times.
+ */
+static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end)
+{
+    hxq_status s = HXQ_E_IO;
+    int tries;
+    for (tries = 0; tries < SEEN_TRIES; tries++) {
+        uint64_t size;
+        s = st_status(db->st.size(db->st.ctx, &size));
+        if (s != HXQ_OK)
+            return s;
+        s = last_marker(db, from, size, end);
+        if (s != HXQ_E_IO)
+            return s;
+    }
+    return s;
 }
 
 /*
@@ -459,8 +544,10 @@ static hxq_status open_storage(const char *path, const hxq_options *o,
         return hxq_storage_ram(o->alloc, st);
     if (!path)
         return HXQ_E_INVALID;
-    return hxq_storage_file(path, o->flags & (HXQ_OPEN_CREATE | HXQ_OPEN_READONLY |
-                                              HXQ_OPEN_NOLOCK),
+    return hxq_storage_file(path,
+                            (o->flags & (HXQ_OPEN_CREATE | HXQ_OPEN_READONLY |
+                                         HXQ_OPEN_NOLOCK)) |
+                                ((o->flags & HXQ_OPEN_SHARED) ? HXQ_OPEN_NOLOCK : 0),
                             o->alloc, st);
 }
 
@@ -507,6 +594,7 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
     db->opt.alloc = NULL;   /* copied into mem; the caller's need not live on */
     db->opt.storage = NULL;
     db->readonly = (opt.flags & HXQ_OPEN_READONLY) != 0;
+    db->shared = (opt.flags & HXQ_OPEN_SHARED) != 0;
 
     db->keybuf = (uint8_t *)hxq__alloc(&db->mem, opt.max_key_len);
     db->scratch = (uint8_t *)hxq__alloc(&db->mem, SCRATCH);
@@ -562,6 +650,14 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
             s = hxq__header_decode(hdr, &h);
         if (s == HXQ_OK)
             db->major = h.major;
+        if (s == HXQ_OK && db->shared && db->major < 2)
+            s = HXQ_E_FORMAT; /* no markers to stop at */
+        if (s == HXQ_OK && db->shared) { /* see up to the last marker */
+            uint64_t mend;
+            s = visible_end(db, HXQ_HEADER_SIZE, &mend);
+            if (s == HXQ_OK)
+                db->end = mend ? mend : HXQ_HEADER_SIZE;
+        }
     }
 
     if (s == HXQ_OK) {
@@ -1093,6 +1189,86 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->recovered_bytes = db->recovered;
     out->format_major = db->major;
     return HXQ_OK;
+}
+
+/* ---- shared readers ---------------------------------------------------------- */
+
+
+/* The path names a new file (a writer compacted): open it as a new shared
+ * handle, and take over its storage and index; the old ones go with that
+ * handle. On failure nothing changes. */
+static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
+{
+    hxq_options o = db->opt;
+    hxq_db *n = NULL;
+    hxq_storage st;
+    hxq_index *ix;
+    uint64_t end;
+    uint16_t major;
+    hxq_status s;
+
+    o.alloc = &db->mem.a;
+    o.storage = nst;
+    s = hxq_open(NULL, &o, &n);
+    if (s != HXQ_OK) {
+        nst->close(nst->ctx);
+        return s;
+    }
+    st = db->st, ix = db->ix, end = db->end, major = db->major;
+    db->st = n->st, db->ix = n->ix, db->end = n->end, db->major = n->major;
+    n->st = st, n->ix = ix, n->end = end, n->major = major;
+    db->ix->read_ctx = db; /* the index's callbacks and allocator are its handle's */
+    db->ix->mem = &db->mem;
+    n->ix->read_ctx = n;
+    n->ix->mem = &n->mem;
+    hxq_close(n);
+    return HXQ_OK;
+}
+
+hxq_status hxq_refresh(hxq_db *db)
+{
+    uint64_t mend, old, at = 0;
+    hxq_status s;
+
+    if (!db || !db->shared)
+        return HXQ_E_INVALID;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (db->iters || db->docs)
+        return HXQ_E_BUSY; /* they rely on the index holding still */
+    if (db->kind == ST_FILE) {
+        hxq_storage nst;
+        int replaced;
+        s = hxq__file_reopen_if_replaced(&db->st, &nst, &replaced);
+        if (s != HXQ_OK)
+            return s;
+        if (replaced)
+            return switch_file(db, &nst);
+    }
+    s = visible_end(db, db->end, &mend);
+    if (s != HXQ_OK)
+        return s;
+    if (mend <= db->end)
+        return HXQ_OK; /* nothing synced since */
+
+    /* Check it all, counting the puts, and make room: after that, applying
+     * it cannot fail for memory. */
+    old = db->end;
+    db->end = mend;
+    db->counting = 1;
+    db->counted = 0;
+    s = scan_span(db, old, 0, &at);
+    db->counting = 0;
+    if (s == HXQ_OK)
+        s = hxq__index_reserve(db->ix, hxq__index_count(db->ix) + db->counted);
+    if (s != HXQ_OK) {
+        db->end = old;
+        return s;
+    }
+    s = scan_span(db, old, 1, &at);
+    if (s != HXQ_OK)
+        db->failed = 1; /* a read failed half-way: the index is part done */
+    return s;
 }
 
 /* ---- iteration -------------------------------------------------------------- */
