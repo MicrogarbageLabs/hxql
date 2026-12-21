@@ -22,6 +22,13 @@ its milestones in order, one commit each.
   only functions that exist.
 - On-disk integers are little-endian, encoded byte by byte (no struct I/O).
 
+## The tool
+
+- `tools/hxql.c` is the `hxql` command-line tool (`make tool`). It is not
+  the library: it may use stdio and `main`, and uses only the public API.
+  All of it is `hxql_main(argc, argv, in, out, err)` (`tools/hxql_tool.h`);
+  `tests/tool.c` calls that in-process (built with `-DHXQL_TOOL_NO_MAIN`).
+
 ## Tests
 
 - hxci's `hxtests.h` (`../hxci/include`). One binary per `tests/<suite>.c`;

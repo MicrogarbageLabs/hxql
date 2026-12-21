@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is under way: milestone 25 is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -521,3 +521,70 @@ Decided (2026-12-20): Phase 7 is a **storage adapter for raw flash**, which the 
     Mutation checks: 13 planted bugs; the tests catch 10. The other 3 are safeguards the full erase before a compaction makes unreachable: the generation filter at mount (its test plants a leftover by hand), and a new bank's generation going above every leftover.
 
 Phase 7 is complete.
+
+## 14. Phase 8: a command-line tool
+
+Decided (2026-12-21): Phase 8 is **`hxql`, a command-line tool** for looking into and working on databases. It is built only on the public API, so it is also an example of using it. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### Shape
+
+* **Where**: `tools/hxql.c`, built by `make tool` into `build/hxql`. It is not part of the library. A program may use stdio and `main`, which the library's rules keep out of the library (AGENTS.md says so).
+* **Testable** *(default)*: all of it is one function, `hxql_main(argc, argv, out, err)`, which writes to the streams it is given and returns the exit status. `main` only calls it. A test suite (`tests/tool.c`) calls it in-process on temporary files, under wine too, with no child processes.
+* **Usage**: `hxql [options] <database> <command> [arguments]`.
+  * Options: `--readonly`, `--shared` (beside a running writer, `HXQ_OPEN_SHARED`), and `--flash BLOCK` (milestone 26).
+  * Exit status: 0 for success; 1 for an hxql error, printed with `hxq_status_str` and what it was doing; 2 for a usage error.
+* **Keys and values on the command line** *(default)*: as given, or `x:` and hex digits for any bytes.
+* **Output**: keys and values printed as text, with `\xHH` for any byte that is not printable ASCII, or `\\` for a backslash. Dumps are JSON lines (below).
+
+### Commands
+
+* `info`: the format, keys, log and live bytes, the newest checkpoint, the bytes recovery dropped, and (milestone 26) the collections with their counts and indexes.
+* `check`: opens with `HXQ_OPEN_CHECK_ALL` read-only, so every record's CRC and lengths are read; then reads every live value back through iteration. With documents, it also reads every document and every collection's indexes, building each and checking it against a scan. It reports the first fault, with exit status 1.
+* `get KEY`, `put KEY VALUE`, `delete KEY`, `keys [PREFIX]`.
+* `dump`: every key and value as JSON lines, `{"k": ..., "v": ...}`. Text that is valid UTF-8 goes as a JSON string; any other bytes go under `"k64"` / `"v64"` in base64. Keys starting `00` (documents) are left out: they go through `export`.
+* `load`: reads such lines from standard input and writes them in one transaction, so all of them or none.
+* `compact`, `checkpoint`, `sync`.
+* `backup FILE`: a compaction into a new file (`hxq_compact_to` with a file storage). It is an exact copy of the live database, documents and checkpoint included. The compaction writes only the new file and then switches the handle to it, which the tool closes; the source file is never written. Like any compaction it needs the writer's lock, so it cannot run beside a writer *(default)*.
+
+### Documents and flash images (milestone 26)
+
+* `collections`; `find COLL [QUERY]`, a QL query whose documents print as JSON lines with their ids; `doc-get COLL ID`, `doc-put COLL ID JSON` and `doc-delete COLL ID` (ids as text, `x:`hex, or `#N` for number ids); `doc-insert COLL JSON`; `index-create COLL PATH` and `index-drop COLL PATH`.
+* `export COLL` and `import COLL`: JSON lines of `{"id": ..., "doc": {...}}`, with import in one transaction.
+* `--flash BLOCK`: the database argument is a raw flash image, a file whose size is a multiple of BLOCK, read and written as an `hxq_flash` over it. `info` then also names the current bank and its generation. Compacting a flash image writes the other bank. This is for inspecting a dump read out of a device.
+
+### Milestones (each a separate commit)
+
+25. The tool, keys and values: `hxql_main`, the options, `info`, `check`, `get`, `put`, `delete`, `keys`, `dump`, `load`, `compact`, `checkpoint`, `sync`, `backup`, and the encodings. Tests (`tests/tool.c`):
+    * each command's output and exit status;
+    * `dump` then `load` into a new database gives the same keys and values, binary ones included;
+    * `check` finds damage placed by hand;
+    * usage errors;
+    * `--shared` beside an open writer;
+    * a `load` that fails half-way leaves nothing.
+
+    Done. `tools/hxql.c`, `tools/hxql_tool.h`, and `make tool`. Changes and findings:
+    * `hxql_main` also takes the input stream (for `load`).
+    * Keys and dumps leave out keys starting `00`. A put of one is refused by the store (`invalid argument`).
+    * `check` iterates every key, documents' included. Iteration already checks every PUT record, live or not; `HXQ_OPEN_CHECK_ALL` adds the deletes, markers and checkpoints.
+    * `dump` checks UTF-8 strictly (no surrogates, overlong forms, or code points past U+10FFFF), so its JSON strings are always valid.
+    * The Windows test build compiles the tool into its suite too (`WIN_EXTRA_tool`).
+
+    Tests: `tests/tool.c` (11) covers:
+    * usage errors;
+    * put, get, delete, keys, info, checkpoint, sync, compact and read-only;
+    * dump then load of 300 random keys and values (quotes, backslashes, controls, every UTF-8 length, bytes that are not UTF-8), equal through the API;
+    * JSON forms that load reads (any field order, whitespace, escapes, surrogate pairs, CRLF);
+    * twelve bad lines, each failing a load and leaving nothing;
+    * almost-UTF-8 going as base64;
+    * documents left out of keys and dump;
+    * `check` finding damage in a value and in a delete record, both before a checkpoint;
+    * `--shared` beside a writer;
+    * a backup that leaves the source's bytes untouched.
+
+    Mutation checks: all 12 planted bugs caught, 3 of them after tests added for them.
+26. Documents and flash images: the document commands, `export` and `import`, `--flash`. Tests:
+    * export then import gives the same documents;
+    * `find` with queries matches the API;
+    * `check` on documents and indexes;
+    * a flash image written by the simulated flash, then read and compacted through the tool.
+

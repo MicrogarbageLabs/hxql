@@ -6,7 +6,8 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** all seven planned phases are done.
+**Status:** seven phases are done, and the eighth (a command-line tool) has
+begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -137,6 +138,25 @@ if (hxq_storage_flash_other(&st, &next) == HXQ_OK) {
 }
 ```
 
+## The command-line tool
+
+`make tool` builds `build/hxql`, which works on a database from the shell:
+
+```sh
+hxql my.db put greeting hello        # creates the database
+hxql my.db get greeting
+hxql my.db keys gr                   # keys starting "gr"
+hxql my.db info                      # format, keys, sizes, checkpoint
+hxql my.db check                     # read and check every record
+hxql my.db dump > keys.jsonl         # JSON lines; base64 for non-UTF-8 bytes
+hxql other.db load < keys.jsonl      # in one transaction
+hxql my.db backup copy.db            # a compacted copy
+hxql --shared my.db keys             # beside a running writer
+```
+
+Keys and values are text, or `x:` and hex digits. `hxql --help` lists the
+rest.
+
 ## Using it
 
 Nothing in the Makefile is needed: add `include/` to your include path and
@@ -153,6 +173,7 @@ make lib          # build/libhxql.a (DOCS=0: without the documents layer)
 make examples     # build/examples/kv_basic
 make test-win     # the suites for Windows (MinGW-w64), run under wine
 make test-tsan    # a writer and shared readers on threads, under ThreadSanitizer
+make tool         # build/hxql, the command-line tool
 ```
 
 Tests use [hxci](https://github.com/MicrogarbageLabs/hxci)'s `hxtests.h`

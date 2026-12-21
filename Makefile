@@ -71,7 +71,7 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
-TEST_SUITES := core format index storage flash kv txn shared ckpt nomem crash lockfcntl
+TEST_SUITES := core format index storage flash kv txn shared ckpt tool nomem crash lockfcntl
 ifeq ($(DOCS),1)
 TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt
 endif
@@ -81,6 +81,9 @@ SRC_format := tests/format.c $(CORE)
 SRC_index  := tests/index.c $(CORE)
 SRC_storage := tests/storage.c $(CORE)
 SRC_flash   := tests/flash.c $(CORE)
+# the tool, without its main(), called in-process
+SRC_tool    := tests/tool.c tools/hxql.c $(CORE)
+DEFS_tool   := -DHXQL_TOOL_NO_MAIN
 SRC_kv      := tests/kv.c $(CORE)
 SRC_txn     := tests/txn.c $(CORE)
 SRC_shared  := tests/shared.c $(CORE)
@@ -139,12 +142,18 @@ WIN_CC ?= x86_64-w64-mingw32-gcc
 WINE   ?= wine
 WT     := $(B)/win
 WIN_HXDS := $(HXDS_NAMES:%=$(HXDS)/src/%.c)
-$(WT)/run_tests_%.exe: tests/%.c $(CORE) $(WIN_HXDS) $(wildcard include/*.h src/*.h tests/*.h)
+$(WT)/run_tests_%.exe: tests/%.c $(CORE) $(WIN_HXDS) $(wildcard include/*.h src/*.h tests/*.h tools/*)
 	@mkdir -p $(@D)
-	$(WIN_CC) $(TWARN) -O1 -g $(TINC) tests/$*.c $(CORE) $(WIN_HXDS) -o $@
+	$(WIN_CC) $(TWARN) -O1 -g $(TINC) $(DEFS_$*) tests/$*.c $(WIN_EXTRA_$*) $(CORE) $(WIN_HXDS) -o $@
+WIN_EXTRA_tool := tools/hxql.c
 WIN_SUITES := $(filter-out lockfcntl,$(TEST_SUITES)) # POSIX-only variant
 test-win: $(WIN_SUITES:%=$(WT)/run_tests_%.exe)
 	@for t in $(WIN_SUITES); do echo "== $$t (windows)"; $(WINE) $(WT)/run_tests_$$t.exe || exit 1; done
+
+# ---- the command-line tool (tools/): build/hxql ------------------------------------------
+tool: $(B)/hxql
+$(B)/hxql: tools/hxql.c tools/hxql_tool.h $(B)/libhxql.a
+	$(CC) $(WARN) -O2 $(INC) -Itools tools/hxql.c $(B)/libhxql.a -o $@
 
 # ---- threads under ThreadSanitizer (POSIX): a writer and shared readers ------------------
 TS := $(B)/tsan
@@ -158,4 +167,4 @@ test-tsan: $(TS)/run_tests_threads
 clean:
 	rm -rf $(B)
 
-.PHONY: all lib examples test test-alone test-win test-tsan clean
+.PHONY: all lib examples test test-alone test-win test-tsan tool clean
