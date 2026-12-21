@@ -228,8 +228,9 @@ An index lives in memory, in an AVL tree (hxds' `hxds_tree`): 40 to 80
 bytes a document, as its pool doubles when it fills. It is built from the
 collection's documents the first time a query wants it (so that query may
 be slow, or `HXQ_E_NOMEM`), kept up to date by every write through the
-docs handle, and built again after `hxq_docs_compact`, and after
-`hxq_docs_rollback` for the collections the transaction wrote to.
+docs handle, and built again after `hxq_docs_compact`, after
+`hxq_docs_rollback` for the collections the transaction wrote to, and
+after an `hxq_docs_refresh` that moved a shared reader on.
 
 ## 6. The same query in C
 

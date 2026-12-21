@@ -78,6 +78,24 @@ hxq_status hxq_docs_begin(hxq_docs *docs);
 hxq_status hxq_docs_commit(hxq_docs *docs);
 hxq_status hxq_docs_rollback(hxq_docs *docs);
 
+/*
+ * On a shared reader (HXQ_OPEN_SHARED, hxql.h), a docs handle is
+ * read-only (writes and transactions are HXQ_E_READONLY) and sees the
+ * writer's last sync. hxq_docs_refresh catches it up: hxq_refresh, then
+ * the collections (names, counts, ids, index declarations) learned again
+ * from the store, in time proportional to the documents; built indexes are
+ * built again when next wanted. Use it, not hxq_refresh, while a docs
+ * handle is attached (hxq_refresh is HXQ_E_BUSY then).
+ *
+ * If the store moved on but learning the collections ran out of memory
+ * (HXQ_E_NOMEM), the docs handle tries again at the start of every later
+ * call, which returns HXQ_E_NOMEM until it fits: no call ever sees
+ * collections that disagree with the store. HXQ_E_BUSY while a cursor is
+ * open, or while another docs handle is attached to the database (it
+ * would be left behind); HXQ_E_INVALID on a database that is not shared.
+ */
+hxq_status hxq_docs_refresh(hxq_docs *docs);
+
 /* Free what hxq_doc_get / hxq_doc_get_json returned. NULL is fine. */
 void hxq_doc_free(hxq_docs *docs, void *p);
 
@@ -95,7 +113,7 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name);
 hxq_status hxq_coll_info(hxq_docs *docs, const char *name, uint64_t *count);
 
 /* The i-th collection in name order (bytewise): its name (valid until the
- * next write or rollback through this handle) and document count. HXQ_NOT_FOUND past
+ * next write, rollback or refresh through this handle) and document count. HXQ_NOT_FOUND past
  * the last. */
 hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
                        uint64_t *count);

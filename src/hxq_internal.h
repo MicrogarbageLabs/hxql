@@ -280,6 +280,10 @@ uint32_t hxq__db_attached(const hxq_db *db);
 hxq_status hxq__begin_raw(hxq_db *db);
 hxq_status hxq__commit_raw(hxq_db *db);
 hxq_status hxq__rollback_raw(hxq_db *db);
+
+/* hxq_refresh without the attached-docs check; *changed: it moved on (or
+ * to a compacted file). */
+hxq_status hxq__refresh_raw(hxq_db *db, int *changed);
 void hxq__db_limits(const hxq_db *db, uint32_t *max_key, uint32_t *max_value);
 
 /* Where key's live record starts (HXQ_NOT_FOUND if it has none). */

@@ -1227,23 +1227,35 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
 
 hxq_status hxq_refresh(hxq_db *db)
 {
+    int changed;
+    if (db && db->docs)
+        return HXQ_E_BUSY; /* hxq_docs_refresh: the docs handle must know */
+    return hxq__refresh_raw(db, &changed);
+}
+
+hxq_status hxq__refresh_raw(hxq_db *db, int *changed)
+{
     uint64_t mend, old, at = 0;
     hxq_status s;
 
+    *changed = 0;
     if (!db || !db->shared)
         return HXQ_E_INVALID;
     if (db->failed)
         return HXQ_E_IO;
-    if (db->iters || db->docs)
-        return HXQ_E_BUSY; /* they rely on the index holding still */
+    if (db->iters)
+        return HXQ_E_BUSY; /* it relies on the index holding still */
     if (db->kind == ST_FILE) {
         hxq_storage nst;
         int replaced;
         s = hxq__file_reopen_if_replaced(&db->st, &nst, &replaced);
         if (s != HXQ_OK)
             return s;
-        if (replaced)
-            return switch_file(db, &nst);
+        if (replaced) {
+            s = switch_file(db, &nst);
+            *changed = s == HXQ_OK;
+            return s;
+        }
     }
     s = visible_end(db, db->end, &mend);
     if (s != HXQ_OK)
@@ -1268,6 +1280,7 @@ hxq_status hxq_refresh(hxq_db *db)
     s = scan_span(db, old, 1, &at);
     if (s != HXQ_OK)
         db->failed = 1; /* a read failed half-way: the index is part done */
+    *changed = 1;
     return s;
 }
 

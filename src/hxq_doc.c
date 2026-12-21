@@ -24,6 +24,8 @@
 
 typedef hxq__collection collection;
 
+static hxq_status fresh(hxq_docs *d); /* a shared reader's collections are current */
+
 /* ---- blocks for hxq_doc_free ---------------------------------------------------- */
 
 static uint8_t *block_alloc(hxq_docs *d, size_t n)
@@ -342,7 +344,9 @@ hxq_status hxq_docs_begin(hxq_docs *docs)
         return HXQ_E_INVALID;
     if (docs->txn || docs->cursors || hxq__db_attached(docs->db) > 1)
         return HXQ_E_BUSY;
-    s = saved_take(docs);
+    s = fresh(docs);
+    if (s == HXQ_OK)
+        s = saved_take(docs);
     if (s != HXQ_OK)
         return s;
     s = hxq__begin_raw(docs->db);
@@ -454,6 +458,58 @@ static hxq_status docs_scan(hxq_docs *d)
     return s == HXQ_NOT_FOUND ? HXQ_OK : s;
 }
 
+/* ---- shared readers: catching up ------------------------------------------------- */
+
+/* Learn the collections again from the store, into a new table that
+ * replaces the old one when done. On failure the old table stays, but
+ * stale (d->stale): it is never used, only freed or replaced. Built
+ * indexes go: they are built again when next wanted. */
+static hxq_status rescan(hxq_docs *d)
+{
+    collection *oc = d->c;
+    uint32_t on = d->n, ocap = d->cap;
+    hxq_status s;
+    d->c = NULL;
+    d->n = d->cap = 0;
+    s = docs_scan(d);
+    if (s != HXQ_OK) {
+        colls_free(d, d->c, d->n, d->cap);
+        d->c = oc;
+        d->n = on;
+        d->cap = ocap;
+        hxq__docs_ix_unbuild(d); /* their records may have moved */
+        d->stale = 1;
+        return s;
+    }
+    colls_free(d, oc, on, ocap);
+    d->stale = 0;
+    return HXQ_OK;
+}
+
+/* Every call that looks at the collections first makes sure they are
+ * the store's. */
+static hxq_status fresh(hxq_docs *d)
+{
+    return d->stale ? rescan(d) : HXQ_OK;
+}
+
+hxq_status hxq_docs_refresh(hxq_docs *docs)
+{
+    hxq_status s, r;
+    int changed;
+    if (!docs)
+        return HXQ_E_INVALID;
+    if (docs->cursors || hxq__db_attached(docs->db) > 1)
+        return HXQ_E_BUSY; /* they would be left behind */
+    s = hxq__refresh_raw(docs->db, &changed);
+    if (changed)
+        docs->stale = 1;
+    if (!docs->stale)
+        return s;
+    r = rescan(docs);
+    return s != HXQ_OK ? s : r;
+}
+
 hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out)
 {
     hxq_mem *mem;
@@ -525,6 +581,9 @@ hxq_status hxq_coll_create(hxq_docs *docs, const char *name)
     hxq_status s;
     if (!docs)
         return HXQ_E_INVALID;
+    s = fresh(docs);
+    if (s != HXQ_OK)
+        return s;
     s = name_ok(name, &nlen);
     if (s != HXQ_OK)
         return s;
@@ -555,6 +614,9 @@ hxq_status hxq_coll_info(hxq_docs *docs, const char *name, uint64_t *count)
     hxq_status s;
     if (!docs)
         return HXQ_E_INVALID;
+    s = fresh(docs);
+    if (s != HXQ_OK)
+        return s;
     s = name_ok(name, &nlen);
     if (s != HXQ_OK)
         return s;
@@ -569,8 +631,12 @@ hxq_status hxq_coll_info(hxq_docs *docs, const char *name, uint64_t *count)
 hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
                        uint64_t *count)
 {
+    hxq_status s;
     if (!docs)
         return HXQ_E_INVALID;
+    s = fresh(docs);
+    if (s != HXQ_OK)
+        return s;
     if (i >= docs->n)
         return HXQ_NOT_FOUND;
     if (name)
@@ -598,6 +664,8 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
     if (!docs)
         return HXQ_E_INVALID;
     s = name_ok(name, &nlen);
+    if (s == HXQ_OK)
+        s = fresh(docs);
     if (s != HXQ_OK)
         return s;
     if (docs->cursors)
@@ -721,6 +789,8 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path)
         return HXQ_E_INVALID;
     s = name_ok(coll, &nlen);
     if (s == HXQ_OK)
+        s = fresh(docs);
+    if (s == HXQ_OK)
         s = index_path(docs, path, &p);
     if (s != HXQ_OK)
         return s;
@@ -796,6 +866,8 @@ hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *path)
         return HXQ_E_INVALID;
     s = name_ok(coll, &nlen);
     if (s == HXQ_OK)
+        s = fresh(docs);
+    if (s == HXQ_OK)
         s = index_path(docs, path, &p);
     if (s != HXQ_OK)
         return s;
@@ -836,6 +908,8 @@ hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
     if (!docs)
         return HXQ_E_INVALID;
     s = name_ok(coll, &nlen);
+    if (s == HXQ_OK)
+        s = fresh(docs);
     if (s != HXQ_OK)
         return s;
     c = coll_get(docs, coll, nlen);
@@ -872,7 +946,9 @@ static hxq_status store(hxq_docs *d, const char *name, uint32_t nlen,
 
     if (d->cursors)
         return HXQ_E_BUSY;
-    s = coll_make(d, name, nlen, &idx, &made);
+    s = fresh(d);
+    if (s == HXQ_OK)
+        s = coll_make(d, name, nlen, &idx, &made);
     if (s != HXQ_OK)
         return s;
     c = &d->c[idx];
@@ -997,6 +1073,8 @@ static hxq_status fetch(hxq_docs *d, const char *name, const void *id,
     uint32_t nlen, klen, vlen = 0;
     hxq_status s = name_ok(name, &nlen);
     if (s == HXQ_OK)
+        s = fresh(d);
+    if (s == HXQ_OK)
         s = doc_key(d, name, nlen, id, idlen, &klen);
     if (s == HXQ_OK && !coll_get(d, name, nlen))
         s = HXQ_NOT_FOUND;
@@ -1075,6 +1153,8 @@ hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
     s = name_ok(coll, &nlen);
     if (s == HXQ_OK)
         s = doc_key(docs, coll, nlen, id, idlen, &klen);
+    if (s == HXQ_OK)
+        s = fresh(docs);
     if (s != HXQ_OK)
         return s;
     if (docs->cursors)
@@ -1102,6 +1182,8 @@ hxq_status hxq__docs_coll(hxq_docs *d, const char *name,
 {
     uint32_t nlen;
     hxq_status s = name_ok(name, &nlen);
+    if (s == HXQ_OK)
+        s = fresh(d);
     if (s != HXQ_OK)
         return s;
     *c = coll_get(d, name, nlen);

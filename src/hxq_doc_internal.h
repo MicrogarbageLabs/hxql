@@ -239,6 +239,9 @@ struct hxq_docs
     int txn;          /* a transaction is open */
     hxq__collection *saved; /* the collections as they were at its begin */
     uint32_t nsaved;
+    int stale;        /* a refresh moved the store on, and learning the
+                         collections again ran out of memory: every call
+                         tries again first */
 };
 
 /* Free every index of collection c (declared and built). */

@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is under way: milestone 19 is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -352,5 +352,18 @@ Decided (2026-12-20): Phase 5 lets **readers run while a writer writes**, on the
     * queries on a reader equal the same queries on the writer at its last sync, with and without indexes, through document writes, transactions, index declarations, collection drops and compaction;
     * allocation failure at every step of a refresh.
 
+    Done. `hxq_docs_refresh` in `include/hxq_doc.h`. Changes and findings:
+    * The store's refresh reports whether it moved on (`hxq__refresh_raw`), and the collection table is learned again only then, or when the handle is stale.
+    * A new table is scanned beside the old one, which is freed when it is done. On failure the old one stays, marked stale, with its built indexes dropped. Every docs call that looks at collections (reads, queries, `hxq_coll_at`, writes, `hxq_docs_begin`) learns them again first, and returns its failure.
+    * `hxq_docs_refresh` is `HXQ_E_BUSY` with a cursor open, or with a second docs handle attached, which would be left behind.
+    * Writes on a shared docs handle were already `HXQ_E_READONLY` through the store.
+
+    Tests: `tests/docshared.c` covers:
+    * a reader beside a writer on a file: syncs, unsynced writes, a rolled back and a committed transaction that drops and makes collections and declares an index;
+    * the status rules, including a cursor on an index, which holds no store iterator;
+    * six random runs of 1500 steps checking 1653 refreshes: document writes, number ids, index declarations and drops, collection drops, transactions and 63 compactions. After every refresh, the reader's collections, index declarations and the results of three queries are the writer's at its last sync;
+    * every allocation of a refresh failed once and from there on, plain and after a compaction: 76 runs leave the handle stale, and every later call then tries again.
+
 Not in this phase: refreshing on its own (a reader decides when), snapshots inside a writer handle, readers on another machine.
 
+Phase 5 is complete.

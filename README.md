@@ -11,7 +11,8 @@ the log), put, get, get_alloc, delete, exists, count, iteration, sync,
 stats, compaction and close, on the RAM or file storage adapters (POSIX
 and Win32) or your own; sync markers, crash recovery, and file locking.
 Phase 4 is done too: transactions (format 3.0), on keys and on
-documents. Phase 5 has begun: shared readers beside a writer, on keys. Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
+documents. Phase 5 is done too: shared readers beside a writer, for keys
+and documents (`hxq_refresh`, `hxq_docs_refresh`). Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
 is done too: documents in named collections, CBOR or JSON in, canonical
 CBOR or JSON out, number ids; queries (comparisons, `in`, `exists`, and /
 or / not, parameters, order by, limit, offset) built in C or written in a

@@ -1,0 +1,436 @@
+/*
+ * docshared: documents on shared readers (milestone 20). A docs handle on
+ * a shared reader is read-only and sees the writer's last sync;
+ * hxq_docs_refresh catches it up. Random runs check that after every
+ * refresh the reader's collections, index declarations and query results
+ * are the writer's at its last sync, through document writes,
+ * transactions, index declarations, collection drops and compaction; and
+ * allocation failure at every step of a refresh leaves the reader whole.
+ *
+ * Public domain (CC0). No warranty.
+ */
+#define HXTESTS_IMPLEMENTATION
+#include "hxtests.h"
+
+#include "hxql.h"
+#include "hxq_doc.h"
+#include "hxq_doc_internal.h"
+#include "test_alloc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char path_buf[1024];
+
+static const char *test_path(const char *name)
+{
+    snprintf(path_buf, sizeof path_buf, "%s/%s", hxtests_dir(), name);
+    remove(path_buf);
+    return path_buf;
+}
+
+static hxq_status open_both(const char *p, uint32_t flags, const hxq_allocator *a,
+                            hxq_db **db, hxq_docs **d)
+{
+    hxq_options o;
+    hxq_status s;
+    hxq_options_init(&o);
+    o.flags = flags;
+    o.alloc = a;
+    s = hxq_open(p, &o, db);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq_docs_open(*db, d);
+    if (s != HXQ_OK)
+        hxq_close(*db);
+    return s;
+}
+
+static void close_both(hxq_db *db, hxq_docs *d)
+{
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+static hxq_status put(hxq_docs *d, const char *c, const char *id, const char *json)
+{
+    return hxq_doc_put_json(d, c, id, (uint32_t)strlen(id), json, strlen(json), NULL);
+}
+
+/* One query's ids in order, appended to out at *at. */
+static void run(hxq_docs *d, const char *coll, const char *text, char *out,
+                size_t *at, size_t cap)
+{
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    const void *id;
+    uint32_t idlen;
+    size_t dl;
+    const void *doc;
+    HXREQUIRE_EQ_INT(hxq_query_parse(d, text, strlen(text), &q, NULL, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_open(d, coll, q, &cur), HXQ_OK);
+    while (hxq_cursor_next(cur, &id, &idlen, &doc, &dl) == HXQ_OK) {
+        HXREQUIRE(*at + idlen + 24 < cap);
+        if (idlen == 8 && ((const uint8_t *)id)[0] == 0) {
+            *at += (size_t)sprintf(out + *at, "#%u", (unsigned)((const uint8_t *)id)[7]);
+        } else {
+            memcpy(out + *at, id, idlen);
+            *at += idlen;
+        }
+        *at += (size_t)sprintf(out + *at, "/%u,", (unsigned)dl);
+    }
+    hxq_cursor_close(cur);
+    hxq_query_free(q);
+}
+
+/* What the docs handle shows: each collection's name, count and index
+ * paths, then its documents by `order by n, s`, and by two filters. */
+static const char *view(hxq_docs *d)
+{
+    static char out[1 << 15];
+    size_t at = 0;
+    uint32_t i, j;
+    const char *name;
+    uint64_t count;
+    out[0] = 0;
+    for (i = 0; hxq_coll_at(d, i, &name, &count) == HXQ_OK; i++) {
+        const char *p;
+        char nm[300];
+        strcpy(nm, name);
+        at += (size_t)sprintf(out + at, "%s(%llu)[", nm, (unsigned long long)count);
+        for (j = 0; hxq_index_at(d, nm, j, &p) == HXQ_OK; j++)
+            at += (size_t)sprintf(out + at, "%s ", p);
+        at += (size_t)sprintf(out + at, "]:");
+        run(d, nm, "order by n, s", out, &at, sizeof out);
+        at += (size_t)sprintf(out + at, "|");
+        run(d, nm, "n >= 10 and n < 30 order by n desc", out, &at, sizeof out);
+        at += (size_t)sprintf(out + at, "|");
+        run(d, nm, "s = \"b\" or n = 3 order by n", out, &at, sizeof out);
+        at += (size_t)sprintf(out + at, ";");
+    }
+    return out;
+}
+
+/* ---- basics ------------------------------------------------------------------- */
+
+HXTEST(a_reader_sees_the_writers_documents_at_its_syncs)
+{
+    const char *p = test_path("docshared1.db");
+    hxq_db *wdb = NULL, *rdb = NULL;
+    hxq_docs *w = NULL, *r = NULL;
+    char at_sync[1 << 14];
+    const char *ip = NULL;
+    uint64_t count = 0;
+
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, NULL, &wdb, &w), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(w, "people", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(w, "people", "ann", "{\"n\":31,\"s\":\"a\"}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(w, "people", "bob", "{\"n\":12,\"s\":\"b\"}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+    strcpy(at_sync, view(w));
+
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SHARED, NULL, &rdb, &r), HXQ_OK);
+    HXCHECK_EQ_STR(view(r), at_sync);
+    HXCHECK_EQ_INT(hxq_index_at(r, "people", 0, &ip), HXQ_OK);
+    HXCHECK(ip && strcmp(ip, "n") == 0);
+
+    /* Read-only. */
+    HXCHECK_EQ_INT(put(r, "people", "cy", "{\"n\":1}"), HXQ_E_READONLY);
+    HXCHECK_EQ_INT(hxq_doc_delete(r, "people", "ann", 3), HXQ_E_READONLY);
+    HXCHECK_EQ_INT(hxq_coll_create(r, "new"), HXQ_E_READONLY);
+    HXCHECK_EQ_INT(hxq_index_create(r, "people", "s"), HXQ_E_READONLY);
+    HXCHECK_EQ_INT(hxq_coll_drop(r, "people"), HXQ_E_READONLY);
+    HXCHECK_EQ_INT(hxq_docs_begin(r), HXQ_E_READONLY);
+    HXCHECK_EQ_INT(hxq_docs_compact(r), HXQ_E_READONLY);
+    HXCHECK_EQ_INT(hxq_coll_info(r, "new", &count), HXQ_NOT_FOUND);
+    HXCHECK_EQ_STR(view(r), at_sync);
+
+    /* Unsynced, and an open transaction: not seen. */
+    HXREQUIRE_EQ_INT(put(w, "people", "cy", "{\"n\":20,\"s\":\"b\"}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_begin(w), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_coll_drop(w, "people"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(w, "pets", "rex", "{\"n\":3}"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    HXCHECK_EQ_STR(view(r), at_sync);
+    HXREQUIRE_EQ_INT(hxq_docs_rollback(w), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+    strcpy(at_sync, view(w));
+    HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    HXCHECK_EQ_STR(view(r), at_sync);
+    HXCHECK_EQ_INT(hxq_coll_info(r, "people", &count), HXQ_OK);
+    HXCHECK_EQ_UINT(count, 3);
+
+    /* A committed transaction that drops the collection, makes another
+     * and declares an index: all at once, at the sync. */
+    HXREQUIRE_EQ_INT(hxq_docs_begin(w), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_coll_drop(w, "people"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(w, "pets", "rex", "{\"n\":3}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(w, "pets", "s"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_commit(w), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    HXCHECK_EQ_STR(view(r), at_sync);
+    HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+    strcpy(at_sync, view(w));
+    HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    HXCHECK_EQ_STR(view(r), at_sync);
+    HXCHECK_EQ_INT(hxq_coll_info(r, "people", &count), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_at(r, "pets", 0, &ip), HXQ_OK);
+    HXCHECK(ip && strcmp(ip, "s") == 0);
+    close_both(rdb, r);
+    close_both(wdb, w);
+}
+
+HXTEST(status_rules)
+{
+    const char *p = test_path("docshared2.db");
+    hxq_db *wdb = NULL, *rdb = NULL;
+    hxq_docs *w = NULL, *r = NULL, *r2 = NULL;
+    hxq_cursor *cur = NULL;
+
+    HXCHECK_EQ_INT(hxq_docs_refresh(NULL), HXQ_E_INVALID);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, NULL, &wdb, &w), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_refresh(w), HXQ_E_INVALID); /* not shared */
+    HXREQUIRE_EQ_INT(put(w, "c", "a", "{\"n\":1}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SHARED, NULL, &rdb, &r), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_refresh(rdb), HXQ_E_BUSY); /* the docs handle must know */
+
+    HXREQUIRE_EQ_INT(hxq_doc_scan(r, "c", &cur), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_E_BUSY);
+    hxq_cursor_close(cur);
+    /* A cursor on an index holds no store iterator, only the index: the
+     * refresh, which drops built indexes, must still wait. */
+    HXREQUIRE_EQ_INT(hxq_index_create(w, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(w, "c", "b", "{\"n\":2}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    {
+        hxq_query *q = NULL;
+        const void *id;
+        uint32_t idlen;
+        int mode = -1;
+        HXREQUIRE_EQ_INT(hxq_query_parse(r, "order by n", 10, &q, NULL, NULL), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_open(r, "c", q, &cur), HXQ_OK);
+        HXCHECK(hxq__cursor_plan(cur, &mode, NULL) != NULL && mode == 2);
+        HXCHECK_EQ_INT(hxq_cursor_next(cur, &id, &idlen, NULL, NULL), HXQ_OK);
+        HXREQUIRE_EQ_INT(put(w, "c", "z", "{\"n\":0}"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_E_BUSY);
+        HXCHECK_EQ_INT(hxq_cursor_next(cur, &id, &idlen, NULL, NULL), HXQ_OK);
+        HXCHECK(idlen == 1 && memcmp(id, "b", 1) == 0);
+        hxq_cursor_close(cur);
+        hxq_query_free(q);
+    }
+    HXREQUIRE_EQ_INT(hxq_docs_open(rdb, &r2), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_E_BUSY);
+    HXCHECK_EQ_INT(hxq_docs_close(r2), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(r), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_refresh(rdb), HXQ_OK);
+    hxq_close(rdb);
+    close_both(wdb, w);
+}
+
+/* ---- random runs ---------------------------------------------------------------- */
+
+static uint32_t rng;
+static uint32_t rnd(void)
+{
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+}
+
+static void random_run(uint32_t seed, int *refreshes, int *compactions)
+{
+    static char at_sync[1 << 15];
+    static const char *const colls[3] = { "c", "d", "e" };
+    static const char *const paths[2] = { "n", "s" };
+    const char *p = test_path("docshared3.db");
+    hxq_db *wdb = NULL, *rdb = NULL;
+    hxq_docs *w = NULL, *r = NULL;
+    int step, in_txn = 0;
+
+    rng = seed;
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, NULL, &wdb, &w), HXQ_OK);
+    strcpy(at_sync, view(w));
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SHARED, NULL, &rdb, &r), HXQ_OK);
+    for (step = 0; step < 1500; step++) {
+        uint32_t k = rnd() % 100;
+        const char *c = colls[rnd() % 3];
+        char id[8], j[64];
+        sprintf(id, "i%u", rnd() % 12);
+        if (k < 40) {
+            sprintf(j, "{\"n\":%u,\"s\":\"%c\"}", rnd() % 40, (char)('a' + rnd() % 3));
+            HXREQUIRE_EQ_INT(put(w, c, id, j), HXQ_OK);
+        } else if (k < 50) {
+            sprintf(j, "{\"n\":%u}", rnd() % 40);
+            HXREQUIRE_EQ_INT(hxq_doc_insert_json(w, c, j, strlen(j), NULL, NULL), HXQ_OK);
+        } else if (k < 62) {
+            hxq_status s = hxq_doc_delete(w, c, id, (uint32_t)strlen(id));
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+        } else if (k < 65) {
+            HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % 2]), HXQ_OK);
+        } else if (k < 67) {
+            hxq_status s = hxq_index_drop(w, c, paths[rnd() % 2]);
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+        } else if (k < 68) {
+            hxq_status s = hxq_coll_drop(w, c);
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+        } else if (k < 72 && !in_txn) {
+            HXREQUIRE_EQ_INT(hxq_docs_begin(w), HXQ_OK);
+            in_txn = 1;
+        } else if (k < 76 && in_txn) {
+            if (k % 2)
+                HXREQUIRE_EQ_INT(hxq_docs_commit(w), HXQ_OK);
+            else
+                HXREQUIRE_EQ_INT(hxq_docs_rollback(w), HXQ_OK);
+            in_txn = 0;
+        } else if (k < 84 && !in_txn) {
+            HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+            strcpy(at_sync, view(w));
+        } else if (k < 85 && !in_txn) {
+            hxq_status s = hxq_docs_compact(w);
+#ifdef _WIN32
+            HXREQUIRE_EQ_INT(s, HXQ_E_BUSY); /* the reader has the file open */
+#else
+            HXREQUIRE_EQ_INT(s, HXQ_OK);
+            strcpy(at_sync, view(w)); /* a compacted log ends synced */
+            (*compactions)++;
+#endif
+        } else {
+            HXREQUIRE_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+            HXCHECK_EQ_STR(view(r), at_sync);
+            (*refreshes)++;
+        }
+    }
+    if (in_txn)
+        HXREQUIRE_EQ_INT(hxq_docs_rollback(w), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+    strcpy(at_sync, view(w));
+    HXREQUIRE_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    HXCHECK_EQ_STR(view(r), at_sync);
+    close_both(rdb, r);
+    close_both(wdb, w);
+}
+
+HXTEST(random_runs_against_the_writer, .timeout_ms = 300000)
+{
+    int refreshes = 0, compactions = 0;
+    uint32_t seed;
+    for (seed = 1; seed <= 6; seed++)
+        random_run(seed * 2654435761u, &refreshes, &compactions);
+    hxtests_note("%d refreshes checked, %d compactions under the reader", refreshes,
+                 compactions);
+    HXCHECK(refreshes > 800);
+}
+
+/* ---- allocation failure ---------------------------------------------------------- */
+
+static int stale_runs;
+
+/* A writer changes collections, documents and indexes and syncs (or
+ * compacts); a reader with allocation `fail` failing refreshes. It ends
+ * up with the old view or the new, never a mix; stale, every call tries
+ * again (and fails while memory does); nothing leaks. */
+static int nomem_run(long fail, int once, int compact)
+{
+    const char *p = test_path("docshared4.db");
+    counting c;
+    hxq_allocator a = counting_allocator(&c, -1);
+    hxq_db *wdb = NULL, *rdb = NULL;
+    hxq_docs *w = NULL, *r = NULL;
+    char old[1 << 13], want[1 << 13];
+    hxq_status s;
+    uint64_t n;
+    int i;
+
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, NULL, &wdb, &w), HXQ_OK);
+    for (i = 0; i < 4; i++) {
+        char cn[16];
+        sprintf(cn, "c%d", i);
+        HXREQUIRE_EQ_INT(hxq_index_create(w, cn, "n"), HXQ_OK);
+        HXREQUIRE_EQ_INT(put(w, cn, "x", "{\"n\":1,\"s\":\"b\"}"), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SHARED, &a, &rdb, &r), HXQ_OK);
+    strcpy(old, view(r)); /* builds the reader's indexes */
+    for (i = 0; i < 40; i++) {
+        char cn[16], id[16], j[48];
+        sprintf(cn, "c%d", i % 6); /* c4, c5: new collections */
+        sprintf(id, "d%d", i);
+        sprintf(j, "{\"n\":%d,\"s\":\"%c\"}", i, (char)('a' + i % 3));
+        HXREQUIRE_EQ_INT(put(w, cn, id, j), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_index_create(w, "c5", "s"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_coll_drop(w, "c0"), HXQ_OK);
+    if (compact) {
+        HXREQUIRE_EQ_INT(hxq_docs_compact(w), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
+    strcpy(want, view(w));
+
+    c.calls = 0;
+    c.fail_after = fail;
+    c.fail_once = once;
+    s = hxq_docs_refresh(r);
+    if (s != HXQ_OK) {
+        HXCHECK_EQ_INT(s, HXQ_E_NOMEM);
+        stale_runs += r->stale;
+        if (r->stale && !once) { /* every call tries again, and fails */
+            hxq_cursor *cur = NULL;
+            void *doc = NULL;
+            HXCHECK_EQ_INT(hxq_coll_info(r, "c1", &n), HXQ_E_NOMEM);
+            HXCHECK_EQ_INT(hxq_doc_scan(r, "c1", &cur), HXQ_E_NOMEM);
+            HXCHECK_EQ_INT(hxq_doc_get(r, "c1", "x", 1, &doc, NULL), HXQ_E_NOMEM);
+        }
+        if (r->stale && once) { /* the first call after learns them again */
+            hxq_cursor *cur = NULL;
+            HXCHECK_EQ_INT(hxq_doc_scan(r, "c5", &cur), HXQ_OK); /* a new one */
+            HXCHECK(!r->stale);
+            hxq_cursor_close(cur);
+        }
+        c.paused = 1; /* the next call learns the collections again */
+        {
+            const char *got = view(r);
+            HXCHECK(strcmp(got, old) == 0 || strcmp(got, want) == 0);
+        }
+        c.paused = 0;
+    } else {
+        c.paused = 1;
+        HXCHECK_EQ_STR(view(r), want);
+        c.paused = 0;
+    }
+    c.fail_after = -1;
+    HXCHECK_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    HXCHECK_EQ_STR(view(r), want);
+    close_both(rdb, r);
+    close_both(wdb, w);
+    HXCHECK_EQ_UINT(c.live, 0);
+    HXCHECK_EQ_UINT(c.bytes, 0);
+    return c.failures > 0;
+}
+
+HXTEST(allocation_failures, .timeout_ms = 300000)
+{
+    int once, compact;
+#ifdef _WIN32
+    for (compact = 0; compact < 1; compact++) /* no compaction under a reader */
+#else
+    for (compact = 0; compact < 2; compact++)
+#endif
+        for (once = 0; once < 2; once++) {
+            long fail;
+            for (fail = 0; nomem_run(fail, once, compact); fail++)
+                HXREQUIRE(fail < 100000);
+            hxtests_note("%s, %s: %ld allocation points",
+                         compact ? "after a compaction" : "appended",
+                         once ? "once" : "from there on", fail);
+        }
+    hxtests_note("%d runs left the docs handle stale", stale_runs);
+    HXCHECK(stale_runs > 10);
+}
+
+HXTESTS_MAIN()
