@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** all six planned phases are done.
+**Status:** six phases are done, and the seventh (flash storage) has begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -26,6 +26,8 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    follows it, not the whole log. They carry the documents layer's
    collections, and a shared reader's `hxq_docs_refresh` follows the
    writer record by record.
+7. **Flash storage**, under way: `hxq_storage_flash` keeps the log on raw
+   NOR-style flash (`hxq_flash`: read, program, erase), spreading wear.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -100,6 +102,28 @@ one.
   sees the database as of the writer's last sync (never part of a
   transaction), and catches up with `hxq_refresh`. A handle is not
   thread-safe, but handles share nothing: one thread per handle.
+
+## On flash
+
+Describe the flash with an `hxq_flash` (its read, program and erase
+functions, block size and count), and open the database on
+`hxq_storage_flash`:
+
+```c
+hxq_flash fl = { my_read, my_program, my_erase, 4096, 256, my_ctx };
+hxq_storage st;
+hxq_options o;
+hxq_db *db;
+hxq_storage_flash(&fl, NULL, &st);
+hxq_options_init(&o);
+o.storage = &st;
+hxq_open(NULL, &o, &db);   /* the handle takes the storage over */
+```
+
+Each erase block holds 32 bytes of header and `block_size - 32` bytes of
+the log, and one block is kept free. When the flash fills, writes fail
+until a compaction; compacting into a second bank of the flash is the
+next milestone.
 
 ## Using it
 

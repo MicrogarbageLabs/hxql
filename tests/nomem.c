@@ -24,13 +24,17 @@
 
 #include "hxql.h"
 #include "test_alloc.h"
+#include "flash_sim.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #define NK 40 /* keys */
 
-typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED } where;
+typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED, ON_FLASH } where;
+
+/* ON_FLASH: a simulated flash, erased at the start of each run. */
+static flash_sim nomem_flash;
 
 typedef struct
 {
@@ -123,6 +127,13 @@ static hxq_status open_db(run *r, uint32_t flags, hxq_db **db)
     if (r->w == ON_FILE) {
         o.flags = flags;
         return hxq_open(r->path, &o, db);
+    }
+    if (!r->has_custom && r->w == ON_FLASH) { /* the mount allocates */
+        hxq_flash ops = flash_ops(&nomem_flash);
+        s = hxq_storage_flash(&ops, &r->a, &r->custom);
+        if (s != HXQ_OK)
+            return s;
+        r->has_custom = 1;
     }
     if (!r->has_custom) {
         s = hxq_storage_ram(&r->a, &r->custom);
@@ -225,7 +236,7 @@ static void iterate(run *r, hxq_db *db, int readonly)
 static void compact(run *r, hxq_db *db)
 {
     hxq_status s;
-    if (r->w == ON_CUSTOM) {
+    if (r->w == ON_CUSTOM || r->w == ON_FLASH) {
         hxq_storage dst;
         s = hxq_storage_ram(&r->a, &dst);
         if (ok_or_nomem(r, s, HXQ_OK)) {
@@ -416,6 +427,10 @@ static int run_once(where w, long fail, int once)
         remove(path_buf);
         r.path = path_buf;
     }
+    if (w == ON_FLASH) {
+        flash_free(&nomem_flash);
+        flash_init(&nomem_flash, 1024, 256);
+    }
 
     script(&r);
     if (r.has_custom) /* a failed open leaves it to us */
@@ -466,6 +481,17 @@ HXTEST(script_without_failures)
     run_once(ON_FILE, -1, 0);
     run_once(ON_CUSTOM, -1, 0);
     run_once(ON_RAM_SYNCED, -1, 0);
+    run_once(ON_FLASH, -1, 0);
+}
+
+HXTEST(flash_each_allocation_fails_once, .timeout_ms = 60000)
+{
+    sweep(ON_FLASH, 1);
+}
+
+HXTEST(flash_allocations_fail_from_each_point, .timeout_ms = 60000)
+{
+    sweep(ON_FLASH, 0);
 }
 
 HXTEST(ram_each_allocation_fails_once, .timeout_ms = 60000)

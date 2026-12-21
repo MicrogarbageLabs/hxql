@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is under way: milestone 23 is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -443,3 +443,60 @@ Decided (2026-12-20): Phase 6 makes opening **cost what was written since the la
 Not in this phase: a checkpoint of the secondary indexes themselves (they are still built when first wanted), and checkpoints split over several records.
 
 Phase 6 is complete.
+
+## 13. Phase 7: flash storage
+
+Decided (2026-12-20): Phase 7 is a **storage adapter for raw flash**, which the plan has named since section 1. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### The medium
+
+* **NOR-style flash** *(default)*: erase works on whole blocks and sets every bit to 1. A program writes any range of bytes and can only turn bits from 1 to 0. A byte is programmed once between erases. Reads are anywhere, at any time. The caller describes it with `hxq_flash`: `read`, `program`, `erase` (one block), the block size and count, and a context. This fits SPI NOR and many MCU flashes.
+* **Not in this phase**: flash whose program unit is larger than a byte and can be written only once (NAND pages, or MCU flash with ECC words). A partial unit at a sync could not be finished later, so the log would need padding the format does not have.
+* **What a power cut does**: a program cut short leaves its bytes anywhere between their old and new values. An erase cut short leaves its block in any state. hxql's crash model (section 8) already allows that of anything not yet synced, and the adapter must keep it true of the blocks it manages.
+
+### The adapter (milestone 23)
+
+* `hxq_storage_flash(&flash, alloc, &st)` mounts the flash and gives an `hxq_storage`. The log is a sequence of **logical blocks**, each held in one physical erase block. A physical block in use starts with a small header (magic, logical block number, a sequence number, a CRC), then data.
+* **Mount**: read every block's header. For each logical number take the highest sequence, and keep logical block `L + 1` only if its sequence is above `L`'s. The size is the last block's data up to its last byte that is not `FF`. That is exact for synced data: hxql's last synced bytes are a marker, whose last byte is never `FF`, or a 4.0 header, whose CRC's last byte is `24`. An unsynced tail that ends in `FF` bytes loses them, which recovery allows.
+* **Appends** program bytes in place. A new block is taken when one fills: its header is programmed first, then data. **Sync** has nothing to flush, since programs are synchronous.
+* **Truncate** (hxql cuts back only what was never synced): if everything past the cut in that block is still erased, and no block follows, only the size moves. Otherwise the block's part before the cut is copied to a fresh block, its data first and its header (with a new, higher sequence) last. So a power cut before the header leaves the old mapping, whose tail recovery cuts again. The higher sequence also drops every later logical block. A cut on a block boundary takes an empty block with a new sequence.
+* **Wear**: free blocks are taken round robin from the last one taken. Blocks that are no longer mapped are erased just before reuse, not when they stop being used. So erases spread over the whole region.
+
+### Two banks and compaction (milestone 24)
+
+* hxql compacts into a fresh storage (`hxq_compact_to`), so the flash is split into **two banks**, and a compaction writes the other one. `hxq_storage_flash_other(&st, &dst)` erases the other bank and gives it as a storage.
+* **Which bank is current**: each bank's first block header holds a generation. It also holds a **commit word**, left erased until the bank's first sync and then programmed. For a compaction, that sync is the one at its very end. A mount takes the committed bank with the higher generation. A bank whose commit word is not erased counts as committed even if the program was cut short: by then its data was synced. A crash before the commit leaves the old bank current, and the half-written one is erased when next used. After a successful compaction hxql closes the old bank's storage, and its blocks wait, below the new generation, to be erased by the next compaction.
+* **Wear**: banks alternate, so each compaction rewrites the other half.
+
+### Milestones (each a separate commit)
+
+23. The flash adapter, one bank: `hxq_flash`, `hxq_storage_flash`, block headers and sequences, mount, appends, truncation by block copy, round robin allocation and erase on reuse. Also a simulated NOR flash for the tests: programs that can only clear bits, erases to `FF`, power cuts in the middle of a program or an erase (bytes left between old and new), erase counts. Tests:
+    * the storage conformance tests (`tests/storage.c`) on flash;
+    * the key-value, transaction and checkpoint scripts on flash;
+    * the crash simulator on flash, with cuts at any program or erase;
+    * wear: after a long run, erase counts within a small factor of each other;
+    * nomem.
+
+    Done. `hxq_flash` in `include/hxq_storage.h`, `hxq_storage_flash` in `include/hxql.h`, `src/hxq_storage_flash.c`, and the block layout in FORMAT.md. Changes and findings:
+    * A program that fails leaves the adapter "dirty": the next append first cuts back to the size, which copies the block, so nothing is programmed over bytes that are not erased.
+    * When the flash is full an append fails (`HXQ_E_IO`).
+    * A block not known to be erased is read whole before use, and erased only if it is not, which saves erases.
+
+    Tests: `tests/flash.c` covers:
+    * the arguments;
+    * twenty random runs of appends, cut-backs and reads against a model of the bytes, with 2421 remounts;
+    * a full flash;
+    * a program or erase failing at each operation in turn;
+    * allocation failures at mount;
+    * hxql on flash (20000 steps with transactions, checkpoints and reopens);
+    * 675 power cuts, one at each program and erase of four scripts, each recovering a prefix that ends outside a transaction and is at least the last sync;
+    * wear under 400 rolled back transactions: every block erased 67 or 68 times;
+    * wear over 300 remounts (27 or 28 times), since round robin carries on from the last block in use;
+    * no erase at all while filling a flash as shipped;
+    * a header that looks right but whose CRC fails.
+
+    The simulated flash (`tests/flash_sim.h`) counted no program over a byte that was not erased. `tests/storage.c` runs its conformance tests on flash too, and `tests/nomem.c` runs its script on flash (63 allocation points).
+24. Two banks and compaction: the generation and commit word, `hxq_storage_flash_other`, compaction into the other bank, mount choosing the bank. Tests:
+    * compaction cut at every program and erase (the old bank, or the new one whole, never a mix);
+    * the documents layer on flash;
+    * wear over many compactions.

@@ -279,6 +279,31 @@ What this cannot see: a crash that loses the last marker together with
 everything after the previous synced point looks like an unsynced tail, so
 a stream truncated by damage exactly there is accepted, shorter.
 
+## On raw flash (hxq_storage_flash)
+
+A storage, not the format: on raw NOR-style flash, hxql's stream above is
+kept in logical blocks of `block_size - 32` bytes, each in one erase block
+after a 32-byte header:
+
+| offset | size | field |
+|---:|---:|---|
+| 0 | 4 | `48 58 51 46` (`"HXQF"`) |
+| 4 | 2 | version, 1 |
+| 6 | 2 | 0 |
+| 8 | 4 | the logical block number |
+| 12 | 4 | 0 |
+| 16 | 8 | the sequence number |
+| 24 | 4 | CRC32C of bytes 0..23 |
+| 28 | 4 | `FF FF FF FF` (reserved) |
+
+A block whose header fails these checks is free. The stream is logical
+blocks 0, 1, 2, ..., each the valid copy with the highest sequence number,
+for as long as each next block's sequence is higher than the one before
+it. Its length is the last block's data up to its last byte that is not
+`FF`. A writer gives every header a sequence higher than any before it,
+programs a block's header before its data when it extends the stream, and
+after its data when it copies a block to cut the stream back.
+
 ## Worked example
 
 The file header that hxql writes:

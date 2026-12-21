@@ -61,6 +61,11 @@ its milestones in order, one commit each.
   `tests/docckpt.c` does the same for documents: a docs open from a
   checkpoint's collections, and a refresh that follows the notes, must
   give what learning everything again gives.
+- `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
+  simulated NOR flash that counts any program over a byte that is not
+  erased (there must be none) and cuts the power mid-program or erase;
+  `tests/storage.c` runs its conformance tests on flash too, and
+  `tests/nomem.c` its script.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

@@ -14,6 +14,7 @@
 
 #include "hxql.h"
 #include "test_alloc.h"
+#include "flash_sim.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -53,6 +54,17 @@ static hxq_status make_file(hxq_storage *st)
     return hxq_storage_file(test_path("conformance.db"), HXQ_OPEN_CREATE, NULL, st);
 }
 
+/* A fresh simulated flash each time (the last one's is freed). */
+static flash_sim conform_flash;
+static hxq_status make_flash(hxq_storage *st)
+{
+    hxq_flash ops;
+    flash_free(&conform_flash);
+    flash_init(&conform_flash, 4096, 600); /* 2.4 MB */
+    ops = flash_ops(&conform_flash);
+    return hxq_storage_flash(&ops, NULL, st);
+}
+
 typedef struct
 {
     const char *name;
@@ -62,6 +74,7 @@ typedef struct
 static const adapter adapters[] = {
     { "ram", make_ram },
     { "file", make_file },
+    { "flash", make_flash },
 };
 #define N_ADAPTERS (sizeof adapters / sizeof adapters[0])
 

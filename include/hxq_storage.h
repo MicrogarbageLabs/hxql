@@ -51,4 +51,22 @@ typedef struct hxq_storage
     void *ctx;
 } hxq_storage;
 
+/*
+ * Raw NOR-style flash, for hxq_storage_flash (hxql.h). Erase sets a whole
+ * block to FF; program writes bytes, clearing bits only, each byte once
+ * between erases; read reads anywhere. Addresses are bytes from the start
+ * of the region: block b spans [b * block_size, (b + 1) * block_size).
+ * Each function returns 0, or nonzero for a failure. A power cut in the
+ * middle of a program or an erase may leave its bytes in any state.
+ */
+typedef struct hxq_flash
+{
+    int (*read)(void *ctx, uint64_t addr, void *buf, size_t n);
+    int (*program)(void *ctx, uint64_t addr, const void *buf, size_t n);
+    int (*erase)(void *ctx, uint32_t block);
+    uint32_t block_size;  /* bytes: at least 256 */
+    uint32_t block_count; /* at least 3 */
+    void *ctx;
+} hxq_flash;
+
 #endif /* HXQ_STORAGE_H */
