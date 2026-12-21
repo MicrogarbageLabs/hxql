@@ -56,6 +56,8 @@ its milestones in order, one commit each.
   under ThreadSanitizer, POSIX only, outside `make test`. `tests/docshared.c`
   does the same for documents: a reader's collections and queries are the
   writer's at its last sync.
+- `tests/ckpt.c` covers checkpoints (format 4): an open from the last one
+  must give exactly what `HXQ_OPEN_CHECK_ALL` (reading every record) gives.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

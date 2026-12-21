@@ -322,6 +322,61 @@ hxq_status hxq__index_delete(hxq_index *ix, const void *key, uint32_t klen)
     return ix->err != HXQ_OK ? ix->err : HXQ_NOT_FOUND;
 }
 
+hxq_status hxq__index_load(hxq_index *ix, uint64_t hash, uint64_t off,
+                           uint32_t klen, uint32_t vlen)
+{
+    hxq_ientry e;
+    int ok;
+    hxq_status st;
+    if (ix->broken)
+        return HXQ_E_IO;
+    if (klen == 0)
+        return HXQ_E_CORRUPT;
+    if (hxds_avlhash_full(&ix->h))
+    {
+        st = ix_grow(ix);
+        if (st != HXQ_OK)
+            return st;
+    }
+    e.hash = hash;
+    e.off = off;
+    e.klen = klen;
+    e.vlen = vlen;
+    ix->probe = NULL; /* both keys are read back, as in a rehash */
+    ix->err = HXQ_OK;
+    ok = hxds_avlhash_insert(&ix->h, &e);
+    if (ix->err != HXQ_OK)
+    {
+        ix->broken = 1;
+        return ix->err;
+    }
+    if (!ok)
+        return HXQ_E_CORRUPT; /* the same key twice */
+    ix->live_bytes += REC_SIZE(&e);
+    return HXQ_OK;
+}
+
+typedef struct each_ctx
+{
+    void (*visit)(const hxq_ientry *e, void *ctx);
+    void *ctx;
+} each_ctx;
+
+static void each_visit(const void *elem, void *user)
+{
+    const each_ctx *c = (const each_ctx *)user;
+    c->visit((const hxq_ientry *)elem, c->ctx);
+}
+
+void hxq__index_each(const hxq_index *ix,
+                     void (*visit)(const hxq_ientry *e, void *ctx), void *ctx)
+{
+    each_ctx c;
+    c.visit = visit;
+    c.ctx = ctx;
+    hxds_avlhash_foreach(&ix->h, each_visit, &c);
+}
+
 size_t hxq__index_count(const hxq_index *ix)
 {
     return ix ? hxds_avlhash_count(&ix->h) : 0;

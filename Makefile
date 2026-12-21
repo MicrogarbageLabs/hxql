@@ -71,7 +71,7 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
-TEST_SUITES := core format index storage kv txn shared nomem crash lockfcntl
+TEST_SUITES := core format index storage kv txn shared ckpt nomem crash lockfcntl
 ifeq ($(DOCS),1)
 TEST_SUITES += cbor json docs query ql dindex doctxn docshared
 endif
@@ -83,6 +83,7 @@ SRC_storage := tests/storage.c $(CORE)
 SRC_kv      := tests/kv.c $(CORE)
 SRC_txn     := tests/txn.c $(CORE)
 SRC_shared  := tests/shared.c $(CORE)
+SRC_ckpt    := tests/ckpt.c $(CORE)
 SRC_nomem   := tests/nomem.c $(CORE)
 SRC_crash   := tests/crash.c $(CORE)
 # storage.c again, with the POSIX file lock forced onto fcntl record locks

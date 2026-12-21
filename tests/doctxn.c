@@ -466,7 +466,7 @@ HXTEST(a_drop_in_a_transaction_is_atomic)
         ram r2;
         hxq_storage st2 = ram_new(&r2, img, cut);
         HXREQUIRE_EQ_INT(open_on(&st2, HXQ_OPEN_READONLY, &db, &d), HXQ_OK);
-        HXCHECK_EQ_STR(state(d), cut >= n - HXQ_SYNC_SIZE ? after : before);
+        HXCHECK_EQ_STR(state(d), cut >= n - HXQ_SYNC4_SIZE ? after : before);
         close_both(db, d);
         ram_free(&r2);
     }

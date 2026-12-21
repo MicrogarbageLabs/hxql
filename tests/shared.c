@@ -230,7 +230,7 @@ HXTEST(a_reader_sees_the_writers_last_sync)
     HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
     HXCHECK_EQ_STR(dump(rd), "a=1;c=1;e=1;");
     HXCHECK_EQ_INT(hxq_get_stats(rd, &st), HXQ_OK);
-    HXCHECK_EQ_UINT(st.format_major, 3);
+    HXCHECK_EQ_UINT(st.format_major, 4);
     HXCHECK_EQ_UINT(st.keys, 3);
 
     /* The writer's close syncs: seen. A writer opens beside a reader. */
@@ -511,7 +511,7 @@ HXTEST(damage_before_a_marker_stops_a_refresh)
         bad[at] ^= 0x10;
         HXREQUIRE_EQ_INT(open_st(&st, HXQ_OPEN_SHARED, &rd), HXQ_OK);
         ram_add(&r, bad + first, last - first);
-        if (at >= last - HXQ_SYNC_SIZE) {
+        if (at >= last - HXQ_SYNC4_SIZE) {
             /* The last marker itself: as if never synced (as at open,
              * docs/FORMAT.md): the reader stops at the one before. */
             HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);

@@ -51,7 +51,7 @@ uint64_t hxq__get_u64(const uint8_t *p);
  * the concatenation. */
 uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 
-#define HXQ_FORMAT_MAJOR 3 /* what new files are written as; 1 to 3 are read */
+#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 4 are read */
 #define HXQ_FORMAT_MINOR 0
 #define HXQ_HEADER_SIZE 32
 #define HXQ_RECORD_HEADER_SIZE 20
@@ -60,9 +60,21 @@ uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 #define HXQ_OP_DELETE 2 /* a tombstone: vlen 0 */
 #define HXQ_OP_SYNC 3   /* major 2: a sync marker, klen 0, vlen 16 */
 #define HXQ_OP_COMMIT 4 /* major 3: a transaction's end, klen 0, vlen 8 */
+#define HXQ_OP_CHECKPOINT 5 /* major 4: the key index at that point */
 
 #define HXQ_SYNC_VALUE_SIZE 16 /* "HXQLSYNC" + the marker's own offset */
 #define HXQ_SYNC_SIZE (HXQ_RECORD_HEADER_SIZE + HXQ_SYNC_VALUE_SIZE)
+/* major 4: and the offset of the newest checkpoint before it (0: none) */
+#define HXQ_SYNC4_VALUE_SIZE 24
+#define HXQ_SYNC4_SIZE (HXQ_RECORD_HEADER_SIZE + HXQ_SYNC4_VALUE_SIZE)
+#define HXQ_SYNC_MAX_SIZE HXQ_SYNC4_SIZE
+
+/* A checkpoint's value: "HXQLCKPT", its own offset, the entry count, the
+ * live bytes, the largest transaction id, a section's length (u32), then
+ * the entries (hash u64, record offset u64, klen u16, vlen u32), then the
+ * section's bytes. */
+#define HXQ_CKPT_FIXED 44
+#define HXQ_CKPT_ENTRY 22
 #define HXQ_COMMIT_VALUE_SIZE 8 /* the offset of the transaction's first record */
 #define HXQ_COMMIT_SIZE (HXQ_RECORD_HEADER_SIZE + HXQ_COMMIT_VALUE_SIZE)
 
@@ -123,6 +135,14 @@ void hxq__sync_encode(uint8_t out[HXQ_SYNC_SIZE], uint64_t at);
 /* HXQ_OK if `in` is exactly the marker hxq__sync_encode(at) makes (so a
  * byte search can recognise one), else HXQ_E_CORRUPT. */
 hxq_status hxq__sync_check(const uint8_t in[HXQ_SYNC_SIZE], uint64_t at);
+
+/* A file of format `major`'s marker: its size; encode one at `at` naming
+ * checkpoint `ckpt` (major 4; ignored before); check one (*ckpt, if not
+ * NULL, gets the checkpoint it names, 0 before major 4). */
+size_t hxq__sync_size(uint16_t major);
+void hxq__sync_encode_m(uint8_t *out, uint16_t major, uint64_t at, uint64_t ckpt);
+hxq_status hxq__sync_check_m(const uint8_t *in, uint16_t major, uint64_t at,
+                             uint64_t *ckpt);
 
 /* A whole COMMIT record for transaction txn whose first record is at
  * `first`. */
@@ -223,6 +243,17 @@ hxq_status hxq__index_reserve(hxq_index *ix, size_t n);
 
 /* HXQ_OK, HXQ_NOT_FOUND, or the read's error (nothing removed). */
 hxq_status hxq__index_delete(hxq_index *ix, const void *key, uint32_t klen);
+
+/* A checkpoint's entry, by its stored hash (keys are read back only to
+ * tell apart entries with the same hash and length). HXQ_E_CORRUPT if the
+ * key is there already. */
+hxq_status hxq__index_load(hxq_index *ix, uint64_t hash, uint64_t off,
+                           uint32_t klen, uint32_t vlen);
+
+/* Every entry, in an order that is the same while the index is not
+ * changed. */
+void hxq__index_each(const hxq_index *ix,
+                     void (*visit)(const hxq_ientry *e, void *ctx), void *ctx);
 
 size_t hxq__index_count(const hxq_index *ix);
 

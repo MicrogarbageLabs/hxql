@@ -89,13 +89,22 @@ static const uint8_t golden_header2[HXQ_HEADER_SIZE] = {
     0x2A, 0x34, 0xE1, 0x97,             /* CRC32C of 0..27 */
 };
 
-/* Format 3.0: transactions; what new files get. */
+/* Format 3.0: transactions; still read and written. */
 static const uint8_t golden_header3[HXQ_HEADER_SIZE] = {
     'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, /* magic */
     3, 0, 0, 0,                         /* major 3, minor 0 */
     0, 0, 0, 0,                         /* flags */
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* reserved */
     0x97, 0xC3, 0xA2, 0xA0,             /* CRC32C of 0..27 */
+};
+
+/* Format 4.0: checkpoints; what new files get. */
+static const uint8_t golden_header4[HXQ_HEADER_SIZE] = {
+    'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, /* magic */
+    4, 0, 0, 0,                         /* major 4, minor 0 */
+    0, 0, 0, 0,                         /* flags */
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* reserved */
+    0xA4, 0x05, 0x69, 0x24,             /* CRC32C of 0..27 */
 };
 
 HXTEST(header_golden)
@@ -114,11 +123,16 @@ HXTEST(header_golden)
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
     HXCHECK_EQ_UINT(h.major, 2);
 
-    HXCHECK_EQ_UINT(HXQ_FORMAT_MAJOR, 3);
-    hxq__header_encode(b, HXQ_FORMAT_MAJOR);
+    hxq__header_encode(b, 3);
     HXCHECK_EQ_MEM(b, golden_header3, HXQ_HEADER_SIZE);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
     HXCHECK_EQ_UINT(h.major, 3);
+
+    HXCHECK_EQ_UINT(HXQ_FORMAT_MAJOR, 4);
+    hxq__header_encode(b, HXQ_FORMAT_MAJOR);
+    HXCHECK_EQ_MEM(b, golden_header4, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_UINT(h.major, 4);
 }
 
 /* Rewrite a header's CRC after editing its fields. */
@@ -165,7 +179,11 @@ HXTEST(header_versions)
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
     HXCHECK_EQ_UINT(h.major, 3);
 
-    hxq__put_u16(b + 8, 4); /* a newer major is refused */
+    hxq__put_u16(b + 8, 4); /* and 4 */
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+
+    hxq__put_u16(b + 8, 5); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -501,6 +519,105 @@ HXTEST(commit_rules)
     HXCHECK_EQ_INT(hxq__record_decode(b, 3, 64, 64, BIG, &r), HXQ_E_CORRUPT);
     /* A marker is still a marker in 3.0. */
     HXCHECK_EQ_INT(hxq__record_decode(golden_sync32, 3, 64, 64, BIG, &r), HXQ_OK);
+}
+
+/* ---- checkpoints (format 4) ---------------------------------------------- */
+
+/* docs/FORMAT.md's 4.0 example: a marker right after the header naming no
+ * checkpoint; PUT "key" = "value" at 32, a checkpoint of it at 60, and the
+ * marker after that (at 146) naming it. */
+static const uint8_t golden_sync4_32[HXQ_SYNC4_SIZE] = {
+    0x03, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, /* op 3, klen 0, vlen 24 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* txn */
+    0x27, 0xCE, 0x62, 0x40,                         /* CRC32C */
+    'H', 'X', 'Q', 'L', 'S', 'Y', 'N', 'C',
+    0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* its own offset, 32 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* no checkpoint */
+};
+static const uint8_t golden_ckpt60[20 + 44 + 22] = {
+    0x05, 0x00, 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, /* op 5, klen 0, vlen 66 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* txn */
+    0x8B, 0x7B, 0xD4, 0x03,                         /* CRC32C */
+    'H', 'X', 'Q', 'L', 'C', 'K', 'P', 'T',
+    0x3C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* its own offset, 60 */
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* 1 entry */
+    0x1C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* live bytes 28 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* largest txn id */
+    0x00, 0x00, 0x00, 0x00,                         /* no section */
+    0xEC, 0x10, 0x5B, 0x36, 0x19, 0x4A, 0xC9, 0x3D, /* FNV-1a 64 of "key" */
+    0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* its record, at 32 */
+    0x03, 0x00,                                     /* klen 3 */
+    0x05, 0x00, 0x00, 0x00,                         /* vlen 5 */
+};
+static const uint8_t golden_sync4_146[HXQ_SYNC4_SIZE] = {
+    0x03, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x89, 0x75, 0x9D, 0xC0,
+    'H', 'X', 'Q', 'L', 'S', 'Y', 'N', 'C',
+    0x92, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* 146 */
+    0x3C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* the checkpoint at 60 */
+};
+
+HXTEST(format4_markers)
+{
+    uint8_t b[HXQ_SYNC4_SIZE];
+    hxq_record r;
+    uint64_t ck = 7;
+    HXCHECK_EQ_UINT(hxq__sync_size(4), 44);
+    HXCHECK_EQ_UINT(hxq__sync_size(3), 36);
+    HXCHECK_EQ_UINT(hxq__sync_size(2), 36);
+    hxq__sync_encode_m(b, 4, 32, 0);
+    HXCHECK_EQ_MEM(b, golden_sync4_32, HXQ_SYNC4_SIZE);
+    hxq__sync_encode_m(b, 4, 146, 60);
+    HXCHECK_EQ_MEM(b, golden_sync4_146, HXQ_SYNC4_SIZE);
+    HXCHECK_EQ_INT(hxq__sync_check_m(golden_sync4_146, 4, 146, &ck), HXQ_OK);
+    HXCHECK_EQ_UINT(ck, 60);
+    HXCHECK_EQ_INT(hxq__sync_check_m(golden_sync4_146, 4, 147, &ck), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_sync4_32, 4, 1, 1, BIG, &r), HXQ_OK);
+    HXCHECK_EQ_UINT(r.vlen, 24);
+    /* Each format's marker only in its own. */
+    HXCHECK_EQ_INT(hxq__record_decode(golden_sync4_32, 3, 1, 1, BIG, &r), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_sync32, 4, 1, 1, BIG, &r), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_sync4_32, 4, 1, 1, HXQ_SYNC4_SIZE - 1, &r),
+                   HXQ_E_CORRUPT);
+    {
+        int byte, bit;
+        for (byte = 0; byte < HXQ_SYNC4_SIZE; byte++)
+            for (bit = 0; bit < 8; bit++) {
+                memcpy(b, golden_sync4_146, sizeof b);
+                b[byte] ^= (uint8_t)(1u << bit);
+                HXCHECK_EQ_INT(hxq__sync_check_m(b, 4, 146, NULL), HXQ_E_CORRUPT);
+            }
+    }
+}
+
+HXTEST(format4_checkpoint_record)
+{
+    uint8_t b[sizeof golden_ckpt60];
+    hxq_record r;
+    HXCHECK_EQ_UINT(hxq__hash64("key", 3), 0x3DC94A19365B10ECull);
+    HXREQUIRE_EQ_INT(hxq__record_decode(golden_ckpt60, 4, 1, 1, BIG, &r), HXQ_OK);
+    HXCHECK_EQ_UINT(r.op, HXQ_OP_CHECKPOINT);
+    HXCHECK_EQ_UINT(r.vlen, HXQ_CKPT_FIXED + HXQ_CKPT_ENTRY);
+    HXCHECK_EQ_INT(hxq__record_verify(golden_ckpt60, &r, NULL, golden_ckpt60 + 20),
+                   HXQ_OK);
+    /* Only in 4.0; klen 0, txn 0, at least the fixed part, not cut short. */
+    HXCHECK_EQ_INT(hxq__record_decode(golden_ckpt60, 3, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_ckpt60, 4, 64, 64, sizeof b - 1, &r),
+                   HXQ_E_CORRUPT);
+    memcpy(b, golden_ckpt60, sizeof b);
+    b[2] = 1;
+    HXCHECK_EQ_INT(hxq__record_decode(b, 4, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    memcpy(b, golden_ckpt60, sizeof b);
+    b[8] = 1;
+    HXCHECK_EQ_INT(hxq__record_decode(b, 4, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    memcpy(b, golden_ckpt60, sizeof b);
+    b[4] = 43;
+    b[5] = 0;
+    HXCHECK_EQ_INT(hxq__record_decode(b, 4, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+    memcpy(b, golden_ckpt60, sizeof b);
+    b[0] = 6; /* no op 6 */
+    HXCHECK_EQ_INT(hxq__record_decode(b, 4, 64, 64, BIG, &r), HXQ_E_CORRUPT);
 }
 
 HXTESTS_MAIN()

@@ -1,4 +1,4 @@
-# hxql on-disk format, version 3.0
+# hxql on-disk format, version 4.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -8,10 +8,13 @@ Version 2.0 adds one record type to 1.0: the **sync marker**, written at
 every sync, so that a reader can tell writes that were never synced from
 damage to synced data. Version 3.0 adds **transactions**: a transaction id
 on PUT and DELETE records, and a COMMIT record, so that several writes take
-effect together or not at all. Everything else is unchanged. hxql writes
-new databases as 3.0, and still reads and writes 1.0 and 2.0 files as what
-they are (1.0 without markers, neither with transactions). Where the
-versions differ, this document says so.
+effect together or not at all. Version 4.0 adds **checkpoints**: the key
+index written into the stream, named by every sync marker after it (which
+grows by 8 bytes for that), so that a reader can start from the last one
+instead of reading every record. Everything else is unchanged. hxql writes
+new databases as 4.0, and still reads and writes 1.0, 2.0 and 3.0 files as
+what they are (1.0 without markers, only 3.0 with transactions, none of
+them with checkpoints). Where the versions differ, this document says so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
 `src/hxq_db.c` (the scan and the index). `tests/format.c` pins the example
@@ -46,7 +49,7 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 3 (1 or 2 for an older file) |
+| 8 | 2 | format major | 4 (1, 2 or 3 for an older file) |
 | 10 | 2 | format minor | 0 |
 | 12 | 4 | flags | 0 |
 | 16 | 12 | reserved | 0 |
@@ -56,7 +59,7 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1, 2 or 3, the format is unknown:
+3. If the major is anything other than 1 to 4, the format is unknown:
    refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
    newer major this way: a 2.0 reader would otherwise apply the writes of
    transactions that never committed.
@@ -72,11 +75,11 @@ for writing.
 
 | offset | size | field |
 |---:|---:|---|
-| 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0) |
+| 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0 and later), `5` CHECKPOINT (4.0) |
 | 1 | 1 | record flags: 0 |
-| 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC or a COMMIT) |
-| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE, 16 for a SYNC, 8 for a COMMIT) |
-| 8 | 8 | transaction id: 0 for a single write; in 3.0, nonzero puts a PUT or DELETE in that transaction (1.0 and 2.0 readers ignore the field, and their writers write 0) |
+| 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC, a COMMIT or a CHECKPOINT) |
+| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; at least 44 for a CHECKPOINT) |
+| 8 | 8 | transaction id: 0 for a single write; from 3.0, nonzero puts a PUT or DELETE in that transaction (1.0 and 2.0 readers ignore the field, and their writers write 0) |
 | 16 | 4 | CRC32C over header bytes 0..15, then the key, then the value |
 | 20 | `klen` | key |
 | 20 + `klen` | `vlen` | value |
@@ -88,12 +91,15 @@ The next record starts at `offset + 20 + klen + vlen`.
 A reader checks the following from the 20-byte header alone, before reading
 anything after it. Any one of them failing means the stream is corrupt:
 
-* op is not 1 or 2, or 3 in a 2.0 or 3.0 file, or 4 in a 3.0 file. Ops 5
-  and above are reserved; adding one needs a new major version.
+* op is not 1 or 2, or 3 in a 2.0 file or later, or 4 in a 3.0 file or
+  later, or 5 in a 4.0 file. Ops 6 and above are reserved; adding one needs
+  a new major version.
 * record flags are not 0
 * a PUT or DELETE with `klen` 0
-* a SYNC with `klen` other than 0, `vlen` other than 16, or a transaction
-  id other than 0
+* a SYNC with `klen` other than 0, `vlen` other than 16 (24 in 4.0), or a
+  transaction id other than 0
+* a CHECKPOINT with `klen` other than 0, `vlen` under 44, or a
+  transaction id other than 0
 * a COMMIT with `klen` other than 0, `vlen` other than 8, or a transaction
   id of 0
 * `vlen` is over 2^30
@@ -105,8 +111,9 @@ anything after it. Any one of them failing means the stream is corrupt:
 Then the CRC is checked over the header's first 16 bytes, the key and the
 value. A mismatch means the stream is corrupt.
 
-A SYNC record is also checked against its offset, and a COMMIT against
-its transaction (see below). The limits that follow apply to neither.
+A SYNC record is also checked against its offset, a COMMIT against its
+transaction, and a CHECKPOINT against its offset and its lengths (see
+below). The limits that follow apply to none of them.
 
 A PUT or DELETE can pass every check and still exceed the limits a reader
 was opened with (`max_key_len`, `max_value_len`). hxql then refuses to open the
@@ -123,18 +130,20 @@ Records are read in stream order:
 * **SYNC** changes no key. It records that everything before it was synced.
 * **COMMIT** ends a transaction: its PUTs and DELETEs take effect here, in
   their order, all at once (see Transactions).
+* **CHECKPOINT** changes no key. It records the live keys at that point.
 
 Keys are compared as raw bytes. The live set is whatever remains after
 applying every PUT and DELETE in order.
 
 ## Sync markers (2.0 and later)
 
-A SYNC record is always exactly 36 bytes, and its value is:
+A SYNC record is always exactly 36 bytes (44 in 4.0), and its value is:
 
 | offset in the value | size | field |
 |---:|---:|---|
 | 0 | 8 | `48 58 51 4C 53 59 4E 43` (`"HXQLSYNC"`) |
 | 8 | 8 | the offset of this SYNC record in the stream |
+| 16 | 8 | 4.0 only: the offset of the newest CHECKPOINT before it, or 0 |
 
 A SYNC whose stored offset is not its own offset is corrupt. The offset
 makes a marker recognisable where it stands, without knowing where any
@@ -181,6 +190,43 @@ unfinished one: it either commits, or cuts the transaction off the end of
 the stream (a rollback). A compaction writes the live records with
 transaction id 0: the copy holds only committed data, as single writes.
 
+## Checkpoints (4.0)
+
+A CHECKPOINT holds the live keys as they stand right after it: one entry
+per key whose last write before it is a PUT. Its value is:
+
+| offset in the value | size | field |
+|---:|---:|---|
+| 0 | 8 | `48 58 51 4C 43 4B 50 54` (`"HXQLCKPT"`) |
+| 8 | 8 | the offset of this CHECKPOINT record in the stream |
+| 16 | 8 | `n`, the number of entries |
+| 24 | 8 | the live records' total size: `20 + klen + vlen`, summed over the entries |
+| 32 | 8 | the largest transaction id in the stream so far |
+| 40 | 4 | `m`, the length of a section after the entries (0; reserved for the documents layer) |
+| 44 | 22 × `n` | the entries |
+| 44 + 22`n` | `m` | the section |
+
+`vlen` is exactly `44 + 22n + m`. Each entry, in no particular order:
+
+| offset | size | field |
+|---:|---:|---|
+| 0 | 8 | the key's FNV-1a 64 hash: start from `0xCBF29CE484222325`; for each byte, XOR it in, then multiply by `0x100000001B3` (mod 2^64) |
+| 8 | 8 | the offset of the key's live PUT record, before the CHECKPOINT |
+| 16 | 2 | the key's length |
+| 18 | 4 | the value's length |
+
+No key appears twice. A writer writes a CHECKPOINT only outside a
+transaction, follows it at once with a SYNC (which names it) and syncs,
+and names it in every SYNC after it until the next. So a reader that
+starts from the last valid SYNC finds the newest checkpoint directly. It
+loads the entries, and reads only the records after the checkpoint, with
+the rules below. The records before it are covered by a sync, so damage
+there is damage to synced data. A reader that does not check them at
+open must check each one when it reads it, as hxql does. A CHECKPOINT
+whose checks fail (its offset, its lengths, its CRC, a key twice, an entry
+at or after its own offset, a live total that differs from its entries')
+is damage to synced data.
+
 ## Recovery (reader policy)
 
 How hxql reads a stream that a crash may have damaged. This is policy, not
@@ -194,13 +240,14 @@ header); a read-only open refuses it, as it does an empty stream. Anything
 else that is not a valid header is corrupt.
 
 **The records.** Records are read in order up to the first damaged one, at
-offset X: a malformed or cut-short header, a CRC mismatch, a bad marker, a
-COMMIT outside a transaction, or the first record of an unfinished
-transaction (3.0).
+offset X: a malformed or cut-short header, a CRC mismatch, a bad marker or
+checkpoint, a COMMIT outside a transaction, or the first record of an
+unfinished transaction (3.0 and later). (From a checkpoint, as above,
+reading starts after it.)
 A record over the reader's limits counts as damaged only if its CRC fails;
 otherwise it is too large (`HXQ_E_TOO_LARGE`) for this reader.
 
-* **2.0 and 3.0:** search [X, end) byte by byte for a valid sync marker. If one is
+* **2.0 to 4.0:** search [X, end) byte by byte for a valid sync marker. If one is
   found, synced data was damaged: the stream is corrupt (`HXQ_E_CORRUPT`)
   and left as it is. If none is, [X, end) was never synced: it is dropped.
 * **1.x** (no markers): [X, end) is dropped only if it is plainly a write
@@ -237,12 +284,13 @@ a stream truncated by damage exactly there is accepted, shorter.
 The file header that hxql writes:
 
 ```
-00: 48 58 51 4c 44 42 00 01  03 00 00 00 00 00 00 00   HXQLDB.. major 3, minor 0, flags 0
-10: 00 00 00 00 00 00 00 00  00 00 00 00 97 c3 a2 a0   reserved, CRC32C 0xA0A2C397
+00: 48 58 51 4c 44 42 00 01  04 00 00 00 00 00 00 00   HXQLDB.. major 4, minor 0, flags 0
+10: 00 00 00 00 00 00 00 00  00 00 00 00 a4 05 69 24   reserved, CRC32C 0x246905A4
 ```
 
 (A 1.0 header has `01` at offset 8, and its CRC32C is `0xCE252CED`; a 2.0
-header has `02` there and the CRC32C `0x97E1342A`.)
+header has `02` there and the CRC32C `0x97E1342A`; a 3.0 header `03` and
+`0xA0A2C397`.)
 
 `PUT "key" = "value"`, 28 bytes:
 
@@ -262,7 +310,7 @@ header has `02` there and the CRC32C `0x97E1342A`.)
 
 Together these make an 83-byte stream in which `key` is no longer present.
 
-A sync marker right after the header, at offset 32 (`0x20`), 36 bytes:
+A 3.0 sync marker right after the header, at offset 32 (`0x20`), 36 bytes:
 
 ```
 03 00 00 00 10 00 00 00  00 00 00 00 00 00 00 00   op 3, flags 0, klen 0, vlen 16, txn 0
@@ -281,6 +329,37 @@ c5 02 e2 a6                                        CRC32C 0xA6E202C5
 04 00 00 00 08 00 00 00  01 00 00 00 00 00 00 00   op 4, flags 0, klen 0, vlen 8, txn 1
 4a a8 e3 26                                        CRC32C 0x26E3A84A
 20 00 00 00 00 00 00 00                            first record at 32
+```
+
+The same in 4.0, 44 bytes, naming no checkpoint:
+
+```
+03 00 00 00 18 00 00 00  00 00 00 00 00 00 00 00   op 3, flags 0, klen 0, vlen 24, txn 0
+27 ce 62 40                                        CRC32C 0x4062CE27
+48 58 51 4c 53 59 4e 43  20 00 00 00 00 00 00 00   "HXQLSYNC", offset 32
+00 00 00 00 00 00 00 00                            no checkpoint
+```
+
+A 4.0 stream with `PUT "key" = "value"` at 32 (as above), a checkpoint of
+it at 60, 86 bytes:
+
+```
+05 00 00 00 42 00 00 00  00 00 00 00 00 00 00 00   op 5, flags 0, klen 0, vlen 66, txn 0
+8b 7b d4 03                                        CRC32C 0x03D47B8B
+48 58 51 4c 43 4b 50 54  3c 00 00 00 00 00 00 00   "HXQLCKPT", offset 60
+01 00 00 00 00 00 00 00  1c 00 00 00 00 00 00 00   1 entry, live 28 bytes
+00 00 00 00 00 00 00 00  00 00 00 00               largest txn id 0, section 0
+ec 10 5b 36 19 4a c9 3d  20 00 00 00 00 00 00 00   FNV-1a 64 of "key"; its PUT at 32
+03 00 05 00 00 00                                  klen 3, vlen 5
+```
+
+and the marker after it, at 146 (`0x92`), naming it:
+
+```
+03 00 00 00 18 00 00 00  00 00 00 00 00 00 00 00
+89 75 9d c0                                        CRC32C 0xC09D7589
+48 58 51 4c 53 59 4e 43  92 00 00 00 00 00 00 00   "HXQLSYNC", offset 146
+3c 00 00 00 00 00 00 00                            the checkpoint at 60
 ```
 
 ## Documents (a convention over the records)
@@ -337,14 +416,15 @@ value  a1 67 69 6e 64 65 78 65 73 82 61 61 63 6e 2e 78  {"indexes": ["a", "n.x"]
 
 ## Not in the format
 
-The index (key hash to record offset) lives only in memory. hxql rebuilds
-it on every open by scanning the records. So do the documents layer's
-secondary indexes, built from the documents the first time a query wants
+The index (key hash to record offset) lives in memory. hxql builds it at
+every open from the last checkpoint and the records after it (or, without
+one, from all the records). The documents layer's secondary indexes are
+not in checkpoints: they are built from the documents the first time a query wants
 one, and again after compaction.
 
 Compaction (`hxq_compact`) is not a format operation either: it writes a
-new 3.0 stream with only the live records, in their old order, all with
-transaction id 0, ending in a sync marker, and replaces the old stream with it. A file database does
+new 4.0 stream with only the live records, in their old order, all with
+transaction id 0, then a checkpoint of them and a sync marker naming it, and replaces the old stream with it. A file database does
 that by writing `<path>.compact` and renaming it over `<path>`, so a crash
 leaves one stream or the other; a leftover `<path>.compact` is not part of
 the database, and hxql deletes it on a writable open.

@@ -12,7 +12,9 @@ stats, compaction and close, on the RAM or file storage adapters (POSIX
 and Win32) or your own; sync markers, crash recovery, and file locking.
 Phase 4 is done too: transactions (format 3.0), on keys and on
 documents. Phase 5 is done too: shared readers beside a writer, for keys
-and documents (`hxq_refresh`, `hxq_docs_refresh`). Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
+and documents (`hxq_refresh`, `hxq_docs_refresh`). Phase 6 has begun:
+checkpoints (format 4.0), so an open reads the last one and what follows
+it, not the whole log. Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
 is done too: documents in named collections, CBOR or JSON in, canonical
 CBOR or JSON out, number ids; queries (comparisons, `in`, `exists`, and /
 or / not, parameters, order by, limit, offset) built in C or written in a
@@ -62,8 +64,13 @@ one.
 * **Out of memory is survivable.** Every call that allocates returns
   `HXQ_E_NOMEM` when the allocator returns NULL, with nothing changed and
   nothing leaked; the handle stays usable. Closing never allocates.
-* **Data is checked.** Opening checks every record's lengths and CRC, and
-  every get checks the record's CRC again.
+* **Opening is quick.** The key index is checkpointed into the log at
+  syncs once the log has grown enough (`checkpoint_bytes`, 8 MiB by
+  default), at the end of every compaction, and by `hxq_checkpoint`; an
+  open loads the last checkpoint and reads only what follows it.
+* **Data is checked.** Opening checks the lengths and CRC of every record
+  it reads (all of them with `HXQ_OPEN_CHECK_ALL`), and every get checks
+  the record's CRC again.
 * **A crash loses only unsynced writes.** On open, a damaged tail that no
   sync covered is cut off (a read-only open just stops before it), and
   `hxq_get_stats` says how many bytes went. Damage to synced data is

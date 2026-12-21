@@ -71,10 +71,14 @@ static int m_sync(void *ctx)
 {
     medium *m = (medium *)ctx;
     m->durable = m->size;
-    if (m->size >= HXQ_SYNC_SIZE &&
-        hxq__sync_check(m->data + m->size - HXQ_SYNC_SIZE,
-                        m->size - HXQ_SYNC_SIZE) == HXQ_OK)
-        m->marker_at = (long)(m->size - HXQ_SYNC_SIZE);
+    if (m->size >= HXQ_HEADER_SIZE) { /* the file's format: its marker's size */
+        uint16_t major = (uint16_t)(m->data[8] | m->data[9] << 8);
+        size_t ms = hxq__sync_size(major);
+        if (m->size >= HXQ_HEADER_SIZE + ms &&
+            hxq__sync_check_m(m->data + m->size - ms, major, m->size - ms, NULL) ==
+                HXQ_OK)
+            m->marker_at = (long)(m->size - ms);
+    }
     return 0;
 }
 
@@ -210,7 +214,7 @@ static int db_matches(hxq_db *db, const slot *s)
 
 static medium live_m, alt_m, crashed_m, hurt_m;
 static int compactions, txn_commits, txn_rollbacks, txn_open_at_crash;
-static int reader_checks;
+static int reader_checks, damage_before_checkpoint, checkpoints;
 
 /* A shared reader on medium m. */
 static hxq_db *open_reader(medium *m, hxq_storage *st)
@@ -253,6 +257,8 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     hxq_options_init(&o);
     o.storage = &st;
     o.flags = sync_writes ? HXQ_OPEN_SYNC_WRITES : 0;
+    if (rnd() % 3 == 0)
+        o.checkpoint_bytes = 1; /* a checkpoint at nearly every sync */
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     rd = open_reader(cur, &rst);
 
@@ -303,7 +309,12 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
             continue;
         }
         if (r < 2) {
-            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            if (rnd() % 3 == 0) {
+                HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK); /* synced too */
+                checkpoints++;
+            } else {
+                HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            }
             synced = nw;
             continue;
         }
@@ -357,9 +368,28 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
         st = storage_of(&hurt_m);
         hxq_options_init(&o);
         o.storage = &st;
-        o.flags = HXQ_OPEN_READONLY;
+        o.flags = HXQ_OPEN_READONLY | HXQ_OPEN_CHECK_ALL;
         HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_E_CORRUPT);
         (*damaged)++;
+        /* An open from the checkpoint the last marker names reads only
+         * that checkpoint and what follows: damage there (or in the
+         * header) is refused too; before it, it is left to the reads. */
+        {
+            const uint8_t *mk = crashed_m.data + crashed_m.marker_at;
+            uint64_t ck = crashed_m.data[8] >= 4 ? hxq__get_u64(mk + 36) : 0;
+            hxq_status fs;
+            o.flags = HXQ_OPEN_READONLY;
+            fs = hxq_open(NULL, &o, &db);
+            if (at < HXQ_HEADER_SIZE || (uint64_t)at >= ck) {
+                HXREQUIRE_EQ_INT(fs, HXQ_E_CORRUPT);
+            } else {
+                HXREQUIRE(fs == HXQ_OK || fs == HXQ_E_CORRUPT);
+                if (fs == HXQ_OK) {
+                    hxq_close(db);
+                    damage_before_checkpoint++;
+                }
+            }
+        }
     }
 
     /* Before any writer recovers it, a shared reader sees the last sync. */
@@ -424,6 +454,10 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
                  txn_commits, txn_rollbacks, txn_open_at_crash);
     HXCHECK(txn_commits > 300 && txn_rollbacks > 100 && txn_open_at_crash > 100);
     hxtests_note("%d checks of a shared reader along the way", reader_checks);
+    hxtests_note("%d damaged images opened from a checkpoint after the damage",
+                 damage_before_checkpoint);
+    hxtests_note("%d checkpoints asked for", checkpoints);
+    HXCHECK(checkpoints > 1000);
     HXCHECK(reader_checks > 5000);
     free(live_m.data);
     free(alt_m.data);

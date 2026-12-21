@@ -1,7 +1,8 @@
 /*
  * nomem: allocation failure at every allocation hxql makes. One script uses
  * the whole API: open, puts that grow the storage and the index, overwrites,
- * deletes, transactions (committed and rolled back), get_alloc, a shared
+ * deletes, transactions (committed and rolled back), get_alloc, a
+ * checkpoint (and reopens from it), a shared
  * reader's refreshes (files), iteration, compaction, close, and a reopen that
  * rebuilds. It runs
  * once per allocation, with that allocation failing, until a run makes no
@@ -371,6 +372,9 @@ static void script(run *r)
     get_alloc_all(r, db);
     iterate(r, db, 0);
     compact(r, db);
+    put(r, db, 4, "after the compaction's checkpoint");
+    ok_or_nomem(r, hxq_checkpoint(db), HXQ_OK); /* RAM: it may not fit */
+    agree(r, db);
     ok_or_nomem(r, hxq_sync(db), HXQ_OK); /* a RAM marker may not fit */
     agree(r, db);
     ok_or_nomem(r, hxq_close(db), HXQ_OK); /* gone either way */

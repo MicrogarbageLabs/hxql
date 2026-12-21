@@ -31,6 +31,7 @@
 #include <string.h>
 
 #define SCRATCH 4096         /* streaming CRC / value reads */
+#define CKPT_DEFAULT_BYTES (8u << 20) /* checkpoint_bytes 0 */
 #define ALLOC_PREFIX 16      /* hxq_get_alloc's size header; keeps alignment */
 
 enum { ST_CUSTOM, ST_RAM, ST_FILE }; /* where the storage came from */
@@ -62,6 +63,10 @@ struct hxq_db
     int dirty;        /* records appended since the last marker */
     uint64_t recovered; /* bytes of unsynced tail dropped at open */
     uint64_t last_txn;  /* the largest transaction id written or seen */
+    uint64_t ckpt;      /* the newest checkpoint (format 4), or 0 */
+    uint64_t ckpt_size; /* its record's size */
+    uint64_t ckpt_end;  /* the log's end after it and its marker */
+    uint64_t ckpt_min;  /* write one when the log has grown this much since */
     uint64_t txn;       /* the open transaction's id, or 0 */
     uint64_t txn_start; /* where it began: the log is cut back to here */
     int txn_dirty;      /* db->dirty when it began */
@@ -118,6 +123,12 @@ static hxq_status st_append(hxq_db *db, const void *buf, size_t n)
         return HXQ_E_IO;
     db->end += n;
     return HXQ_OK;
+}
+
+/* This file's sync marker size. */
+static size_t msize(const hxq_db *db)
+{
+    return hxq__sync_size(db->major);
 }
 
 /* Drop everything after `to`, undoing a failed write. */
@@ -179,6 +190,200 @@ static hxq_status read_header(hxq_db *db, uint64_t off,
                               db->opt.max_value_len, remaining, r);
 }
 
+/* ---- checkpoints (format 4) ------------------------------------------------ */
+
+static const uint8_t ckpt_magic[8] = { 'H', 'X', 'Q', 'L', 'C', 'K', 'P', 'T' };
+
+#define CKPT_CHUNK ((SCRATCH / HXQ_CKPT_ENTRY) * HXQ_CKPT_ENTRY) /* whole entries */
+
+typedef struct ckpt_info
+{
+    uint64_t count, live, last_txn;
+} ckpt_info;
+
+/*
+ * Check the checkpoint record at off (its header decoded in *r) whole: its
+ * magic, its own offset, its lengths, its CRC; and with `into`, load its
+ * entries into that (empty) index as they are read. HXQ_E_CORRUPT for any
+ * fault: the record is damaged.
+ */
+static hxq_status ckpt_read(hxq_db *db, uint64_t off, const hxq_record *r,
+                            hxq_index *into, ckpt_info *info)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE], fixed[HXQ_CKPT_FIXED];
+    uint64_t at = off + HXQ_RECORD_HEADER_SIZE, count, left;
+    uint32_t crc, seclen;
+    hxq_status s;
+
+    if (r->op != HXQ_OP_CHECKPOINT || r->vlen < HXQ_CKPT_FIXED)
+        return HXQ_E_CORRUPT;
+    s = st_read(db, off, hdr, sizeof hdr);
+    if (s == HXQ_OK)
+        s = st_read(db, at, fixed, sizeof fixed);
+    if (s != HXQ_OK)
+        return s;
+    count = hxq__get_u64(fixed + 16);
+    seclen = hxq__get_u32(fixed + 40);
+    if (memcmp(fixed, ckpt_magic, sizeof ckpt_magic) != 0 ||
+        hxq__get_u64(fixed + 8) != off || count > HXQ_MAX_VALUE_CAP / HXQ_CKPT_ENTRY ||
+        (uint64_t)HXQ_CKPT_FIXED + count * HXQ_CKPT_ENTRY + seclen != r->vlen)
+        return HXQ_E_CORRUPT;
+    if (into) {
+        s = hxq__index_reserve(into, (size_t)count);
+        if (s != HXQ_OK)
+            return s;
+    }
+    crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), fixed, sizeof fixed);
+    at += HXQ_CKPT_FIXED;
+    for (left = count * HXQ_CKPT_ENTRY; left;) {
+        size_t n = left < CKPT_CHUNK ? (size_t)left : CKPT_CHUNK, i;
+        s = st_read(db, at, db->scratch, n);
+        if (s != HXQ_OK)
+            return s;
+        crc = hxq__crc32c(crc, db->scratch, n);
+        for (i = 0; into && i < n; i += HXQ_CKPT_ENTRY) {
+            const uint8_t *e = db->scratch + i;
+            uint64_t eoff = hxq__get_u64(e + 8);
+            uint32_t klen = hxq__get_u16(e + 16), vlen = hxq__get_u32(e + 18);
+            if (eoff < HXQ_HEADER_SIZE || eoff >= off)
+                return HXQ_E_CORRUPT; /* a live record comes before it */
+            s = hxq__index_load(into, hxq__get_u64(e), eoff, klen, vlen);
+            if (s != HXQ_OK)
+                return s;
+        }
+        at += n;
+        left -= n;
+    }
+    s = crc_span(db, at, seclen, NULL, &crc);
+    if (s != HXQ_OK)
+        return s;
+    if (crc != r->crc)
+        return HXQ_E_CORRUPT;
+    if (into && hxq__index_live_bytes(into) != hxq__get_u64(fixed + 24))
+        return HXQ_E_CORRUPT;
+    if (info) {
+        info->count = count;
+        info->live = hxq__get_u64(fixed + 24);
+        info->last_txn = hxq__get_u64(fixed + 32);
+    }
+    return HXQ_OK;
+}
+
+/* Where a checkpoint's bytes go: the handle's log, or a compaction's. */
+typedef hxq_status (*ckpt_put_fn)(void *ctx, const void *buf, size_t n);
+
+typedef struct ckpt_out
+{
+    hxq_db *db;
+    ckpt_put_fn put;
+    void *ctx;
+    uint8_t *buf;  /* CKPT_CHUNK bytes */
+    size_t n;
+    uint32_t crc;
+    int writing;   /* 0: only the CRC */
+    hxq_status s;
+} ckpt_out;
+
+static void ckpt_entry(const hxq_ientry *e, void *ctx)
+{
+    ckpt_out *o = (ckpt_out *)ctx;
+    uint8_t *p = o->buf + o->n;
+    if (o->s != HXQ_OK)
+        return;
+    hxq__put_u64(p, e->hash);
+    hxq__put_u64(p + 8, e->off);
+    hxq__put_u16(p + 16, (uint16_t)e->klen);
+    hxq__put_u32(p + 18, e->vlen);
+    o->n += HXQ_CKPT_ENTRY;
+    if (o->n == CKPT_CHUNK) {
+        if (o->writing)
+            o->s = o->put(o->ctx, o->buf, o->n);
+        else
+            o->crc = hxq__crc32c(o->crc, o->buf, o->n);
+        o->n = 0;
+    }
+}
+
+/*
+ * Write a checkpoint of ix as the record at `at` through put: the CRC
+ * first (a pass over the entries), then the bytes (a second pass, in the
+ * same order). *size: the record's size. HXQ_E_TOO_LARGE if it would pass
+ * the value cap (nothing written).
+ */
+static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
+                             uint64_t last_txn, ckpt_put_fn put, void *ctx,
+                             uint64_t *size)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE], fixed[HXQ_CKPT_FIXED];
+    uint64_t count = hxq__index_count(ix);
+    uint64_t vlen = HXQ_CKPT_FIXED + count * HXQ_CKPT_ENTRY;
+    ckpt_out o;
+
+    if (vlen > HXQ_MAX_VALUE_CAP)
+        return HXQ_E_TOO_LARGE;
+    memset(hdr, 0, sizeof hdr);
+    hdr[0] = HXQ_OP_CHECKPOINT;
+    hxq__put_u32(hdr + 4, (uint32_t)vlen);
+    memcpy(fixed, ckpt_magic, sizeof ckpt_magic);
+    hxq__put_u64(fixed + 8, at);
+    hxq__put_u64(fixed + 16, count);
+    hxq__put_u64(fixed + 24, hxq__index_live_bytes(ix));
+    hxq__put_u64(fixed + 32, last_txn);
+    hxq__put_u32(fixed + 40, 0); /* no section */
+
+    memset(&o, 0, sizeof o);
+    o.db = db;
+    o.put = put;
+    o.ctx = ctx;
+    o.buf = db->scratch;
+    o.s = HXQ_OK;
+    o.crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), fixed, sizeof fixed);
+    hxq__index_each(ix, ckpt_entry, &o);
+    o.crc = hxq__crc32c(o.crc, o.buf, o.n);
+    hxq__put_u32(hdr + 16, o.crc);
+
+    o.n = 0;
+    o.writing = 1;
+    o.s = put(ctx, hdr, sizeof hdr);
+    if (o.s == HXQ_OK)
+        o.s = put(ctx, fixed, sizeof fixed);
+    hxq__index_each(ix, ckpt_entry, &o);
+    if (o.s == HXQ_OK && o.n)
+        o.s = put(ctx, o.buf, o.n);
+    *size = HXQ_RECORD_HEADER_SIZE + vlen;
+    return o.s;
+}
+
+/*
+ * Open from the checkpoint at c, which the last marker (ending at mend)
+ * names: load it into the (empty) index, and set *from to where the scan
+ * goes on. A checkpoint that is not one is damage to synced data.
+ */
+static hxq_status ckpt_open(hxq_db *db, uint64_t c, uint64_t mend, uint64_t *from)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    ckpt_info info;
+    hxq_status s;
+    if (c < HXQ_HEADER_SIZE || c >= mend)
+        return HXQ_E_CORRUPT;
+    s = st_read(db, c, hdr, sizeof hdr);
+    if (s == HXQ_OK)
+        s = hxq__record_decode(hdr, db->major, db->opt.max_key_len,
+                               db->opt.max_value_len, mend - c, &r);
+    if (s == HXQ_OK)
+        s = ckpt_read(db, c, &r, db->ix, &info);
+    if (s != HXQ_OK)
+        return s;
+    db->ckpt = c;
+    db->ckpt_size = HXQ_RECORD_HEADER_SIZE + (uint64_t)r.vlen;
+    db->ckpt_end = c + db->ckpt_size + msize(db);
+    db->last_txn = info.last_txn;
+    db->dirty = 0;
+    *from = c + db->ckpt_size;
+    return HXQ_OK;
+}
+
 /* ---- open: the rebuild scan, and recovery -------------------------------- */
 
 /*
@@ -212,14 +417,26 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
     if (r.op == HXQ_OP_COMMIT)
         return HXQ_E_CORRUPT; /* outside a transaction (scan_txn takes them) */
     if (r.op == HXQ_OP_SYNC) {
-        uint8_t mark[HXQ_SYNC_SIZE];
-        s = st_read(db, off, mark, sizeof mark);
+        uint8_t mark[HXQ_SYNC_MAX_SIZE];
+        s = st_read(db, off, mark, msize(db));
         if (s == HXQ_OK)
-            s = hxq__sync_check(mark, off);
+            s = hxq__sync_check_m(mark, db->major, off, NULL);
         if (s != HXQ_OK)
             return s;
         db->dirty = 0;
-        *next = off + HXQ_SYNC_SIZE;
+        *next = off + msize(db);
+        return HXQ_OK;
+    }
+    if (r.op == HXQ_OP_CHECKPOINT) { /* checked whole; the scan needs no more */
+        s = ckpt_read(db, off, &r, NULL, NULL);
+        if (s != HXQ_OK)
+            return s;
+        *next = kat + r.vlen;
+        if (apply) {
+            db->ckpt = off;
+            db->ckpt_size = HXQ_RECORD_HEADER_SIZE + (uint64_t)r.vlen;
+            db->ckpt_end = *next + msize(db);
+        }
         return HXQ_OK;
     }
 
@@ -303,22 +520,23 @@ static hxq_status find_marker(hxq_db *db, uint64_t from, int *found)
     static const uint8_t magic[8] = { 'H', 'X', 'Q', 'L', 'S', 'Y', 'N', 'C' };
     uint64_t c = from;
     *found = 0;
-    while (db->end - c >= HXQ_SYNC_SIZE) {
+    size_t ms = msize(db);
+    while (db->end - c >= ms) {
         uint64_t left = db->end - c;
         size_t n = left < SCRATCH ? (size_t)left : SCRATCH, i;
         hxq_status s = st_read(db, c, db->scratch, n);
         if (s != HXQ_OK)
             return s;
-        for (i = 0; i + HXQ_SYNC_SIZE <= n; i++) {
+        for (i = 0; i + ms <= n; i++) {
             const uint8_t *p = db->scratch + i;
             if (p[0] == HXQ_OP_SYNC &&
                 memcmp(p + HXQ_RECORD_HEADER_SIZE, magic, sizeof magic) == 0 &&
-                hxq__sync_check(p, c + i) == HXQ_OK) {
+                hxq__sync_check_m(p, db->major, c + i, NULL) == HXQ_OK) {
                 *found = 1;
                 return HXQ_OK;
             }
         }
-        c += n - (HXQ_SYNC_SIZE - 1);
+        c += n - (ms - 1);
     }
     return HXQ_OK;
 }
@@ -439,10 +657,10 @@ static hxq_status scan_span(hxq_db *db, uint64_t from, int apply, uint64_t *at)
     return HXQ_OK;
 }
 
-static hxq_status rebuild(hxq_db *db)
+static hxq_status rebuild(hxq_db *db, uint64_t from)
 {
     uint64_t at = 0;
-    hxq_status s = scan_span(db, HXQ_HEADER_SIZE, 1, &at);
+    hxq_status s = scan_span(db, from, 1, &at);
     return s == HXQ_E_CORRUPT ? recover(db, at) : s;
 }
 
@@ -452,26 +670,29 @@ static hxq_status rebuild(hxq_db *db)
  * needed); 0 if there is none.
  */
 static hxq_status last_marker(hxq_db *db, uint64_t from, uint64_t to,
-                              uint64_t *end)
+                              uint64_t *end, uint64_t *ckpt)
 {
     uint64_t hi = to;
+    size_t ms = msize(db);
     *end = 0;
-    while (hi >= from && hi - from >= HXQ_SYNC_SIZE) {
+    *ckpt = 0;
+    while (hi >= from && hi - from >= ms) {
         uint64_t lo = hi - from > SCRATCH ? hi - SCRATCH : from;
-        size_t n = (size_t)(hi - lo), i = n - HXQ_SYNC_SIZE + 1;
+        size_t n = (size_t)(hi - lo), i = n - ms + 1;
         hxq_status s = st_read(db, lo, db->scratch, n);
         if (s != HXQ_OK)
             return s;
         while (i-- > 0) {
             const uint8_t *p = db->scratch + i;
-            if (p[0] == HXQ_OP_SYNC && hxq__sync_check(p, lo + i) == HXQ_OK) {
-                *end = lo + i + HXQ_SYNC_SIZE;
+            if (p[0] == HXQ_OP_SYNC &&
+                hxq__sync_check_m(p, db->major, lo + i, ckpt) == HXQ_OK) {
+                *end = lo + i + ms;
                 return HXQ_OK;
             }
         }
         if (lo == from)
             break;
-        hi = lo + HXQ_SYNC_SIZE - 1; /* overlap: every position is tried */
+        hi = lo + ms - 1; /* overlap: every position is tried */
     }
     return HXQ_OK;
 }
@@ -485,7 +706,8 @@ static hxq_status last_marker(hxq_db *db, uint64_t from, uint64_t to,
  * while this reads it, and a read there then comes up short: so a failed
  * read is tried again, with the new size, a few times.
  */
-static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end)
+static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end,
+                              uint64_t *ckpt)
 {
     hxq_status s = HXQ_E_IO;
     int tries;
@@ -494,7 +716,7 @@ static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end)
         s = st_status(db->st.size(db->st.ctx, &size));
         if (s != HXQ_OK)
             return s;
-        s = last_marker(db, from, size, end);
+        s = last_marker(db, from, size, end, ckpt);
         if (s != HXQ_E_IO)
             return s;
     }
@@ -571,6 +793,7 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
     hxq_db *db;
     hxq_status s;
     int owned;
+    uint64_t from = HXQ_HEADER_SIZE, mend = 0, ck = 0;
 
     if (!out)
         return HXQ_E_INVALID;
@@ -594,6 +817,8 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
     db->opt.alloc = NULL;   /* copied into mem; the caller's need not live on */
     db->opt.storage = NULL;
     db->readonly = (opt.flags & HXQ_OPEN_READONLY) != 0;
+    db->ckpt_min = opt.checkpoint_bytes ? opt.checkpoint_bytes : CKPT_DEFAULT_BYTES;
+    db->ckpt_end = HXQ_HEADER_SIZE;
     db->shared = (opt.flags & HXQ_OPEN_SHARED) != 0;
 
     db->keybuf = (uint8_t *)hxq__alloc(&db->mem, opt.max_key_len);
@@ -653,10 +878,11 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
         if (s == HXQ_OK && db->shared && db->major < 2)
             s = HXQ_E_FORMAT; /* no markers to stop at */
         if (s == HXQ_OK && db->shared) { /* see up to the last marker */
-            uint64_t mend;
-            s = visible_end(db, HXQ_HEADER_SIZE, &mend);
+            s = visible_end(db, HXQ_HEADER_SIZE, &mend, &ck);
             if (s == HXQ_OK)
                 db->end = mend ? mend : HXQ_HEADER_SIZE;
+        } else if (s == HXQ_OK && db->major >= 4 && !(opt.flags & HXQ_OPEN_CHECK_ALL)) {
+            s = last_marker(db, HXQ_HEADER_SIZE, db->end, &mend, &ck);
         }
     }
 
@@ -664,8 +890,12 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
         s = hxq__index_init(db->ix, &db->mem, opt.initial_buckets, NULL,
                             key_read, db);
     }
+    /* From the checkpoint the last marker names, if there is one: the
+     * records before it are not read (every read still checks its record). */
+    if (s == HXQ_OK && ck && !(opt.flags & HXQ_OPEN_CHECK_ALL))
+        s = ckpt_open(db, ck, mend, &from);
     if (s == HXQ_OK)
-        s = rebuild(db);
+        s = rebuild(db, from);
 
     if (s != HXQ_OK) {
         if (owned)
@@ -686,13 +916,13 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
 /* Append a sync marker (format 2 only), rolled back on failure. */
 static hxq_status append_marker(hxq_db *db)
 {
-    uint8_t mark[HXQ_SYNC_SIZE];
+    uint8_t mark[HXQ_SYNC_MAX_SIZE];
     uint64_t at = db->end;
     hxq_status s;
     if (db->major < 2)
         return HXQ_OK;
-    hxq__sync_encode(mark, at);
-    s = st_append(db, mark, sizeof mark);
+    hxq__sync_encode_m(mark, db->major, at, db->ckpt);
+    s = st_append(db, mark, msize(db));
     if (s != HXQ_OK) {
         roll_back(db, at);
         return s;
@@ -711,9 +941,69 @@ static hxq_status storage_sync(hxq_db *db)
     return s;
 }
 
-/* A marker if anything was written since the last one, then a sync. */
+static hxq_status db_put(void *ctx, const void *buf, size_t n)
+{
+    return st_append((hxq_db *)ctx, buf, n);
+}
+
+/* A checkpoint of the index at the log's end, its marker, and a sync. If
+ * the checkpoint or its marker cannot be appended, nothing is left of it. */
+static hxq_status ckpt_now(hxq_db *db)
+{
+    uint64_t at = db->end, size, prev = db->ckpt;
+    hxq_status s = ckpt_write(db, db->ix, at, db->last_txn, db_put, db, &size);
+    if (s != HXQ_OK) {
+        roll_back(db, at);
+        return s;
+    }
+    db->ckpt = at; /* the marker names it */
+    s = append_marker(db);
+    if (s != HXQ_OK) {
+        db->ckpt = prev;
+        roll_back(db, at);
+        return s;
+    }
+    db->ckpt_size = size;
+    db->ckpt_end = db->end;
+    return storage_sync(db);
+}
+
+/* Has the log grown enough since the last checkpoint for a new one? At
+ * least checkpoint_bytes, and twice the last one's size: checkpoints are
+ * then at most about a third of what is written. */
+static int ckpt_due(const hxq_db *db)
+{
+    uint64_t grown = db->end - db->ckpt_end;
+    return db->major >= 4 && !db->txn && !db->readonly &&
+           db->ckpt_min != HXQ_CHECKPOINT_NEVER && grown >= db->ckpt_min &&
+           grown >= 2 * db->ckpt_size;
+}
+
+hxq_status hxq_checkpoint(hxq_db *db)
+{
+    if (!db)
+        return HXQ_E_INVALID;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (db->readonly)
+        return HXQ_E_READONLY;
+    if (db->txn || db->iters)
+        return HXQ_E_BUSY;
+    if (db->major < 4)
+        return HXQ_E_FORMAT;
+    return ckpt_now(db);
+}
+
+/* A marker if anything was written since the last one, then a sync; or,
+ * when one is due, a checkpoint with its marker (if that cannot be
+ * appended, the plain marker still is). */
 static hxq_status sync_now(hxq_db *db)
 {
+    if (ckpt_due(db)) {
+        hxq_status s = ckpt_now(db);
+        if (s == HXQ_OK || db->failed)
+            return s;
+    }
     if (db->dirty) {
         hxq_status s = append_marker(db);
         if (s != HXQ_OK)
@@ -1188,6 +1478,7 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->live_bytes = HXQ_HEADER_SIZE + hxq__index_live_bytes(db->ix);
     out->recovered_bytes = db->recovered;
     out->format_major = db->major;
+    out->checkpoint_at = db->ckpt;
     return HXQ_OK;
 }
 
@@ -1257,7 +1548,10 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed)
             return s;
         }
     }
-    s = visible_end(db, db->end, &mend);
+    {
+        uint64_t ck;
+        s = visible_end(db, db->end, &mend, &ck);
+    }
     if (s != HXQ_OK)
         return s;
     if (mend <= db->end)
@@ -1415,16 +1709,25 @@ static hxq_status dst_append(hxq_storage *dst, const void *buf, size_t n,
     return HXQ_OK;
 }
 
+typedef struct dst_sink
+{
+    hxq_storage *dst;
+    uint64_t *at;
+} dst_sink;
+
+static hxq_status dst_put(void *ctx, const void *buf, size_t n);
+
 /*
- * Write a 2.0 log of the live records into the empty dst, in log order,
- * each CRC-checked on the way, with a marker at the end, and sync it.
- * Index them in nix (sized for them: no growth, no NOMEM). *end: dst's
- * size. Nothing of the handle changes.
+ * Write a log of the newest format of the live records into the empty
+ * dst, in log order, each CRC-checked on the way, then a checkpoint of
+ * them (*ckpt, *ckpt_size; 0 if too large) and a marker naming it, and
+ * sync it. Index them in nix (sized for them: no growth, no NOMEM). *end:
+ * dst's size. Nothing of the handle changes.
  */
 static hxq_status copy_live(hxq_db *db, hxq_storage *dst, hxq_index *nix,
-                            uint64_t *end)
+                            uint64_t *end, uint64_t *ckpt, uint64_t *ckpt_size)
 {
-    uint8_t buf[HXQ_SYNC_SIZE > HXQ_HEADER_SIZE ? HXQ_SYNC_SIZE : HXQ_HEADER_SIZE];
+    uint8_t buf[HXQ_SYNC_MAX_SIZE > HXQ_HEADER_SIZE ? HXQ_SYNC_MAX_SIZE : HXQ_HEADER_SIZE];
     uint64_t off = HXQ_HEADER_SIZE, at = 0;
     hxq_status s;
 
@@ -1440,7 +1743,7 @@ static hxq_status copy_live(hxq_db *db, hxq_storage *dst, hxq_index *nix,
         if (s != HXQ_OK)
             break;
         if (r.op == HXQ_OP_SYNC) {
-            off += HXQ_SYNC_SIZE;
+            off += msize(db);
             continue;
         }
         off = kat + r.klen + r.vlen;
@@ -1501,9 +1804,24 @@ static hxq_status copy_live(hxq_db *db, hxq_storage *dst, hxq_index *nix,
         if (s == HXQ_OK)
             s = hxq__index_put(nix, db->keybuf, r.klen, rec, r.vlen);
     }
+    *ckpt = 0;
+    *ckpt_size = 0;
+    if (s == HXQ_OK) { /* a checkpoint of the copy at its end */
+        dst_sink sink;
+        uint64_t c = at;
+        sink.dst = dst;
+        sink.at = &at;
+        s = ckpt_write(db, nix, c, db->last_txn, dst_put, &sink, ckpt_size);
+        if (s == HXQ_OK) {
+            *ckpt = c;
+        } else if (s == HXQ_E_TOO_LARGE) { /* nothing written: opens scan */
+            s = HXQ_OK;
+            *ckpt_size = 0;
+        }
+    }
     if (s == HXQ_OK) {
-        hxq__sync_encode(buf, at);
-        s = dst_append(dst, buf, HXQ_SYNC_SIZE, &at);
+        hxq__sync_encode_m(buf, HXQ_FORMAT_MAJOR, at, *ckpt);
+        s = dst_append(dst, buf, hxq__sync_size(HXQ_FORMAT_MAJOR), &at);
     }
     if (s == HXQ_OK)
         s = st_status(dst->sync(dst->ctx));
@@ -1511,6 +1829,12 @@ static hxq_status copy_live(hxq_db *db, hxq_storage *dst, hxq_index *nix,
         s = HXQ_E_CORRUPT; /* a live key's record was not where the index said */
     *end = at;
     return s;
+}
+
+static hxq_status dst_put(void *ctx, const void *buf, size_t n)
+{
+    dst_sink *k = (dst_sink *)ctx;
+    return dst_append(k->dst, buf, n, k->at);
 }
 
 /* A new index for the copy, reading keys from dst. */
@@ -1542,8 +1866,12 @@ static void drop_index(hxq_db *db, hxq_index *ix)
 }
 
 /* The copy is the database now: its index reads from the handle's storage. */
-static void take_index(hxq_db *db, hxq_index *nix, uint64_t end)
+static void take_index(hxq_db *db, hxq_index *nix, uint64_t end, uint64_t ckpt,
+                       uint64_t ckpt_size)
 {
+    db->ckpt = ckpt;
+    db->ckpt_size = ckpt_size;
+    db->ckpt_end = end;
     drop_index(db, db->ix);
     nix->read = key_read;
     nix->read_ctx = db;
@@ -1572,11 +1900,11 @@ static hxq_status compact_swap(hxq_db *db, const hxq_storage *dst_in)
 {
     hxq_storage dst = *dst_in, old;
     hxq_index *nix;
-    uint64_t end = 0;
+    uint64_t end = 0, ck = 0, cksize = 0;
     hxq_status s = new_index(db, &dst, &nix);
     if (s != HXQ_OK)
         return s;
-    s = copy_live(db, &dst, nix, &end);
+    s = copy_live(db, &dst, nix, &end, &ck, &cksize);
     if (s != HXQ_OK) {
         drop_index(db, nix);
         dst.truncate(dst.ctx, 0); /* best effort: give it back empty */
@@ -1584,7 +1912,7 @@ static hxq_status compact_swap(hxq_db *db, const hxq_storage *dst_in)
     }
     old = db->st;
     db->st = dst;
-    take_index(db, nix, end);
+    take_index(db, nix, end, ck, cksize);
     old.close(old.ctx);
     return HXQ_OK;
 }
@@ -1627,7 +1955,7 @@ hxq_status hxq__compact_raw(hxq_db *db)
 {
     hxq_storage tmp;
     hxq_index *nix;
-    uint64_t end = 0;
+    uint64_t end = 0, ck = 0, cksize = 0;
     int switched = 0;
     hxq_status s = compact_check(db);
     if (s != HXQ_OK)
@@ -1653,7 +1981,7 @@ hxq_status hxq__compact_raw(hxq_db *db)
         hxq__file_compact_abort(&db->st, &tmp);
         return s;
     }
-    s = copy_live(db, &tmp, nix, &end);
+    s = copy_live(db, &tmp, nix, &end, &ck, &cksize);
     if (s == HXQ_OK)
         s = hxq__file_compact_commit(&db->st, &tmp, &switched);
     if (switched == 0) { /* the old file is still the database */
@@ -1669,7 +1997,7 @@ hxq_status hxq__compact_raw(hxq_db *db)
     }
     /* Renamed: the new file is the database, even if its directory sync
      * failed; then whether the rename survives a crash is unknown. */
-    take_index(db, nix, end);
+    take_index(db, nix, end, ck, cksize);
     if (s != HXQ_OK)
         db->failed = 1;
     return s;

@@ -216,17 +216,17 @@ static const char *dump(hxq_db *db)
 }
 
 /* Walk a log's records: count each op, and note any nonzero txn id. */
-static void census(const uint8_t *img, size_t n, int ops[5], int *txn_ids)
+static void census(const uint8_t *img, size_t n, int ops[6], int *txn_ids)
 {
     size_t off = HXQ_HEADER_SIZE;
-    memset(ops, 0, 5 * sizeof *ops);
+    memset(ops, 0, 6 * sizeof *ops);
     *txn_ids = 0;
     while (off + HXQ_RECORD_HEADER_SIZE <= n) {
         hxq_record r;
         HXREQUIRE_EQ_INT(hxq__record_decode(img + off, img[8], HXQ_MAX_KEY_CAP,
                                             HXQ_MAX_VALUE_CAP, n - off, &r),
                          HXQ_OK);
-        HXREQUIRE(r.op < 5);
+        HXREQUIRE(r.op < 6);
         ops[r.op]++;
         if (r.txn && r.op != HXQ_OP_COMMIT)
             (*txn_ids)++;
@@ -244,11 +244,11 @@ HXTEST(commit_makes_the_writes_one)
     hxq_db *db = NULL;
     uint8_t img[4096];
     size_t n;
-    int ops[5], ids;
+    int ops[6], ids;
     uint64_t start;
 
     HXREQUIRE_EQ_INT(open_on(&st, 0, &db), HXQ_OK);
-    HXCHECK_EQ_UINT(stats_of(db).format_major, 3);
+    HXCHECK_EQ_UINT(stats_of(db).format_major, 4);
     HXREQUIRE_EQ_INT(put_s(db, "c", "old"), HXQ_OK);
     HXREQUIRE_EQ_INT(put_s(db, "d", "keep"), HXQ_OK);
     start = spy_size(&f);
@@ -289,8 +289,8 @@ HXTEST(commit_makes_the_writes_one)
     n = spy_image(&f, img, sizeof img);
     {
         hxq_record r;
-        size_t at = n - HXQ_SYNC_SIZE - HXQ_COMMIT_SIZE;
-        HXREQUIRE_EQ_INT(hxq__record_decode(img + at, 3, 64, 64, n - at, &r), HXQ_OK);
+        size_t at = n - HXQ_SYNC4_SIZE - HXQ_COMMIT_SIZE;
+        HXREQUIRE_EQ_INT(hxq__record_decode(img + at, 4, 64, 64, n - at, &r), HXQ_OK);
         HXCHECK_EQ_UINT(r.op, HXQ_OP_COMMIT);
         HXCHECK_EQ_UINT(r.txn, 2);
     }
@@ -540,8 +540,9 @@ HXTEST(sync_writes_sync_at_the_commit)
     HXCHECK_EQ_INT(hxq_commit(db), HXQ_OK);
     HXCHECK_EQ_INT(f.syncs, syncs + 1);
     n = spy_image(&f, img, sizeof img);
-    HXCHECK_EQ_INT(hxq__sync_check(img + n - HXQ_SYNC_SIZE, n - HXQ_SYNC_SIZE), HXQ_OK);
-    HXCHECK_EQ_UINT(img[n - HXQ_SYNC_SIZE - HXQ_COMMIT_SIZE], HXQ_OP_COMMIT);
+    HXCHECK_EQ_INT(hxq__sync_check_m(img + n - HXQ_SYNC4_SIZE, 4, n - HXQ_SYNC4_SIZE, NULL),
+                   HXQ_OK);
+    HXCHECK_EQ_UINT(img[n - HXQ_SYNC4_SIZE - HXQ_COMMIT_SIZE], HXQ_OP_COMMIT);
 
     /* A rollback syncs nothing; a single write still syncs. */
     HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
@@ -673,7 +674,7 @@ HXTEST(damage_in_and_around_transactions)
     uint64_t t2, end, rec;
     size_t n = two_transactions(img, sizeof img, &t2, &end), at;
     const char *got = NULL;
-    uint8_t mark[HXQ_SYNC_SIZE];
+    uint8_t mark[HXQ_SYNC4_SIZE];
 
     /* Any byte of the second transaction damaged: it is dropped (no marker
      * follows). */
@@ -687,7 +688,7 @@ HXTEST(damage_in_and_around_transactions)
 
     /* With a marker after it, the damage is to synced data. */
     memcpy(bad, img, n);
-    hxq__sync_encode(mark, n);
+    hxq__sync_encode_m(mark, 4, n, 0);
     memcpy(bad + n, mark, sizeof mark);
     HXCHECK_EQ_INT(open_image(bad, n + sizeof mark, &got, &rec), HXQ_OK);
     HXCHECK_EQ_STR(got, "a=2;b=1;c=2;");
@@ -703,7 +704,7 @@ HXTEST(damage_in_and_around_transactions)
     {
         size_t m = (size_t)t2 + 22; /* after its first record, "a"="2" */
         memcpy(bad, img, m);
-        hxq__sync_encode(mark, m);
+        hxq__sync_encode_m(mark, 4, m, 0);
         memcpy(bad + m, mark, sizeof mark);
         memcpy(bad + m + sizeof mark, img + m, n - m);
         HXCHECK_EQ_INT(open_image(bad, n + sizeof mark, &got, &rec), HXQ_E_CORRUPT);
@@ -868,7 +869,7 @@ HXTEST(compaction_keeps_committed_data_with_id_0)
     uint8_t img[1 << 14];
     char want[1 << 12];
     size_t n;
-    int ops[5], ids, i;
+    int ops[6], ids, i;
     char big[3000];
 
     HXREQUIRE_EQ_INT(open_on(&st, 0, &db), HXQ_OK);
@@ -896,7 +897,7 @@ HXTEST(compaction_keeps_committed_data_with_id_0)
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 
     n = spy_image(&g, img, sizeof img);
-    HXCHECK_EQ_UINT(img[8], 3);
+    HXCHECK_EQ_UINT(img[8], 4);
     census(img, n, ops, &ids);
     HXCHECK_EQ_INT(ops[HXQ_OP_COMMIT], 0);
     HXCHECK_EQ_INT(ids, 0);

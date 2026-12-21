@@ -53,6 +53,8 @@ typedef enum hxq_status
                                    apart yourself */
 #define HXQ_OPEN_SHARED   0x20u /* a reader beside a writer: read-only, no
                                    lock, sees the last sync (hxq_refresh) */
+#define HXQ_OPEN_CHECK_ALL 0x40u /* read and check every record at open, not
+                                    only those after the last checkpoint */
 
 /* Limits. The defaults apply when an option is 0; the caps are hard. */
 #define HXQ_DEFAULT_MAX_KEY   (1u << 10) /* 1 KiB */
@@ -68,7 +70,13 @@ typedef struct hxq_options
     uint32_t max_key_len;         /* 0 = HXQ_DEFAULT_MAX_KEY */
     uint32_t max_value_len;       /* 0 = HXQ_DEFAULT_MAX_VALUE */
     uint32_t initial_buckets;     /* 0 = a default */
+    uint32_t checkpoint_bytes;    /* write a checkpoint at a sync once the log
+                                     grew this much (and twice the last
+                                     checkpoint's size) since the last one;
+                                     0 = 8 MiB, HXQ_CHECKPOINT_NEVER = never */
 } hxq_options;
+
+#define HXQ_CHECKPOINT_NEVER 0xFFFFFFFFu
 
 typedef struct hxq_db hxq_db;
 typedef struct hxq_iter hxq_iter;
@@ -207,7 +215,8 @@ typedef struct hxq_stats
                                  (it adds a 36-byte sync marker) */
     uint64_t recovered_bytes; /* unsynced tail dropped (or, read-only,
                                  skipped) when this handle opened */
-    uint32_t format_major;    /* the file's format: 1, 2 or 3 */
+    uint32_t format_major;    /* the file's format: 1 to 4 */
+    uint64_t checkpoint_at;   /* the newest checkpoint's offset, 0: none */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */
@@ -289,6 +298,26 @@ hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
 hxq_status hxq_begin(hxq_db *db);
 hxq_status hxq_commit(hxq_db *db);
 hxq_status hxq_rollback(hxq_db *db);
+
+/* ---- checkpoints ----------------------------------------------------------------- */
+
+/*
+ * A checkpoint is the key index written into the log (22 bytes a key),
+ * synced, and named by every sync marker after it: an open loads the
+ * newest one and reads only the records after it, so opening costs what
+ * was written since, not the whole log (format 4). hxq_sync and hxq_close
+ * write one when it is due (see checkpoint_bytes), and a compaction ends
+ * with one; hxq_checkpoint writes one now. Records before it are not read
+ * at open, though every read still checks its record's CRC, and so does a
+ * compaction; HXQ_OPEN_CHECK_ALL reads and checks them all.
+ *
+ * HXQ_E_FORMAT on a file of format 1 to 3 (hxq_compact upgrades it);
+ * HXQ_E_TOO_LARGE if it would pass the 1 GiB value cap (about 48 million
+ * keys; opens then read the whole log); HXQ_E_BUSY in a transaction or
+ * with an iterator open; HXQ_E_READONLY; HXQ_E_NOMEM, HXQ_E_IO from the
+ * storage (nothing is left of it; a failed sync fails the handle).
+ */
+hxq_status hxq_checkpoint(hxq_db *db);
 
 /* ---- shared readers ----------------------------------------------------------- */
 

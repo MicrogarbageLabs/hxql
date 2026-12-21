@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is under way: milestone 21 is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -367,3 +367,61 @@ Decided (2026-12-20): Phase 5 lets **readers run while a writer writes**, on the
 Not in this phase: refreshing on its own (a reader decides when), snapshots inside a writer handle, readers on another machine.
 
 Phase 5 is complete.
+
+## 12. Phase 6: fast open
+
+Decided (2026-12-20): Phase 6 makes opening **cost what was written since the last checkpoint**, not the whole log. Today an open, a shared reader's open, and a reader that follows a compaction all read every record to rebuild the key index, and a docs open or docs refresh reads every key to learn the collections. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### Checkpoints
+
+* A **checkpoint** is a new record, op 5: the key index as it stands at that point of the log, one entry per live key. Each entry is the key's 64-bit hash (FNV-1a 64, which FORMAT.md then names), its record's offset, the key length and the value length: 22 bytes a key. The record also holds the live-bytes total, the largest transaction id so far, and its own offset (as a marker does). The record's CRC covers all of it.
+* **Where**: only outside a transaction, and always followed at once by a sync marker and a sync. So a checkpoint is only ever trusted once it is synced, and no writer cuts it back.
+* **Finding it**: the sync marker grows by 8 bytes, to the offset of the newest checkpoint before it (0: none). An open already finds the last marker by searching back from the end (as shared readers do), and goes straight to the checkpoint. This changes the marker, so it is **format 4.0**. 1.x to 3.0 files are read and written as they are, and a compaction upgrades them.
+* **When** *(default)*: at an `hxq_sync` or `hxq_close`, if the log has grown since the last checkpoint by at least `checkpoint_bytes` (a new option; 0 means 8 MiB) and by twice the last checkpoint's size. So checkpoints cost at most about a third of what is written. `hxq_checkpoint(db)` writes one now. A compaction ends its new log with one. A checkpoint that would pass the 1 GiB value cap (about 48 million keys) is not written, and opens scan as now.
+* **Open**: find the last marker. Load its checkpoint's entries into the index: keys are not read, except to tell apart two keys with the same hash and length, as the index always does. Then scan from the checkpoint to the end, with Phase 2's recovery rules for what comes after. Records before the checkpoint are not CRC-checked at open, but every read still checks its record, and so does a compaction. A new open flag, `HXQ_OPEN_CHECK_ALL`, scans and checks everything as now. Shared readers open the same way, and so does a refresh that follows a compaction.
+* **Damage**: a checkpoint is followed by a synced marker, so a checkpoint whose CRC fails is damage to synced data: `HXQ_E_CORRUPT`, as damage before a marker is now.
+
+### Documents
+
+* A docs handle attached to the writer adds the documents layer's collection table (names, counts, next ids, index declarations) to each checkpoint, as a section the store carries without reading it *(default)*.
+* `hxq_docs_open` starts from that section and applies only the document keys written after the checkpoint. To count right, it needs to know whether each such key was there before. The store's open scan notes that for every record after the checkpoint (a bit a record), and the layer reads those bits.
+* **Incremental refresh**: `hxq_docs_refresh` gets the same notes from the store's refresh, plus each replaced record's offset. With them it keeps the collections and the built secondary indexes up to date record by record, reading the replaced document to remove its index entries. If that fails for memory, it falls back to milestone 20's rebuild and stale state.
+
+### Milestones (each a separate commit)
+
+21. Checkpoints of the key index: format 4.0 (the checkpoint record, the longer marker), `hxq_checkpoint`, the `checkpoint_bytes` option, checkpoints at syncs and at the end of compactions, opening from the last checkpoint (writers, readers, a reader following a compaction), `HXQ_OPEN_CHECK_ALL`, FORMAT.md 4.0. Tests:
+    * on random logs with checkpoints, an open gives exactly what a full scan gives (index entries, stats, iteration order), and reads only the checkpoint and what follows it (a storage that counts the bytes read);
+    * the format's golden bytes and the reader's checks;
+    * damage in a checkpoint;
+    * the crash simulator with checkpoints at random syncs;
+    * shared readers opening from a checkpoint;
+    * nomem.
+
+    Done. `hxq_checkpoint`, `HXQ_OPEN_CHECK_ALL`, the `checkpoint_bytes` option (`HXQ_CHECKPOINT_NEVER`) and the stats field `checkpoint_at`, in `include/hxql.h`. Changes and findings:
+    * A checkpoint also holds the live-bytes total, which a load checks against its entries.
+    * It is written in two passes over the index, the CRC first and then the bytes, so it needs no memory of its own.
+    * Loading one reserves room for all its entries at once. Keys are read back only to tell apart entries with the same hash and length.
+    * A due checkpoint that cannot be appended leaves nothing, and the sync goes on with a plain marker.
+    * A full check (`HXQ_OPEN_CHECK_ALL`) reads a checkpoint as a record: its CRC and own offset, not its entries.
+
+    Tests: `tests/ckpt.c` covers:
+    * the record's bytes, as written by the store;
+    * twelve random logs (719 reopens, 218 compactions), each opened from its checkpoint, with a full check, and as a shared reader, all the same;
+    * an open of a 1.16 MB log reading 94 KB (its checkpoint was 88 KB);
+    * when checkpoints come, and the status rules;
+    * damage in and before a checkpoint, a checkpoint whose CRC holds but whose content lies (four ways), a marker naming an impossible offset;
+    * failures at every append of a checkpoint, and a due one that fails;
+    * shared readers from checkpoints, and allocation failures at an open from one.
+
+    Elsewhere:
+    * `tests/format.c` has 4.0's golden bytes.
+    * `tests/crash.c`'s power cuts write about 1900 checkpoints, a third of them at a checkpoint at every sync. Damage at or after the newest checkpoint is refused at a plain open; damage anywhere, with a full check.
+    * `tests/nomem.c`'s script writes a checkpoint and reopens from one.
+22. Documents from checkpoints: the documents section, docs open from it, the per-record notes, incremental `hxq_docs_refresh` with the rebuild as fallback. Tests:
+    * docs opens and refreshes give exactly what milestone 20's full rebuild gives (collections, counts, ids, declarations, query results with and without built indexes), through random writes, transactions, drops and compactions;
+    * the fallback after an allocation failure;
+    * the crash simulator's document trials;
+    * nomem.
+
+Not in this phase: a checkpoint of the secondary indexes themselves (they are still built when first wanted), and checkpoints split over several records.
+

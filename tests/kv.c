@@ -26,6 +26,11 @@
 
 /* ---- helpers ----------------------------------------------------------------- */
 
+/* A new file's sync marker (format 4), and the checkpoint a compaction
+ * ends with (keys entries). */
+#define MARK HXQ_SYNC4_SIZE
+#define CKPT(keys) (HXQ_RECORD_HEADER_SIZE + HXQ_CKPT_FIXED + HXQ_CKPT_ENTRY * (keys))
+
 static char path_buf[1024];
 
 static const char *test_path(const char *name)
@@ -441,11 +446,11 @@ static hxq_db *open_ro(const char *p, uint64_t *recovered)
     return db;
 }
 
-/* records: 32 + (20+5+3) + (20+4+3) + (20+5) + the close's marker 36 */
+/* records: 32 + (20+5+3) + (20+4+3) + (20+5) + the close's marker */
 #define R1 (32 + 28)
 #define R2 (R1 + 27)
 #define R3 (R2 + 25)
-#define RN (R3 + 36)
+#define RN (R3 + MARK)
 
 HXTEST(damage_before_a_marker_is_refused)
 {
@@ -470,7 +475,7 @@ HXTEST(damage_before_a_marker_is_refused)
         spit(p, bad, n);
         db = open_ro(p, &rec);
         HXREQUIRE(db != NULL);
-        HXCHECK_EQ_UINT(rec, 36);
+        HXCHECK_EQ_UINT(rec, MARK);
         HXCHECK(get_s(db, "alpha") == NULL);
         HXCHECK_EQ_STR(get_s(db, "beta"), "two");
         hxq_close(db);
@@ -626,7 +631,7 @@ HXTEST(newer_format_and_smaller_limits)
     o.max_value_len = 2; /* "one" is 3 */
     HXCHECK_EQ_INT(hxq_open(p, &o, &db), HXQ_E_TOO_LARGE);
 
-    img[8] = 4; /* major 4 ... */
+    img[8] = 5; /* major 5 ... */
     {
         /* ... with a valid header CRC (CRC32C of bytes 0..27, computed bitwise) */
         uint32_t c = 0xFFFFFFFFu;
@@ -656,7 +661,7 @@ HXTEST(custom_storage_is_taken_over)
     HXCHECK_EQ_INT(put_s(db, "k", "v"), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
     HXCHECK_EQ_INT(f.closed, 1);
-    HXCHECK_EQ_UINT(inner_size(&f), 32 + 20 + 2 + 36); /* the record, then close's marker */
+    HXCHECK_EQ_UINT(inner_size(&f), 32 + 20 + 2 + MARK); /* the record, then close's marker */
 
     /* a failed open leaves the storage to the caller */
     f.closed = 0;
@@ -1018,27 +1023,27 @@ HXTEST(markers_follow_writes_before_a_sync)
     put_s(db, "k", "v"); /* 20 + 2 */
     HXCHECK_EQ_UINT(file_size(p), 54);
     HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK);
-    HXCHECK_EQ_UINT(file_size(p), 54 + 36);
+    HXCHECK_EQ_UINT(file_size(p), 54 + MARK);
     HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK); /* nothing new */
-    HXCHECK_EQ_UINT(file_size(p), 54 + 36);
+    HXCHECK_EQ_UINT(file_size(p), 54 + MARK);
     HXCHECK_EQ_INT(hxq_delete(db, "nope", 4), HXQ_NOT_FOUND); /* writes nothing */
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
-    HXCHECK_EQ_UINT(file_size(p), 54 + 36);
+    HXCHECK_EQ_UINT(file_size(p), 54 + MARK);
 
-    /* The file is 2.0, and the marker is the one for its offset. */
+    /* The file is 4.0, and the marker is the one for its offset. */
     HXREQUIRE_EQ_UINT(slurp(p, img, sizeof img), 64);
-    HXCHECK_EQ_UINT(img[8], 3);
+    HXCHECK_EQ_UINT(img[8], 4);
     {
         static uint8_t all[256];
-        HXREQUIRE_EQ_UINT(slurp(p, all, sizeof all), 90);
-        HXCHECK_EQ_INT(hxq__sync_check(all + 54, 54), HXQ_OK);
+        HXREQUIRE_EQ_UINT(slurp(p, all, sizeof all), 54 + MARK);
+        HXCHECK_EQ_INT(hxq__sync_check_m(all + 54, 4, 54, NULL), HXQ_OK);
     }
 
     /* Reopened clean: closing again adds nothing. */
     HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
     HXCHECK_EQ_STR(get_s(db, "k"), "v");
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
-    HXCHECK_EQ_UINT(file_size(p), 90);
+    HXCHECK_EQ_UINT(file_size(p), 54 + MARK);
 }
 
 /* A log whose last records came after its last marker (as if the process
@@ -1070,7 +1075,7 @@ HXTEST(an_unsynced_tail_is_read_and_then_covered)
     HXCHECK_EQ_STR(get_s(db, "a"), "1");
     HXCHECK_EQ_STR(get_s(db, "b"), "2");
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
-    HXCHECK_EQ_UINT(inner_size(&g), n + 36); /* close marked them */
+    HXCHECK_EQ_UINT(inner_size(&g), n + MARK); /* close marked them */
     g.inner.close(g.inner.ctx);
 }
 
@@ -1090,15 +1095,15 @@ HXTEST(sync_writes_syncs_every_write)
     n = inner_size(&f);
     put_s(db, "k", "v");
     HXCHECK_EQ_INT(f.syncs, 2);
-    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + 36);
+    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + MARK);
     HXCHECK_EQ_INT(hxq_delete(db, "k", 1), HXQ_OK);
     HXCHECK_EQ_INT(f.syncs, 3);
-    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + 36 + 21 + 36);
+    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + MARK + 21 + MARK);
     HXCHECK_EQ_INT(hxq_delete(db, "k", 1), HXQ_NOT_FOUND); /* no write, no sync */
     HXCHECK_EQ_INT(f.syncs, 3);
     HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK); /* all marked: a sync, no marker */
     HXCHECK_EQ_INT(f.syncs, 4);
-    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + 36 + 21 + 36);
+    HXCHECK_EQ_UINT(inner_size(&f), n + 22 + MARK + 21 + MARK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
     f.inner.close(f.inner.ctx);
 
@@ -1180,7 +1185,7 @@ HXTEST(a_failed_marker_takes_its_record_along)
     HXCHECK_EQ_UINT(inner_size(&f), n);
     HXCHECK_EQ_STR(get_s(db, "k"), "v");
     HXCHECK_EQ_INT(hxq_sync(db), HXQ_OK); /* the sync itself never failed */
-    HXCHECK_EQ_UINT(inner_size(&f), n + 36);
+    HXCHECK_EQ_UINT(inner_size(&f), n + MARK);
     hxq_close(db);
     f.inner.close(f.inner.ctx);
 }
@@ -1330,7 +1335,7 @@ HXTEST(compact_a_file)
     HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK);
     after = stats_of(db);
     HXCHECK_EQ_UINT(after.live_bytes, before.live_bytes);
-    HXCHECK_EQ_UINT(after.log_bytes, before.live_bytes + 36); /* + its marker */
+    HXCHECK_EQ_UINT(after.log_bytes, before.live_bytes + CKPT(26) + MARK);
     HXCHECK_EQ_UINT(file_size(p), after.log_bytes);
     HXCHECK(!file_exists(tmp));
     check_churned(db);
@@ -1338,7 +1343,7 @@ HXTEST(compact_a_file)
     /* The handle goes on on the new file. */
     HXCHECK_EQ_INT(put_s(db, "new", "after"), HXQ_OK);
     HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK); /* again: only "new" is added */
-    HXCHECK_EQ_UINT(stats_of(db).log_bytes, stats_of(db).live_bytes + 36);
+    HXCHECK_EQ_UINT(stats_of(db).log_bytes, stats_of(db).live_bytes + CKPT(27) + MARK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 
     HXREQUIRE_EQ_INT(open_file(p, HXQ_OPEN_READONLY, &db), HXQ_OK);
@@ -1352,11 +1357,12 @@ HXTEST(compact_ram_and_empty)
 {
     hxq_db *db = open_ram();
     HXREQUIRE(db != NULL);
-    HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK); /* empty: a header and a marker */
-    HXCHECK_EQ_UINT(stats_of(db).log_bytes, 32 + 36);
+    HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK); /* empty: a header, an empty
+                                                checkpoint and a marker */
+    HXCHECK_EQ_UINT(stats_of(db).log_bytes, 32 + CKPT(0) + MARK);
     churn(db);
     HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK);
-    HXCHECK_EQ_UINT(stats_of(db).log_bytes, stats_of(db).live_bytes + 36);
+    HXCHECK_EQ_UINT(stats_of(db).log_bytes, stats_of(db).live_bytes + CKPT(26) + MARK);
     check_churned(db);
     HXCHECK(strlen(iter_all(db)) > 0); /* iterable */
     hxq_close(db);
@@ -1501,10 +1507,10 @@ HXTEST(compact_upgrades_format_1)
     HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
     HXCHECK_EQ_UINT(stats_of(db).format_major, 1);
     HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK);
-    HXCHECK_EQ_UINT(stats_of(db).format_major, 3);
+    HXCHECK_EQ_UINT(stats_of(db).format_major, 4);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
     HXREQUIRE(slurp(p, img, sizeof img) > 8);
-    HXCHECK_EQ_UINT(img[8], 3);
+    HXCHECK_EQ_UINT(img[8], 4);
     HXREQUIRE_EQ_INT(open_file(p, 0, &db), HXQ_OK);
     HXCHECK_EQ_STR(get_s(db, "old"), "one");
     hxq_close(db);
