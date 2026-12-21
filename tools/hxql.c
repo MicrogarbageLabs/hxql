@@ -69,6 +69,9 @@
     "  load                  JSON lines from standard input, in one transaction\n"    \
     "  compact | checkpoint | sync\n"                                                  \
     "  backup FILE           a compacted copy into a new file\n"                      \
+    "  feed [POS]            committed, synced changes since POS (EPOCH:OFFSET)\n"     \
+    "  apply                 a feed from standard input, into this replica\n"         \
+    "  replica-pos           where this replica's feed resumes\n"                     \
     USAGE_DOCS                                                                         \
     "keys and values: text, or x:HEX\n"                                                \
     "--flash BLOCK: DATABASE is a raw flash image of BLOCK-byte erase blocks\n"   \
@@ -1385,6 +1388,270 @@ static int check_docs(cli *c)
 }
 #endif /* HXQ_ENABLE_DOCS */
 
+/* ---- the change feed and replicas ----------------------------------------------- */
+
+/* EPOCH:OFFSET. 0, or -1. */
+static int parse_pos(const char *a, size_t n, hxq_pos *p)
+{
+    size_t i;
+    for (i = 0; i < n && a[i] != ':'; i++)
+        ;
+    if (i == n || parse_u64(a, i, &p->epoch) != 0 ||
+        parse_u64(a + i + 1, n - i - 1, &p->off) != 0)
+        return -1;
+    return 0;
+}
+
+static void put_pos_field(FILE *f, const char *name, const hxq_pos *p)
+{
+    fprintf(f, "{\"%s\": \"%llu:%llu\"}\n", name, (unsigned long long)p->epoch,
+            (unsigned long long)p->off);
+}
+
+/* feed [POS]: JSON lines; {"start": POS} first when from the epoch's
+ * start (the consumer starts again from nothing), then each change, and
+ * {"end": POS} after each unit. */
+static int cmd_feed(cli *c, const char *posarg)
+{
+    hxq_feed *f = NULL;
+    hxq_change ch;
+    hxq_pos p;
+    hxq_status s;
+    if (posarg && parse_pos(posarg, strlen(posarg), &p) != 0)
+        return usage(c, "a position is EPOCH:OFFSET");
+    s = hxq_feed_open(c->db, posarg ? &p : NULL, &f);
+    if (s == HXQ_E_STALE) {
+        fprintf(c->err, "hxql: feed: %s: the database was compacted since; feed it from "
+                        "the start (no position), which apply takes as a full copy\n",
+                hxq_status_str(s));
+        return 1;
+    }
+    if (s != HXQ_OK)
+        return fail(c, "feed", s);
+    if (!posarg) {
+        hxq_feed_pos(f, &p);
+        put_pos_field(c->out, "start", &p);
+    }
+    while ((s = hxq_feed_next(f, &ch)) == HXQ_OK) {
+        fprintf(c->out, "{\"op\": \"%s\", ", ch.op == HXQ_CHANGE_PUT ? "put" : "del");
+        put_field(c->out, "k", (const unsigned char *)ch.key, ch.klen);
+        if (ch.op == HXQ_CHANGE_PUT) {
+            unsigned char *v = (unsigned char *)malloc(ch.vlen ? ch.vlen : 1);
+            uint32_t vl = 0;
+            if (!v) {
+                hxq_feed_close(f);
+                return fail(c, "feed", HXQ_E_NOMEM);
+            }
+            s = hxq_feed_value(f, v, ch.vlen, &vl);
+            if (s != HXQ_OK) {
+                free(v);
+                break;
+            }
+            fputs(", ", c->out);
+            put_field(c->out, "v", v, vl);
+            free(v);
+        }
+        fputs("}\n", c->out);
+        if (ch.last) {
+            hxq_feed_pos(f, &p);
+            put_pos_field(c->out, "end", &p);
+        }
+    }
+    hxq_feed_close(f);
+    return s == HXQ_NOT_FOUND ? 0 : fail(c, "feed", s);
+}
+
+/* A line of a feed: which kind (0 a change, 1 start, 2 end), and its
+ * parts (k and v malloc'd). 0, or -1. */
+static int parse_feed_line(const char *line, size_t n, int *kind, int *op, bytes *k,
+                           bytes *v, hxq_pos *pos)
+{
+    jp p;
+    int have_op = 0, have_k = 0, have_v = 0;
+    p.s = line;
+    p.n = n;
+    p.i = 0;
+    k->p = v->p = NULL;
+    k->n = v->n = 0;
+    *kind = -1;
+    if (!lit(&p, '{'))
+        return -1;
+    do {
+        bytes name, val;
+        int is64;
+        val.p = NULL;
+        if (json_string(&p, &name) != 0) {
+            free(name.p);
+            return -1;
+        }
+        if (!lit(&p, ':') || json_string(&p, &val) != 0) {
+            free(name.p);
+            free(val.p);
+            return -1;
+        }
+#define NAME_IS(t) (name.n == sizeof(t) - 1 && memcmp(name.p, t, sizeof(t) - 1) == 0)
+        is64 = NAME_IS("k64") || NAME_IS("v64");
+        if ((NAME_IS("start") || NAME_IS("end")) && *kind < 0 && !have_op) {
+            *kind = NAME_IS("start") ? 1 : 2;
+            if (parse_pos((const char *)val.p, val.n, pos) != 0)
+                *kind = -2;
+            free(val.p);
+        } else if (NAME_IS("op") && !have_op && *kind < 0) {
+            have_op = 1;
+            *op = val.n == 3 && memcmp(val.p, "put", 3) == 0   ? HXQ_CHANGE_PUT
+                  : val.n == 3 && memcmp(val.p, "del", 3) == 0 ? HXQ_CHANGE_DELETE
+                                                               : 0;
+            free(val.p);
+        } else if ((NAME_IS("k") || NAME_IS("k64")) && !have_k && *kind < 0) {
+            have_k = 1;
+            *k = val;
+            if (is64 && unbase64(k) != 0)
+                *kind = -2;
+        } else if ((NAME_IS("v") || NAME_IS("v64")) && !have_v && *kind < 0) {
+            have_v = 1;
+            *v = val;
+            if (is64 && unbase64(v) != 0)
+                *kind = -2;
+        } else {
+            free(val.p);
+            free(name.p);
+            return -1;
+        }
+#undef NAME_IS
+        free(name.p);
+        if (*kind == -2)
+            return -1;
+    } while (lit(&p, ','));
+    if (!lit(&p, '}'))
+        return -1;
+    ws(&p);
+    if (p.i != p.n)
+        return -1;
+    if (*kind > 0)
+        return have_op || have_k || have_v ? -1 : 0;
+    *kind = 0;
+    if (!have_op || !*op || !have_k || (*op == HXQ_CHANGE_PUT) != have_v)
+        return -1;
+    return 0;
+}
+
+typedef struct units
+{
+    hxq_change *ch;
+    size_t n, cap;
+} units;
+
+static void units_clear(units *u)
+{
+    size_t i;
+    for (i = 0; i < u->n; i++) {
+        free((void *)u->ch[i].key);
+        free((void *)u->ch[i].val);
+    }
+    u->n = 0;
+}
+
+/* apply: a feed's lines from standard input, each unit applied with its
+ * end position (after {"start": ...}, the first one empties the replica
+ * first). A unit cut short at the end of the input is left out. */
+static int cmd_apply(cli *c)
+{
+    char *line = NULL;
+    size_t cap = 0, len = 0;
+    long lineno = 0, applied = 0;
+    units u;
+    hxq_pos start;
+    int reset = 0, r, kind, op = 0, bad = 0;
+    hxq_status s = HXQ_OK;
+    memset(&u, 0, sizeof u);
+    while (!bad && (r = read_line(c->in, &line, &cap, &len)) == 1) {
+        bytes k, v;
+        hxq_pos pos;
+        lineno++;
+        if (len == 0)
+            continue;
+        if (parse_feed_line(line, len, &kind, &op, &k, &v, &pos) != 0) {
+            free(k.p);
+            free(v.p);
+            fprintf(c->err, "hxql: apply: line %ld: not a line of a feed\n", lineno);
+            bad = 1;
+            break;
+        }
+        if (kind == 1) { /* a full copy: the first unit empties the replica */
+            if (u.n) {
+                fprintf(c->err, "hxql: apply: line %ld: a start inside a unit\n", lineno);
+                bad = 1;
+                break;
+            }
+            reset = 1;
+            start = pos;
+        } else if (kind == 2) {
+            s = hxq_apply(c->db, u.ch, u.n, &pos, reset ? HXQ_APPLY_RESET : 0);
+            units_clear(&u);
+            if (s != HXQ_OK) {
+                fprintf(c->err, "hxql: apply: line %ld: %s%s\n", lineno, hxq_status_str(s),
+                        s == HXQ_E_STALE ? ": the replica is of another epoch; apply a feed "
+                                           "from the start (no position)"
+                                         : "");
+                bad = 1;
+                break;
+            }
+            reset = 0;
+            applied++;
+        } else {
+            if (u.n == u.cap) {
+                size_t nc = u.cap ? u.cap * 2 : 16;
+                hxq_change *p = (hxq_change *)realloc(u.ch, nc * sizeof *p);
+                if (!p) {
+                    free(k.p);
+                    free(v.p);
+                    s = HXQ_E_NOMEM;
+                    bad = 1;
+                    fprintf(c->err, "hxql: apply: %s\n", hxq_status_str(s));
+                    break;
+                }
+                u.ch = p;
+                u.cap = nc;
+            }
+            memset(&u.ch[u.n], 0, sizeof u.ch[u.n]);
+            u.ch[u.n].op = op;
+            u.ch[u.n].key = k.p;
+            u.ch[u.n].klen = (uint32_t)k.n;
+            u.ch[u.n].val = v.p;
+            u.ch[u.n].vlen = (uint32_t)v.n;
+            u.n++;
+        }
+    }
+    free(line);
+    if (!bad && u.n)
+        fprintf(c->err, "hxql: apply: the input ends inside a unit: left out\n");
+    if (!bad && reset) { /* a full copy of nothing: empty all the same */
+        s = hxq_apply(c->db, NULL, 0, &start, HXQ_APPLY_RESET);
+        if (s != HXQ_OK) {
+            fprintf(c->err, "hxql: apply: %s\n", hxq_status_str(s));
+            bad = 1;
+        }
+    }
+    units_clear(&u);
+    free(u.ch);
+    if (bad)
+        return 1;
+    fprintf(c->out, "applied %ld units\n", applied);
+    return 0;
+}
+
+static int cmd_replica_pos(cli *c)
+{
+    hxq_pos p;
+    hxq_status s = hxq_replica_pos(c->db, &p);
+    if (s == HXQ_NOT_FOUND)
+        return 0; /* none: nothing printed, so `feed $(... replica-pos)` feeds it all */
+    if (s != HXQ_OK)
+        return fail(c, "replica-pos", s);
+    fprintf(c->out, "%llu:%llu\n", (unsigned long long)p.epoch, (unsigned long long)p.off);
+    return 0;
+}
+
 /* ---- the command line ------------------------------------------------------------ */
 
 typedef struct command
@@ -1401,6 +1668,7 @@ static const command commands[] = {
     { "range", 2, 2, 0, 0 },
     { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 0, 1, 1 },
     { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
+    { "feed", 0, 1, 0, 0 },        { "apply", 0, 0, 2, 0 },     { "replica-pos", 0, 0, 0, 0 },
 #ifdef HXQ_ENABLE_DOCS
     { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },
     { "doc-put", 3, 3, 2, 1 },     { "doc-insert", 2, 2, 2, 1 }, { "doc-delete", 2, 2, 1, 1 },
@@ -1441,6 +1709,12 @@ static int run_command(cli *c, char **args, int nargs)
         return (s = hxq_checkpoint(c->db)) == HXQ_OK ? 0 : fail(c, "checkpoint", s);
     if (is(c, "sync"))
         return (s = hxq_sync(c->db)) == HXQ_OK ? 0 : fail(c, "sync", s);
+    if (is(c, "feed"))
+        return cmd_feed(c, nargs ? args[0] : NULL);
+    if (is(c, "apply"))
+        return cmd_apply(c);
+    if (is(c, "replica-pos"))
+        return cmd_replica_pos(c);
     if (is(c, "backup"))
         return cmd_backup(c, args[0]);
 #ifdef HXQ_ENABLE_DOCS

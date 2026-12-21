@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** nine phases are done, and the tenth (a change feed) has begun.
+**Status:** ten phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -36,9 +36,10 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    `hxq_iter_open_prefix`, `hxq_iter_seek`;
    [examples/kv_ordered.c](examples/kv_ordered.c)). With the ordered index
    built, a document scan reads only its own collection, in id order.
-10. **A change feed** (format 4.1): the changes a database has committed
-    and synced, unit by unit (a write, or a whole transaction), from a
-    position a consumer stored (`hxq_feed_open`, `hxq_feed_next`); below.
+10. **A change feed and replicas** (format 4.1): the changes a database
+    has committed and synced, unit by unit (a write, or a whole
+    transaction), from a position a consumer stored; and replicas that
+    take them, each unit with its position in one transaction (below).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -147,6 +148,19 @@ next `hxq_refresh`) and it goes on. A compaction starts a new **epoch**
 (`hxq_stats.epoch`): a position from before it is `HXQ_E_STALE`, and a
 feed from the new epoch's start gives every live key once.
 
+A **replica** takes them: `hxq_replicate(primary, replica, 0, NULL)`
+catches it up, in process. Each unit is applied with `hxq_apply`, which
+writes the unit and the position after it in one transaction, so after a
+crash the replica is the primary as of the position it stored, and goes on
+from there (`hxq_replica_pos`). When the primary has compacted, the replica
+starts again from a full copy, emptying itself in the same transaction as
+the first unit. Between machines, the tool does it through a pipe:
+
+```sh
+pos=$(hxql replica.db replica-pos)        # empty the first time: a full copy
+hxql primary.db feed $pos | ssh host hxql replica.db apply
+```
+
 ## On flash
 
 Describe the flash with an `hxq_flash` (its read, program and erase
@@ -199,6 +213,8 @@ hxql my.db dump > keys.jsonl         # JSON lines; base64 for non-UTF-8 bytes
 hxql other.db load < keys.jsonl      # in one transaction
 hxql my.db backup copy.db            # a compacted copy
 hxql --shared my.db keys             # beside a running writer
+hxql my.db feed [POS]                # committed, synced changes, as JSON lines
+hxql replica.db apply < changes      # ... applied to a replica
 ```
 
 Built with documents (the default), it works on them too:

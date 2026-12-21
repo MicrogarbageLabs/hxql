@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is planned. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -846,5 +846,37 @@ void hxq_feed_close(hxq_feed *f);
     * a power cut in the middle of an apply (`tests/crash.c`): the replica is the primary as of the position it stored;
     * `feed` piped to `apply` through the tool;
     * every allocation failing.
+
+    Done. The replica functions are in `src/hxq_feed.c`, beside the feed. Changes and findings:
+    * **`hxq_change` gains `val`**: the feed sets it NULL, and `hxq_apply` reads a put's value from it, so one type serves both ways.
+    * **The reset is a flag, `HXQ_APPLY_RESET`**, on `hxq_apply`, so a resync empties the replica in the same transaction as its first unit, as planned. `hxq_replica_reset` is there too, on its own.
+    * **The position key comes first in each unit `hxq_apply` writes**, so a feed of the replica can leave it out without hiding the end of a unit. (Were it last, the change before it would have gone out as not the last of its unit.) A unit that is only the position key (a full copy of nothing) is skipped whole.
+    * **Units already applied are no-ops**: the same epoch, and an end at or before the stored position. So a feed delivered twice through a pipe does no harm.
+    * **A delete of an absent key is no change**, and a change can never be the position key.
+    * **`hxq_replicate`**:
+      * a replica with no position gets a full copy, and so does one whose position the primary calls stale;
+      * a full copy of an empty epoch still empties the replica, and stores the epoch's start;
+      * a unit is gathered into buffers from the primary's allocator, then applied; a failure stops it there, with the units before it applied.
+    * **Durability**: `hxq_apply` does not sync. A crash may lose the last units applied, never part of one: the replica comes back as of an earlier position and goes on from there. `tests/crash.c` shows both, and 702 of its 1,500 replicas came back behind their last unit.
+    * **The tool**:
+      * `feed [EPOCH:OFFSET]` writes `{"start": POS}` first when it starts from an epoch's beginning, then each change, with `{"end": POS}` after each unit;
+      * `apply` takes `start` as "a full copy: empty first", applies each unit at its `end`, and leaves out a unit cut short at the end of the input;
+      * `replica-pos` prints nothing for a replica with no position, so `feed $pos` feeds it all;
+      * from a shell, read the position first: in `feed $(hxql r.db replica-pos) | hxql r.db apply` the two `hxql`s on the replica may run at once and meet its lock.
+
+    Tests:
+    * `tests/replica.c` (6):
+      * step by step, a few units at a time, the replica is the primary as of its position (the primary's feed replayed to there), through 40 rounds with compactions; a stray key goes with the first copy;
+      * a replica of a replica, through a compaction of each;
+      * `hxq_apply`'s rules: order, no-ops, stale, reset, bad changes, a unit that fails half-way leaving nothing, inside a transaction of its own;
+      * read-only and format-2 replicas;
+      * documents, collections and index declarations, with number ids going on from the same place; and `HXQ_E_BUSY` while a docs handle is attached;
+      * every allocation failing on either side, with a compaction (a resync) and without.
+    * `tests/crash.c`: 1,500 replicas through power cuts, each back as the snapshot of its stored position, then caught up.
+    * `tests/tool.c`: `feed` into `apply`: a full copy, from a position, again (a no-op), after a compaction (stale, then a full copy), and bad lines.
+    * `tests/nomem.c`: a replica caught up in its script.
+    * `tests/replica.c` also has a full copy of an empty primary (as stray keys, more than one 64 KiB pass of the clearing holds, go), and a resync after the primary compacted down to nothing; `tests/tool.c` the same through `feed` and `apply`.
+
+    Mutation checks: 25 of 26 planted bugs caught, 3 of them after tests were added: a clearing that stopped after its first pass, and a full copy of nothing that did not empty the replica (in the library and in the tool). The one that survives drops `hxq_apply`'s own check for an attached docs handle, which `hxq_begin` makes anyway.
 
 Not in this phase: a replica taking writes of its own (it is the primary's copy), a feed of unsynced writes, positions that survive a compaction, and pushing changes to a network peer (the tool's pipe does that).

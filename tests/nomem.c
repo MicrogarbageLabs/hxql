@@ -298,6 +298,28 @@ static void feed_all(run *r, hxq_db *db)
     hxq_feed_close(f);
 }
 
+/* A replica in RAM, on the same allocator, caught up (its open, the feed,
+ * a unit's buffers and the replica's writes may each fail; then it is
+ * caught up with nothing failing, and holds every live key). */
+static void replicate_all(run *r, hxq_db *db)
+{
+    hxq_options o;
+    hxq_db *rep = NULL;
+    hxq_status s;
+    hxq_options_init(&o);
+    o.alloc = &r->a;
+    o.flags = HXQ_OPEN_RAM;
+    s = hxq_open(NULL, &o, &rep);
+    if (!ok_or_nomem(r, s, HXQ_OK))
+        return;
+    ok_or_nomem(r, hxq_replicate(db, rep, 0, NULL), HXQ_OK);
+    r->c.paused = 1;
+    HXREQUIRE_EQ_INT(hxq_replicate(db, rep, 0, NULL), HXQ_OK);
+    HXREQUIRE_EQ_UINT(hxq_count(rep), hxq_count(db) + 1); /* and its position */
+    r->c.paused = 0;
+    hxq_close(rep);
+}
+
 /* Compaction: the RAM buffer or temp file, the second index, and for a
  * custom storage the caller's new RAM storage, may each fail. */
 static void compact(run *r, hxq_db *db)
@@ -461,6 +483,7 @@ static void script(run *r)
     ok_or_nomem(r, hxq_sync(db), HXQ_OK); /* a RAM marker may not fit */
     agree(r, db);
     feed_all(r, db);
+    replicate_all(r, db);
     ok_or_nomem(r, hxq_close(db), HXQ_OK); /* gone either way */
 
     if (r->w != ON_FILE)

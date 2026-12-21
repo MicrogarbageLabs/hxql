@@ -510,6 +510,7 @@ typedef struct hxq_change
     const void *key; /* valid until the next hxq_feed_next or the close */
     uint32_t klen;
     uint32_t vlen;   /* a put's value length: hxq_feed_value reads it */
+    const void *val; /* for hxq_apply: a put's value (the feed sets NULL) */
     int last;        /* the last change of its unit */
 } hxq_change;
 
@@ -536,5 +537,47 @@ hxq_status hxq_feed_value(hxq_feed *f, void *buf, uint32_t cap, uint32_t *vlen);
 hxq_status hxq_feed_pos(const hxq_feed *f, hxq_pos *pos);
 
 void hxq_feed_close(hxq_feed *f); /* NULL is fine */
+
+/* ---- replicas ------------------------------------------------------------------- */
+
+/*
+ * A replica is a database that takes a primary's units through hxq_apply
+ * (or hxq_replicate), and keeps the position after the last one under a
+ * key of its own (00 'r', which a feed of the replica leaves out, so a
+ * replica can feed another). A replica takes no writes of its own: it is
+ * the primary's copy as of that position, across a crash too.
+ */
+#define HXQ_APPLY_RESET 0x1u /* empty the replica first, in the same transaction */
+
+/*
+ * Apply one unit, changes ch[0..n) (each a put, with its value in val, or
+ * a delete), and store end, the position after it: all in one transaction.
+ * A delete of an absent key is no change. A unit at or before the stored
+ * position (the same epoch) was applied already: HXQ_OK, nothing done.
+ * HXQ_E_STALE if the stored position is of another epoch (the primary
+ * compacted: apply its new epoch from the start, with HXQ_APPLY_RESET).
+ * HXQ_E_BUSY with a transaction open or a docs handle attached (attach it
+ * after applying); HXQ_E_FORMAT before format 3; HXQ_E_INVALID for a bad
+ * change or flag. Anything that fails leaves the replica as it was.
+ */
+hxq_status hxq_apply(hxq_db *replica, const hxq_change *ch, size_t n, const hxq_pos *end,
+                     uint32_t flags);
+
+/* The position the replica has applied up to; HXQ_NOT_FOUND if none. */
+hxq_status hxq_replica_pos(hxq_db *replica, hxq_pos *pos);
+
+/* Empty the replica, its position too, in one transaction. */
+hxq_status hxq_replica_reset(hxq_db *replica);
+
+/*
+ * Catch the replica up with the primary: a feed from the replica's
+ * position (or, for a new replica or after the primary compacted, from the
+ * start, the first unit emptying the replica first), each unit applied as
+ * above; at most max_units (0: all that is synced). *applied (if not NULL)
+ * gets how many. A failure stops it there: the units before it stay
+ * applied, and the replica is the primary as of the last one.
+ */
+hxq_status hxq_replicate(hxq_db *primary, hxq_db *replica, uint64_t max_units,
+                         uint64_t *applied);
 
 #endif /* HXQL_H */

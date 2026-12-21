@@ -821,4 +821,140 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
 }
 #endif /* HXQ_ENABLE_DOCS */
 
+/* ---- replicas through power cuts ---------------------------------------------------- */
+
+/*
+ * A primary in RAM, a replica on the medium. The replica takes one unit at
+ * a time (so each position it can hold has a snapshot of what it held
+ * then), syncs now and then, and the power goes at a random point. The
+ * recovered replica holds exactly the snapshot of the position it stored;
+ * then it catches up, and is the primary.
+ */
+#define RSTEPS 60
+static slot rsnap[RSTEPS * 4 + 2][NK];
+static hxq_pos rsnap_pos[RSTEPS * 4 + 2];
+static medium rep_m, rep_crashed;
+
+static void slots_of(hxq_db *db, slot *s)
+{
+    static uint8_t buf[MV];
+    int i;
+    for (i = 0; i < NK; i++) {
+        char k[256];
+        uint32_t kl = key_of(i, k), n = 0;
+        hxq_status st = hxq_get(db, k, kl, buf, sizeof buf, &n);
+        HXREQUIRE(st == HXQ_OK || st == HXQ_NOT_FOUND);
+        s[i].present = st == HXQ_OK;
+        s[i].len = s[i].present ? n : 0;
+        if (s[i].present)
+            memcpy(s[i].v, buf, n);
+    }
+}
+
+static void replica_trial(uint32_t seed, int *behind, int *resyncs)
+{
+    hxq_db *p = NULL, *r = NULL;
+    hxq_storage st;
+    hxq_options o;
+    hxq_pos at;
+    int step, nsnap = 0, cut, i, found = -1;
+    static slot now[NK], pnow[NK];
+    rng = seed ? seed : 1;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &p), HXQ_OK);
+    rep_m.size = rep_m.durable = 0;
+    rep_m.marker_at = -1;
+    st = storage_of(&rep_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &r), HXQ_OK);
+    cut = (int)(rnd() % RSTEPS);
+    for (step = 0; step <= cut; step++) {
+        int w = 1 + (int)(rnd() % 3), txn = rnd() % 3 == 0;
+        uint64_t applied = 1;
+        if (txn)
+            HXREQUIRE_EQ_INT(hxq_begin(p), HXQ_OK);
+        for (i = 0; i < w; i++) { /* writes on the primary */
+            char k[256];
+            uint8_t v[MV];
+            uint32_t kl = key_of((int)(rnd() % NK), k), vl = rnd() % 40, j;
+            for (j = 0; j < vl; j++)
+                v[j] = (uint8_t)rnd();
+            if (rnd() % 4 == 0) {
+                hxq_status ds = hxq_delete(p, k, kl);
+                HXREQUIRE(ds == HXQ_OK || ds == HXQ_NOT_FOUND);
+            } else {
+                HXREQUIRE_EQ_INT(hxq_put(p, k, kl, v, vl), HXQ_OK);
+            }
+        }
+        if (txn)
+            HXREQUIRE_EQ_INT(hxq_commit(p), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_sync(p), HXQ_OK);
+        if (rnd() % 15 == 0) {
+            HXREQUIRE_EQ_INT(hxq_compact(p), HXQ_OK); /* the replica resyncs */
+            (*resyncs)++;
+        }
+        while (applied == 1 && nsnap < (int)(sizeof rsnap / sizeof rsnap[0])) {
+            hxq_pos now_at;
+            HXREQUIRE_EQ_INT(hxq_replicate(p, r, 1, &applied), HXQ_OK);
+            /* a position it may come back with: after a unit, or after a full
+             * copy of nothing (which stores its start, applying no unit) */
+            if (hxq_replica_pos(r, &now_at) == HXQ_OK &&
+                (nsnap == 0 || now_at.epoch != rsnap_pos[nsnap - 1].epoch ||
+                 now_at.off != rsnap_pos[nsnap - 1].off)) {
+                rsnap_pos[nsnap] = now_at;
+                slots_of(r, rsnap[nsnap]);
+                nsnap++;
+            }
+        }
+        if (rnd() % 3 == 0)
+            HXREQUIRE_EQ_INT(hxq_sync(r), HXQ_OK);
+    }
+    crash(&rep_m, &rep_crashed);
+    hxq_close(r);
+
+    st = storage_of(&rep_crashed);
+    hxq_options_init(&o);
+    o.storage = &st;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &r), HXQ_OK);
+    slots_of(r, now);
+    if (hxq_replica_pos(r, &at) == HXQ_NOT_FOUND) { /* nothing applied survived */
+        for (i = 0; i < NK; i++)
+            HXREQUIRE(!now[i].present);
+    } else {
+        for (i = nsnap - 1; i >= 0 && found < 0; i--)
+            if (rsnap_pos[i].epoch == at.epoch && rsnap_pos[i].off == at.off)
+                found = i;
+        HXREQUIRE(found >= 0);
+        HXREQUIRE(slots_equal(now, rsnap[found]));
+        if (found < nsnap - 1)
+            (*behind)++;
+    }
+    /* it goes on from there, and catches up */
+    HXREQUIRE_EQ_INT(hxq_replicate(p, r, 0, NULL), HXQ_OK);
+    slots_of(r, now);
+    slots_of(p, pnow);
+    HXREQUIRE(slots_equal(now, pnow));
+    hxq_close(r);
+    hxq_close(p);
+}
+
+HXTEST(replicas_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    int behind = 0, resyncs = 0;
+    rep_m.data = (uint8_t *)malloc(CAP);
+    rep_crashed.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(rep_m.data && rep_crashed.data);
+    for (seed = 1; seed <= 1500; seed++)
+        replica_trial(seed * 2246822519u, &behind, &resyncs);
+    hxtests_note("%d of 1500 replicas came back behind their last unit, %d resyncs",
+                 behind, resyncs);
+    HXCHECK(behind > 200); /* units applied but never synced: dropped whole */
+    HXCHECK(resyncs > 200);
+    free(rep_m.data);
+    free(rep_crashed.data);
+}
+
 HXTESTS_MAIN()

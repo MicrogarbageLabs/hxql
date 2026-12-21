@@ -80,6 +80,10 @@ its milestones in order, one commit each.
   every position it hands out, epochs through compactions, shared
   readers, bad positions. `tests/crash.c` replays the feed after every
   power cut: it must give exactly the last sync's state.
+- `tests/replica.c` covers replicas (`hxq_apply`, `hxq_replicate`): a
+  replica is the primary as of its stored position, checked against the
+  primary's own feed replayed up to there. `tests/crash.c` cuts the power
+  under a replica: it comes back as the snapshot of its stored position.
 - `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
   simulated NOR flash that counts any program over a byte that is not
   erased (there must be none) and cuts the power mid-program or erase;

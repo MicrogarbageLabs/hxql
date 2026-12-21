@@ -512,6 +512,131 @@ HXTEST(keys_in_order_ranges_and_reverse)
     HXCHECK(strstr(out_buf, "{\"k\": \"\\u0001\", \"v\": \"v\"}\n{\"k\": \"a\"") == out_buf);
 }
 
+/* ---- the feed and replicas ------------------------------------------------------------ */
+
+static char feed_buf[1 << 16];
+
+HXTEST(feed_and_apply)
+{
+    char pos[64];
+    fresh("fp.db");
+    fresh("fr.db");
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "put", "a", "1", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "put", "x:00ff", "bin", NULL), 1); /* reserved */
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "put", "x:ff", "x:00ff", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "delete", "a", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "put", "b", "2", NULL), 0);
+#ifdef HXQ_ENABLE_DOCS
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "doc-put", "c", "d", "{\"n\":1}", NULL), 0);
+#endif
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "replica-pos", NULL), 1); /* no file yet */
+    HXREQUIRE_EQ_INT(run(NULL, DB("fr.db"), "put", "stray", "1", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "replica-pos", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, ""); /* none */
+
+    /* a full copy */
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "feed", NULL), 0);
+    HXCHECK(strstr(out_buf, "{\"start\": \"0:32\"}\n{\"op\": \"put\", \"k\": \"a\", \"v\": \"1\"}\n"
+                            "{\"end\": \"0:54\"}\n") == out_buf);
+    HXCHECK(strstr(out_buf, "{\"op\": \"put\", \"k64\": \"/w==\", \"v64\": \"AP8=\"}\n") != NULL);
+    HXCHECK(strstr(out_buf, "{\"op\": \"del\", \"k\": \"a\"}\n") != NULL);
+    strcpy(feed_buf, out_buf);
+    HXREQUIRE_EQ_INT(run(feed_buf, DB("fr.db"), "apply", NULL), 0);
+#ifdef HXQ_ENABLE_DOCS
+    HXCHECK_EQ_STR(out_buf, "applied 5 units\n");
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "doc-get", "c", "d", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"n\":1}\n");
+#else
+    HXCHECK_EQ_STR(out_buf, "applied 4 units\n");
+#endif
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "b\n\\xff\n"); /* the stray went with the full copy */
+    HXCHECK_EQ_INT(run(feed_buf, DB("fr.db"), "apply", NULL), 0); /* again: a full copy again */
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "b\n\\xff\n");
+
+    /* from where it is */
+    HXREQUIRE_EQ_INT(run(NULL, DB("fr.db"), "replica-pos", NULL), 0);
+    HXREQUIRE(strlen(out_buf) > 3 && strlen(out_buf) < sizeof pos);
+    strcpy(pos, out_buf);
+    pos[strlen(pos) - 1] = 0;
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "put", "c", "3", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "feed", pos, NULL), 0);
+    HXCHECK(strstr(out_buf, "{\"op\": \"put\", \"k\": \"c\", \"v\": \"3\"}\n{\"end\": ") == out_buf);
+    strcpy(feed_buf, out_buf);
+    HXREQUIRE_EQ_INT(run(feed_buf, DB("fr.db"), "apply", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "applied 1 units\n");
+    HXREQUIRE_EQ_INT(run(feed_buf, DB("fr.db"), "apply", NULL), 0); /* again: applied already */
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "b\nc\n\\xff\n");
+
+    /* the primary compacts: its old positions are stale, and the replica
+     * takes a full copy */
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("fp.db"), "feed", pos, NULL), 1);
+    HXCHECK(strstr(err_buf, "stale") != NULL);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "delete", "b", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fp.db"), "feed", NULL), 0);
+    HXCHECK(strstr(out_buf, "{\"start\": \"1:32\"}\n") == out_buf);
+    strcpy(feed_buf, out_buf);
+    HXREQUIRE_EQ_INT(run(feed_buf, DB("fr.db"), "apply", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "c\n\\xff\n");
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "replica-pos", NULL), 0);
+    HXCHECK(strncmp(out_buf, "1:", 2) == 0);
+    /* a unit of the old epoch, without a start: stale */
+    HXCHECK_EQ_INT(run("{\"op\": \"put\", \"k\": \"q\", \"v\": \"1\"}\n{\"end\": \"0:9999\"}\n",
+                       DB("fr.db"), "apply", NULL), 1);
+    HXCHECK(strstr(err_buf, "stale") != NULL);
+
+    /* a unit cut short is left out; one that does not parse stops it all */
+    HXCHECK_EQ_INT(run("{\"op\": \"put\", \"k\": \"q\", \"v\": \"1\"}\n", DB("fr.db"), "apply",
+                       NULL), 0);
+    HXCHECK(strstr(err_buf, "inside a unit") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "get", "q", NULL), 1);
+    {
+        static const char *const bad[] = {
+            "{\"op\": \"put\", \"k\": \"q\"}",             /* a put without a value */
+            "{\"op\": \"del\", \"k\": \"q\", \"v\": \"1\"}", /* a delete with one */
+            "{\"op\": \"set\", \"k\": \"q\", \"v\": \"1\"}",
+            "{\"op\": \"put\", \"v\": \"1\"}",
+            "{\"end\": \"1\"}",
+            "{\"end\": \"1:2:3\"}",
+            "{\"start\": \"x:1\"}",
+            "{\"end\": \"1:2\", \"k\": \"q\"}",
+            "{\"op\": \"put\", \"k64\": \"A\", \"v\": \"1\"}",
+            "{\"op\": \"put\", \"k\": \"q\", \"v\": \"1\", \"x\": \"1\"}",
+            "{\"op\": \"put\", \"k\": \"q\", \"v\": \"1\"} junk",
+        };
+        size_t i;
+        for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            char in[256];
+            snprintf(in, sizeof in, "%s\n{\"end\": \"1:99999\"}\n", bad[i]);
+            HXCHECK_EQ_INT(run(in, DB("fr.db"), "apply", NULL), 1);
+            HXCHECK(strstr(err_buf, "line 1") != NULL);
+            HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "get", "q", NULL), 1);
+        }
+    }
+    /* a full copy of an empty primary empties the replica */
+    fresh("fe.db");
+    HXREQUIRE_EQ_INT(run(NULL, DB("fe.db"), "put", "gone", "1", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fe.db"), "delete", "gone", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fe.db"), "compact", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("fe.db"), "feed", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"start\": \"1:32\"}\n");
+    strcpy(feed_buf, out_buf);
+    HXREQUIRE_EQ_INT(run(feed_buf, DB("fr.db"), "apply", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "applied 0 units\n");
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "");
+    HXCHECK_EQ_INT(run(NULL, DB("fr.db"), "replica-pos", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "1:32\n");
+
+    HXCHECK_EQ_INT(run(NULL, DB("fp.db"), "feed", "12", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("fp.db"), "feed", "1:x", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("fp.db"), "feed", "1:5", NULL), 1); /* inside the header */
+}
+
 /* ---- flash images -------------------------------------------------------------------- */
 
 static void sim_to_file(const flash_sim *f, const char *p)
