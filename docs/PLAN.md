@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is under way: milestone 27 is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -623,3 +623,95 @@ Decided (2026-12-21): Phase 8 is **`hxql`, a command-line tool** for looking int
     * the index comparison;
     * the document count comparison.
 
+
+## 15. Phase 9: ordered keys
+
+Decided (2026-12-21): Phase 9 is **ordered keys**: iteration over a range of keys, or the keys with a prefix, in key order, forwards or backwards. Today the key index is a hash and iteration walks the log in no order. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### What it is
+
+* **No format change.** The order lives in memory, beside the hash index, like the documents' secondary indexes. Format 4.0 stays as it is, and so do the crash tests' promises.
+* **The order** is bytewise: `memcmp` over the shorter length, then the shorter key first. There is no custom comparator *(default)*: callers who want numbers in order write them big-endian, as `hxq_doc_id` does.
+* **Built when first wanted** *(default)*: the first range or prefix iterator builds the ordered index from the hash index, and every write keeps it up to date from then until the handle closes. The open flag `HXQ_OPEN_ORDERED` builds it at open instead, so the cost comes at a known time. Plain `hxq_iter_open` is unchanged and never builds it.
+
+### The ordered index
+
+* **A node per key** *(default)*: the key's first 16 bytes, its length and its record's offset, in an `hxds_tree` (an AVL tree in a pool that doubles, as the documents' indexes do). That is about 40 to 80 bytes a key, whatever the keys' lengths. A key held whole would cost its length again.
+* **Comparing**:
+  * two keys are compared by their first 16 bytes and their lengths;
+  * only when both are longer than 16 bytes and those bytes are equal are the rest read from storage;
+  * a key being written, sought or removed is in memory, so a tie costs at most one read.
+* **When a read fails** inside the tree (`HXQ_E_IO`, `HXQ_E_CORRUPT`), the ordered index is dropped: it is derived state. The next call that wants it builds it again, and meets the error there. A write that has already reached the log is not failed by the ordered index.
+* **Memory**: a write that would add a node takes room in the pool first: `HXQ_E_NOMEM` before anything is written, so a failed allocation leaves everything as it was (AGENTS.md). A delete returns its node to the pool's free list. So a rollback, which puts deleted keys back, finds their nodes and needs no memory, as it must not.
+* **Keeping it right**:
+  * a put adds or moves a node; a delete removes one;
+  * a rollback undoes in reverse, as the hash index does;
+  * a refresh on a shared reader follows each record it applies;
+  * a compaction, or a refresh that follows one, moves every offset: the ordered index is dropped and built again when next wanted *(default)*, or at once with `HXQ_OPEN_ORDERED`.
+* **Stats**: `hxq_stats` gains `ordered_bytes`, the memory the ordered index uses (0 when it is not built).
+
+### The API
+
+```c
+#define HXQ_ITER_REVERSE 0x1u   /* largest key first */
+
+/* Keys k with lo <= k < hi, in order; lo NULL: from the first key, hi NULL:
+   to the last. Builds the ordered index if it is not built (HXQ_E_NOMEM). */
+hxq_status hxq_iter_open_range(hxq_db *db, const void *lo, uint32_t lolen,
+                               const void *hi, uint32_t hilen, uint32_t flags,
+                               hxq_iter **out);
+/* The keys that start with prefix, in order. */
+hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
+                                uint32_t flags, hxq_iter **out);
+/* Go to key: the next hxq_iter_next gives the first key >= key in the
+   iterator's range (<= key, reverse). HXQ_E_INVALID on an unordered one. */
+hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
+```
+
+* Results come through `hxq_iter_next`, `hxq_iter_value` and `hxq_iter_close`, as before, and the same rules hold: writes are `HXQ_E_BUSY` while an iterator is open, so the tree cannot change under one.
+* Each entry's record is read and its CRC checked, as plain iteration does.
+
+### Milestones (each a separate commit)
+
+27. **The ordered index and range iteration**: the node, the comparison, building, keeping it right through writes, transactions, refreshes and compactions, `HXQ_OPEN_ORDERED`, the three functions, and `ordered_bytes`. Tests (`tests/ordered.c`):
+    * random puts, deletes and ranges, prefixes and seeks, forwards and backwards, against a sorted model;
+      * keys share long prefixes (past 16 bytes), are prefixes of each other, and hold 00 and FF bytes;
+      * through reopens, checkpoint opens, compactions and transactions rolled back;
+    * a shared reader's ranges after each refresh are the writer's at its last sync;
+    * a storage whose reads fail inside the tree: the index is dropped, and the next range is right or reports the error;
+    * every allocation failing, once and from there on, in its own sweep, and the new calls in `tests/nomem.c`'s script.
+
+    Done. `src/hxq_ordered.c` holds the tree; `src/hxq_db.c` builds it, keeps it beside each change to the key index, and runs the ordered iterators. Changes and findings:
+    * **Room for a rollback**: an ordered index built inside a transaction is given room for the transaction's undo entries too. A rollback can put back keys deleted before the build, and it must not need memory.
+    * **A shared reader that follows a compaction** takes the new handle's ordered index, built at its open with `HXQ_OPEN_ORDERED` and otherwise none. The old one's offsets are the old file's.
+    * **Seeks**: a seek clears the end of an iteration, but not an error. A forward seek below the range's `lo`, or a reverse seek at or past its `hi`, starts from the range's start.
+    * **Prefixes**: a prefix becomes the range from the prefix to its successor (trailing FF bytes dropped, the last byte one more). A prefix of all FF bytes has no end. A successor longer than 64 bytes is allocated, and may be `HXQ_E_NOMEM`.
+    * **The test's "unknown flag" in `tests/core.c`** was 0x80, which is now `HXQ_OPEN_ORDERED`; it is 0x100 now.
+    * **On Windows** the shared-reader test's compaction is refused (`HXQ_E_BUSY`: a reader holds the file), as in `tests/shared.c`, so the reader's following of a compaction is tested on POSIX only.
+
+    Tests:
+    * `tests/ordered.c` (10):
+      * 1200 random ranges, prefixes and seeks against the model as it changes, with keys of every kind; writes never drop the ordered index;
+      * built at open, or only by the first ordered iterator (a plain one never builds it);
+      * through reopens, checkpoint and full-check opens, and compactions;
+      * transactions committed and rolled back, with the index built before them or inside them;
+      * a rollback after deletes that left fewer keys than the build's room;
+      * damage before a checkpoint, reported by the ordered iterator;
+      * two shared readers (one with `HXQ_OPEN_ORDERED`) through refreshes and a compaction;
+      * reads failing in turn during the build, puts, deletes and a seek;
+      * every allocation failing, once and from there on, with and without `HXQ_OPEN_ORDERED`;
+      * arguments and edges.
+    * `tests/nomem.c`: ordered and prefix iteration, a seek, and writes with the index built, in its script.
+
+    Mutation checks: all 34 planted bugs caught, 6 of them after tests were added. Four of those six dropped the ordered index on an ordinary write or refresh, which no result showed, because the next range built it again; the tests now check that it stays.
+28. **Using it**:
+    * **Document scans**: `hxq_doc_scan` and queries that read a collection whole walk its key prefix through the ordered index when it is built. So a scan costs the collection's size, not the database's, and comes in id order (number ids in insertion order). QUERY.md says results without an order still come in no particular order.
+    * **The tool**: `keys` and `dump` in key order; `keys PREFIX` through a prefix iterator; a new `range FROM TO` (either may be empty: unbounded); and a `--reverse` option.
+    * **README and examples**.
+
+    Tests:
+    * `tests/docs.c`: scans with and without the ordered index give the same documents;
+    * `tests/query.c`: its model runs again with the ordered index built;
+    * `tests/tool.c`: the new commands.
+
+Not in this phase: a custom key order, the ordered index in checkpoints (it is built from the hash index, reading each key's first bytes once), and counting a range without walking it.

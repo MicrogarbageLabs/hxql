@@ -236,6 +236,44 @@ static void iterate(run *r, hxq_db *db, int readonly)
     hxq_iter_close(it);
 }
 
+/* Ordered iteration (the first builds the ordered index, which may not
+ * fit): every live key, backwards, in order; a seek; a prefix. */
+static void iterate_ordered(run *r, hxq_db *db, int readonly)
+{
+    hxq_iter *it = (hxq_iter *)&it;
+    const void *k;
+    uint32_t kl, prev_len = 0;
+    char prev[400];
+    uint64_t n = 0;
+    hxq_status s = hxq_iter_open_range(db, NULL, 0, NULL, 0, HXQ_ITER_REVERSE, &it);
+    if (!ok_or_nomem(r, s, HXQ_OK)) {
+        HXREQUIRE(it == NULL);
+        return;
+    }
+    HXREQUIRE_EQ_INT(hxq_put(db, "busy", 4, "x", 1),
+                     readonly ? HXQ_E_READONLY : HXQ_E_BUSY);
+    while ((s = hxq_iter_next(it, &k, &kl, NULL)) == HXQ_OK) {
+        if (n) { /* below the one before */
+            int c = memcmp(k, prev, kl < prev_len ? kl : prev_len);
+            HXREQUIRE(c < 0 || (c == 0 && kl < prev_len));
+        }
+        memcpy(prev, k, kl);
+        prev_len = kl;
+        n++;
+    }
+    HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+    HXREQUIRE_EQ_UINT(n, hxq_count(db));
+    HXREQUIRE_EQ_INT(hxq_iter_seek(it, "key-3", 5), HXQ_OK);
+    hxq_iter_close(it);
+    s = hxq_iter_open_prefix(db, "key-1", 5, 0, &it);
+    if (ok_or_nomem(r, s, HXQ_OK)) {
+        while ((s = hxq_iter_next(it, &k, &kl, NULL)) == HXQ_OK)
+            HXREQUIRE(kl >= 5 && memcmp(k, "key-1", 5) == 0);
+        HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+        hxq_iter_close(it);
+    }
+}
+
 /* Compaction: the RAM buffer or temp file, the second index, and for a
  * custom storage the caller's new RAM storage, may each fail. */
 static void compact(run *r, hxq_db *db)
@@ -383,6 +421,11 @@ static void script(run *r)
     for (i = 1; i < NK; i += 4)
         del(r, db, i);
     del(r, db, 1); /* gone already */
+    iterate_ordered(r, db, 0); /* then the writes below keep it up to date */
+    for (i = 0; i < NK; i += 5) {
+        sprintf(v, "with the ordered index %d", i);
+        put(r, db, i, v);
+    }
     transaction(r, db, 0);
     transaction(r, db, 1);
     get_alloc_all(r, db);
@@ -413,6 +456,7 @@ static void script(run *r)
     agree(r, db);
     get_alloc_all(r, db);
     iterate(r, db, 1);
+    iterate_ordered(r, db, 1);
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
 
     shared_reader(r);

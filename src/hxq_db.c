@@ -24,6 +24,12 @@
  * marker: no writer ever cuts the log back below one, so that part holds
  * still while a writer appends. hxq_refresh reads on to the newest marker.
  *
+ * The ordered index (hxq_ordered.c), once built, follows every change to
+ * the key index: writes, rollbacks, refreshes. It is derived state: when
+ * it cannot follow one (a read fails inside it), it is dropped, and built
+ * again when next wanted; a write that reached the log stands. A put
+ * reserves its node before it appends, as it does its key index slot.
+ *
  * Public domain (CC0). No warranty.
  */
 #include "hxq_internal.h"
@@ -90,6 +96,7 @@ struct hxq_db
                          the records with keys starting 00 */
     uint64_t counted, counted_notes;
     int failed;       /* log and index may disagree: refuse everything */
+    hxq_ordered *ord; /* the ordered index, or NULL: not built */
 };
 
 /*
@@ -101,6 +108,12 @@ struct hxq_db
 struct hxq_iter
 {
     hxq_db *db;
+    size_t size;   /* its allocation */
+    int ordered;   /* from hxq_iter_open_range / _prefix */
+    int reverse;
+    uint32_t at;   /* ordered: the node to give next, or HXDS_TREE_NIL */
+    const uint8_t *lo, *hi; /* ordered: the range's bounds (NULL: none), */
+    uint32_t lolen, hilen;  /* copied in after the key buffer */
     uint64_t pos;  /* the next record to look at */
     uint64_t cur;  /* the current entry's record; valid if has_cur */
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
@@ -161,6 +174,80 @@ static hxq_status key_read(void *ctx, uint64_t off, uint32_t pos, void *buf,
 {
     hxq_db *db = (hxq_db *)ctx;
     return st_read(db, off + HXQ_RECORD_HEADER_SIZE + pos, buf, n);
+}
+
+/* ---- the ordered index ---------------------------------------------------- */
+
+static void ord_drop(hxq_db *db)
+{
+    hxq__ord_free(db->ord);
+    db->ord = NULL;
+}
+
+typedef struct ord_build_ctx
+{
+    hxq_db *db;
+    hxq_ordered *o;
+    hxq_status s;
+} ord_build_ctx;
+
+static void ord_visit(const hxq_ientry *e, void *ctx)
+{
+    ord_build_ctx *b = (ord_build_ctx *)ctx;
+    uint8_t pre[16];
+    uint32_t n = e->klen < sizeof pre ? e->klen : (uint32_t)sizeof pre;
+    if (b->s != HXQ_OK)
+        return;
+    b->s = key_read(b->db, e->off, 0, pre, n);
+    if (b->s == HXQ_OK)
+        b->s = hxq__ord_add(b->o, pre, e->klen, e->off);
+}
+
+/* Build the ordered index from the key index, if it is not built. On
+ * failure there is none. */
+static hxq_status ord_build(hxq_db *db)
+{
+    ord_build_ctx b;
+    hxq_status s;
+    if (db->ord)
+        return HXQ_OK;
+    /* and room for the keys an open transaction's rollback puts back */
+    s = hxq__ord_new(&db->mem, hxq__index_count(db->ix) + db->nundo, key_read, db, &b.o);
+    if (s != HXQ_OK)
+        return s;
+    b.db = db;
+    b.s = HXQ_OK;
+    hxq__index_each(db->ix, ord_visit, &b);
+    if (b.s != HXQ_OK) {
+        hxq__ord_free(b.o);
+        return b.s;
+    }
+    db->ord = b.o;
+    return HXQ_OK;
+}
+
+/* The key index changed key (to off, or deleted it): follow, or drop the
+ * ordered index if that fails. */
+static void ord_follow(hxq_db *db, const void *key, uint32_t klen, uint64_t off,
+                       int del)
+{
+    hxq_status s;
+    if (!db->ord)
+        return;
+    s = del ? hxq__ord_delete(db->ord, key, klen) : hxq__ord_put(db->ord, key, klen, off);
+    if (s != HXQ_OK && !(del && s == HXQ_NOT_FOUND))
+        ord_drop(db);
+}
+
+/* Room for `more` new keys in the ordered index, if it is built. */
+static hxq_status ord_reserve(hxq_db *db, uint64_t more)
+{
+    uint64_t n = hxq__index_count(db->ix) + more;
+    if (!db->ord)
+        return HXQ_OK;
+    if (n > (size_t)-1)
+        return HXQ_E_NOMEM;
+    return hxq__ord_reserve(db->ord, (size_t)n);
 }
 
 /* CRC n bytes at `at` into *crc, through `dst` if given (which then holds
@@ -561,6 +648,7 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
     }
     if (s != HXQ_OK)
         return s;
+    ord_follow(db, db->keybuf, r.klen, off, r.op != HXQ_OP_PUT); /* a refresh's */
     db->dirty = 1;
     return HXQ_OK;
 }
@@ -873,6 +961,7 @@ static hxq_status open_storage(const char *path, const hxq_options *o,
 static void db_free(hxq_db *db)
 {
     hxq_mem mem = db->mem;
+    hxq__ord_free(db->ord);
     if (db->ix) {
         hxq__index_free(db->ix);
         hxq__free(&mem, db->ix, sizeof *db->ix);
@@ -995,6 +1084,8 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
     if (s == HXQ_OK)
         s = rebuild(db, from);
     db->notes_on = 0;
+    if (s == HXQ_OK && (opt.flags & HXQ_OPEN_ORDERED))
+        s = ord_build(db);
 
     if (s != HXQ_OK) {
         if (owned)
@@ -1355,6 +1446,8 @@ hxq_status hxq__rollback_raw(hxq_db *db)
                                      u->old_vlen);
         if (s != HXQ_OK)
             db->failed = 1;
+        else /* each state it passes through had its nodes: no memory */
+            ord_follow(db, db->keybuf, u->klen, u->old_off, u->old_off == NO_OFF);
     }
     if (!db->failed) {
         roll_back(db, db->txn_start);
@@ -1405,8 +1498,10 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
     if (db->iters)
         return HXQ_E_BUSY;
 
-    /* Room first: after the append, the index update needs no memory. */
+    /* Room first: after the append, the index updates need no memory. */
     s = hxq__index_reserve(db->ix, hxq__index_count(db->ix) + 1);
+    if (s == HXQ_OK)
+        s = ord_reserve(db, 1);
     if (s == HXQ_OK)
         s = undo_prepare(db, key, klen, &u);
     if (s == HXQ_OK)
@@ -1416,11 +1511,13 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
     if (s != HXQ_OK)
         return s;
     s = hxq__index_put(db->ix, key, klen, off, vlen);
-    if (s != HXQ_OK)
+    if (s != HXQ_OK) {
         undo(db, off);
-    else
-        undo_push(db, &u, off);
-    return s;
+        return s;
+    }
+    undo_push(db, &u, off);
+    ord_follow(db, key, klen, off, 0);
+    return HXQ_OK;
 }
 
 hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
@@ -1448,11 +1545,13 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
     if (s != HXQ_OK)
         return s;
     s = hxq__index_delete(db->ix, key, klen);
-    if (s != HXQ_OK)
+    if (s != HXQ_OK) {
         undo(db, off);
-    else
-        undo_push(db, &u, off);
-    return s;
+        return s;
+    }
+    undo_push(db, &u, off);
+    ord_follow(db, key, klen, off, 1);
+    return HXQ_OK;
 }
 
 /* ---- reads ------------------------------------------------------------------ */
@@ -1582,6 +1681,7 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->recovered_bytes = db->recovered;
     out->format_major = db->major;
     out->checkpoint_at = db->ckpt;
+    out->ordered_bytes = hxq__ord_bytes(db->ord);
     return HXQ_OK;
 }
 
@@ -1615,6 +1715,15 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
     db->ix->mem = &db->mem;
     n->ix->read_ctx = n;
     n->ix->mem = &n->mem;
+    { /* the old ordered index's offsets are the old file's: it goes with n */
+        hxq_ordered *old = db->ord;
+        db->ord = n->ord; /* built at its open with HXQ_OPEN_ORDERED, else none */
+        n->ord = old;
+        if (db->ord)
+            hxq__ord_set_ctx(db->ord, &db->mem, db);
+        if (n->ord)
+            hxq__ord_set_ctx(n->ord, &n->mem, n);
+    }
     hxq_close(n);
     return HXQ_OK;
 }
@@ -1676,6 +1785,8 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
     db->counting = 0;
     if (s == HXQ_OK)
         s = hxq__index_reserve(db->ix, hxq__index_count(db->ix) + db->counted);
+    if (s == HXQ_OK)
+        s = ord_reserve(db, db->counted);
     if (s == HXQ_OK && notes)
         s = db->counted_notes > (size_t)-1 ? HXQ_E_NOMEM
                                            : notes_reserve(db, (size_t)db->counted_notes);
@@ -1694,11 +1805,11 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
 
 /* ---- iteration -------------------------------------------------------------- */
 
-hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out)
+/* A new iterator with room for `extra` bytes after its key buffer. */
+static hxq_status iter_new(hxq_db *db, size_t extra, hxq_iter **out)
 {
     hxq_iter *it;
-    if (!out)
-        return HXQ_E_INVALID;
+    size_t size;
     *out = NULL;
     if (!db)
         return HXQ_E_INVALID;
@@ -1706,16 +1817,205 @@ hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out)
         return HXQ_E_IO;
     if (db->iters == (uint32_t)-1)
         return HXQ_E_BUSY;
-    it = (hxq_iter *)hxq__alloc(&db->mem, sizeof *it + db->opt.max_key_len);
+    size = sizeof *it + db->opt.max_key_len;
+    if (extra > (size_t)-1 - size)
+        return HXQ_E_NOMEM;
+    size += extra;
+    it = (hxq_iter *)hxq__alloc(&db->mem, size);
     if (!it)
         return HXQ_E_NOMEM;
     memset(it, 0, sizeof *it);
     it->db = db;
+    it->size = size;
     it->pos = HXQ_HEADER_SIZE;
     it->err = HXQ_OK;
     it->key = (uint8_t *)(it + 1);
+    it->at = HXDS_TREE_NIL;
+    *out = it;
+    return HXQ_OK;
+}
+
+hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out)
+{
+    hxq_status s;
+    if (!out)
+        return HXQ_E_INVALID;
+    s = iter_new(db, 0, out);
+    if (s == HXQ_OK)
+        db->iters++;
+    return s;
+}
+
+/* Bytewise, then the shorter first. */
+static int key_cmp(const uint8_t *a, uint32_t al, const uint8_t *b, uint32_t bl)
+{
+    int r = memcmp(a, b, al < bl ? al : bl);
+    if (r)
+        return r;
+    return al < bl ? -1 : al > bl;
+}
+
+/* Where an ordered iterator starts: the first key >= lo (reverse: the
+ * last key < hi). */
+static hxq_status iter_start(hxq_iter *it)
+{
+    hxq_ordered *o = it->db->ord;
+    hxq_status s = HXQ_OK;
+    if (!it->reverse) {
+        it->at = it->lo ? hxq__ord_seek(o, it->lo, it->lolen, 0, &s) : hxq__ord_first(o);
+        return s;
+    }
+    if (!it->hi) {
+        it->at = hxq__ord_last(o);
+        return HXQ_OK;
+    }
+    it->at = hxq__ord_seek(o, it->hi, it->hilen, 0, &s);
+    it->at = it->at == HXDS_TREE_NIL ? hxq__ord_last(o) : hxq__ord_prev(o, it->at);
+    return s;
+}
+
+static hxq_status open_ordered(hxq_db *db, const void *lo, uint32_t lolen,
+                               const void *hi, uint32_t hilen, uint32_t flags,
+                               hxq_iter **out)
+{
+    hxq_iter *it;
+    hxq_status s;
+    uint8_t *at;
+    if (!out)
+        return HXQ_E_INVALID;
+    *out = NULL;
+    if ((flags & ~HXQ_ITER_REVERSE) || (lolen && !lo) || (hilen && !hi))
+        return HXQ_E_INVALID;
+    s = iter_new(db, (size_t)(lo ? lolen : 0) + (hi ? hilen : 0), &it);
+    if (s != HXQ_OK)
+        return s;
+    s = ord_build(db); /* after the iterator: a failure leaves no trace */
+    if (s != HXQ_OK) {
+        hxq__free(&db->mem, it, it->size);
+        return s;
+    }
+    it->ordered = 1;
+    it->reverse = (flags & HXQ_ITER_REVERSE) != 0;
+    at = it->key + db->opt.max_key_len;
+    if (lo) {
+        memcpy(at, lo, lolen);
+        it->lo = at;
+        it->lolen = lolen;
+        at += lolen;
+    }
+    if (hi) {
+        memcpy(at, hi, hilen);
+        it->hi = at;
+        it->hilen = hilen;
+    }
+    s = iter_start(it);
+    if (s != HXQ_OK) {
+        hxq__free(&db->mem, it, it->size);
+        return s;
+    }
     db->iters++;
     *out = it;
+    return HXQ_OK;
+}
+
+hxq_status hxq_iter_open_range(hxq_db *db, const void *lo, uint32_t lolen,
+                               const void *hi, uint32_t hilen, uint32_t flags,
+                               hxq_iter **out)
+{
+    return open_ordered(db, lo, lolen, hi, hilen, flags, out);
+}
+
+hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
+                                uint32_t flags, hxq_iter **out)
+{
+    uint8_t end[64], *hi = end;
+    uint32_t n = plen;
+    hxq_status s;
+    if (out)
+        *out = NULL;
+    if (plen && !prefix)
+        return HXQ_E_INVALID;
+    if (plen == 0)
+        return open_ordered(db, NULL, 0, NULL, 0, flags, out);
+    /* The range [prefix, the prefix's successor): the prefix without its
+     * trailing FF bytes, its last byte one more. All FF: no end. */
+    while (n > 0 && ((const uint8_t *)prefix)[n - 1] == 0xFF)
+        n--;
+    if (n == 0)
+        return open_ordered(db, prefix, plen, NULL, 0, flags, out);
+    if (n > sizeof end) {
+        if (!db)
+            return HXQ_E_INVALID;
+        hi = (uint8_t *)hxq__alloc(&db->mem, n);
+        if (!hi)
+            return HXQ_E_NOMEM;
+    }
+    memcpy(hi, prefix, n);
+    hi[n - 1]++;
+    s = open_ordered(db, prefix, plen, hi, n, flags, out);
+    if (hi != end)
+        hxq__free(&db->mem, hi, n);
+    return s;
+}
+
+hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen)
+{
+    hxq_ordered *o;
+    hxq_status s = HXQ_OK;
+    if (!it || !it->ordered || (klen && !key))
+        return HXQ_E_INVALID;
+    it->has_cur = 0;
+    if (it->err != HXQ_OK && it->err != HXQ_NOT_FOUND)
+        return it->err;
+    it->err = HXQ_OK;
+    o = it->db->ord;
+    if (!it->reverse) {
+        if (it->lo && key_cmp((const uint8_t *)key, klen, it->lo, it->lolen) < 0)
+            return iter_start(it);
+        it->at = hxq__ord_seek(o, key, klen, 0, &s);
+    } else {
+        if (it->hi && key_cmp((const uint8_t *)key, klen, it->hi, it->hilen) >= 0)
+            return iter_start(it);
+        it->at = hxq__ord_seek(o, key, klen, 1, &s);
+        it->at = it->at == HXDS_TREE_NIL ? hxq__ord_last(o) : hxq__ord_prev(o, it->at);
+    }
+    if (s != HXQ_OK)
+        it->err = s;
+    return s;
+}
+
+/* An ordered iterator's next node, its record CRC-checked, into it->cur. */
+static hxq_status ord_step(hxq_iter *it)
+{
+    hxq_db *db = it->db;
+    hxq_ordered *o = db->ord;
+    uint64_t off, kat;
+    uint32_t c = it->at, crc;
+    hxq_status s;
+    if (c == HXDS_TREE_NIL)
+        return HXQ_NOT_FOUND;
+    it->at = it->reverse ? hxq__ord_prev(o, c) : hxq__ord_next(o, c);
+    off = hxq__ord_off(o, c);
+    kat = off + HXQ_RECORD_HEADER_SIZE;
+    s = read_header(db, off, it->hdr, &it->r);
+    if (s != HXQ_OK)
+        return s;
+    if (it->r.op != HXQ_OP_PUT)
+        return HXQ_E_CORRUPT;
+    crc = hxq__crc32c(0, it->hdr, 16);
+    s = crc_span(db, kat, it->r.klen, it->key, &crc);
+    if (s == HXQ_OK)
+        s = crc_span(db, kat + it->r.klen, it->r.vlen, NULL, &crc);
+    if (s != HXQ_OK)
+        return s;
+    if (crc != it->r.crc)
+        return HXQ_E_CORRUPT;
+    if (!it->reverse ? it->hi && key_cmp(it->key, it->r.klen, it->hi, it->hilen) >= 0
+                     : it->lo && key_cmp(it->key, it->r.klen, it->lo, it->lolen) < 0) {
+        it->at = HXDS_TREE_NIL; /* past the range's end */
+        return HXQ_NOT_FOUND;
+    }
+    it->cur = off;
     return HXQ_OK;
 }
 
@@ -1723,6 +2023,8 @@ hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out)
 static hxq_status iter_step(hxq_iter *it)
 {
     hxq_db *db = it->db;
+    if (it->ordered)
+        return ord_step(it);
     while (it->pos < db->end) {
         uint64_t off = it->pos, kat = off + HXQ_RECORD_HEADER_SIZE, live;
         uint32_t crc;
@@ -1795,7 +2097,7 @@ void hxq_iter_close(hxq_iter *it)
         return;
     db = it->db;
     db->iters--;
-    hxq__free(&db->mem, it, sizeof *it + db->opt.max_key_len);
+    hxq__free(&db->mem, it, it->size);
 }
 
 /* ---- compaction ------------------------------------------------------------- */
@@ -1995,6 +2297,9 @@ static void take_index(hxq_db *db, hxq_index *nix, uint64_t end, uint64_t ckpt,
     db->end = end;
     db->major = HXQ_FORMAT_MAJOR;
     db->dirty = 0;
+    ord_drop(db); /* every record moved */
+    if (db->opt.flags & HXQ_OPEN_ORDERED)
+        ord_build(db); /* if it does not fit, it is built when next wanted */
 }
 
 static hxq_status compact_check(hxq_db *db)

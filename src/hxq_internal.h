@@ -161,6 +161,7 @@ hxq_status hxq__record_verify(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
 /* ---- the key index (hxq_index.c), on hxds' avlhash --------------------- */
 
 #include "hxds_avlhash.h"
+#include "hxds_tree.h" /* HXDS_TREE_NIL: the ordered index's cursors */
 
 /*
  * Maps a key to the offset of its live record. An entry holds only the
@@ -259,6 +260,48 @@ size_t hxq__index_count(const hxq_index *ix);
 
 /* The live records' total size: (20 + klen + vlen) summed over the keys. */
 uint64_t hxq__index_live_bytes(const hxq_index *ix);
+
+/* ---- the ordered index (hxq_ordered.c), on hxds' tree ------------------- */
+
+/*
+ * The live keys in key order (bytewise, then the shorter first), for
+ * range and prefix iteration. A node holds a key's first 16 bytes, its
+ * length and its record's offset; the rest of a key is read back through
+ * `read` only when two keys longer than 16 bytes share their first 16.
+ * Cursors are the tree's (HXDS_TREE_NIL: none); they hold while the tree
+ * is not changed. A put or delete that meets a read error inside a
+ * comparison returns it, and may leave the tree misordered: drop it then.
+ * A seek that meets one leaves the tree as it was.
+ */
+typedef struct hxq_ordered hxq_ordered;
+
+/* Room for n nodes. HXQ_E_NOMEM. */
+hxq_status hxq__ord_new(hxq_mem *mem, size_t n, hxq__key_read_fn read, void *ctx,
+                        hxq_ordered **out);
+void hxq__ord_free(hxq_ordered *o); /* NULL is fine */
+/* Its allocator and its reads' context, after the handle that owns it
+ * changes. */
+void hxq__ord_set_ctx(hxq_ordered *o, hxq_mem *mem, void *ctx);
+/* Room for n nodes in all, so that puts up to n need no memory.
+ * HXQ_E_NOMEM leaves it as it was. */
+hxq_status hxq__ord_reserve(hxq_ordered *o, size_t n);
+/* key -> off, moving the key's node if it has one; needs a free node. */
+hxq_status hxq__ord_put(hxq_ordered *o, const void *key, uint32_t klen, uint64_t off);
+/* HXQ_OK, HXQ_NOT_FOUND, or a read's error. */
+hxq_status hxq__ord_delete(hxq_ordered *o, const void *key, uint32_t klen);
+/* While building: a key by its first min(klen, 16) bytes. HXQ_E_CORRUPT if
+ * it is there already. */
+hxq_status hxq__ord_add(hxq_ordered *o, const uint8_t *pre, uint32_t klen, uint64_t off);
+/* The first node >= key (upper: > key), or HXDS_TREE_NIL; *s a read's error. */
+uint32_t hxq__ord_seek(hxq_ordered *o, const void *key, uint32_t klen, int upper,
+                       hxq_status *s);
+uint32_t hxq__ord_first(const hxq_ordered *o);
+uint32_t hxq__ord_last(const hxq_ordered *o);
+uint32_t hxq__ord_next(const hxq_ordered *o, uint32_t c);
+uint32_t hxq__ord_prev(const hxq_ordered *o, uint32_t c);
+uint64_t hxq__ord_off(const hxq_ordered *o, uint32_t c); /* the node's record */
+size_t hxq__ord_count(const hxq_ordered *o);
+size_t hxq__ord_bytes(const hxq_ordered *o); /* its memory; 0 for NULL */
 
 /* ---- compaction's temp file (hxq_storage_file.c) ------------------------ */
 

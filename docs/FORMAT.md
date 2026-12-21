@@ -480,6 +480,10 @@ one, from all the records). The documents layer's secondary indexes are
 not in checkpoints: they are built from the documents the first time a query wants
 one, and again after compaction.
 
+The ordered index (range and prefix iteration) lives in memory only, too:
+it is built from the key index, reading each key's first bytes, and kept
+up to date by the writes after that.
+
 Compaction (`hxq_compact`) is not a format operation either: it writes a
 new 4.0 stream with only the live records, in their old order, all with
 transaction id 0, then a checkpoint of them and a sync marker naming it, and replaces the old stream with it. A file database does

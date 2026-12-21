@@ -55,6 +55,9 @@ typedef enum hxq_status
                                    lock, sees the last sync (hxq_refresh) */
 #define HXQ_OPEN_CHECK_ALL 0x40u /* read and check every record at open, not
                                     only those after the last checkpoint */
+#define HXQ_OPEN_ORDERED  0x80u /* build the ordered index (for range and
+                                   prefix iteration) at open, not when
+                                   first wanted */
 
 /* Limits. The defaults apply when an option is 0; the caps are hard. */
 #define HXQ_DEFAULT_MAX_KEY   (1u << 10) /* 1 KiB */
@@ -265,6 +268,7 @@ typedef struct hxq_stats
                                  skipped) when this handle opened */
     uint32_t format_major;    /* the file's format: 1 to 4 */
     uint64_t checkpoint_at;   /* the newest checkpoint's offset, 0: none */
+    uint64_t ordered_bytes;   /* the ordered index's memory, 0: not built */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */
@@ -428,5 +432,44 @@ hxq_status hxq_iter_value(hxq_iter *it, void *buf, uint32_t cap, uint32_t *vlen)
 
 /* Free the iterator. NULL is fine. */
 void hxq_iter_close(hxq_iter *it);
+
+/*
+ * Ordered iteration. Keys order bytewise: memcmp over the shorter length,
+ * then the shorter key first (write numbers big-endian to keep them in
+ * order). The first ordered iterator builds the ordered index from the
+ * key index, reading each key's first bytes once; from then on every
+ * write keeps it up to date, until the handle closes (HXQ_OPEN_ORDERED
+ * builds it at open instead). It costs about 40 to 80 bytes a key
+ * (hxq_stats.ordered_bytes), and a put of a new key may then also be
+ * HXQ_E_NOMEM for it. It is memory only: the format does not change.
+ * A compaction drops it (records move); it is built again when next
+ * wanted, or at once with HXQ_OPEN_ORDERED.
+ *
+ * Entries come through hxq_iter_next, hxq_iter_value and hxq_iter_close,
+ * and the rules of hxq_iter_open hold: writes are HXQ_E_BUSY while one is
+ * open, and each entry's record has its CRC checked.
+ */
+#define HXQ_ITER_REVERSE 0x1u /* the largest key first */
+
+/* The keys k with lo <= k < hi, in order (HXQ_ITER_REVERSE: backwards).
+ * lo NULL: from the first key; hi NULL: to the last. lo >= hi: none.
+ * HXQ_E_NOMEM if the ordered index does not fit; HXQ_E_IO, HXQ_E_CORRUPT
+ * if a key cannot be read while building it. HXQ_E_INVALID for unknown
+ * flags, or a length without its key. */
+hxq_status hxq_iter_open_range(hxq_db *db, const void *lo, uint32_t lolen,
+                               const void *hi, uint32_t hilen, uint32_t flags,
+                               hxq_iter **out);
+
+/* The keys that start with prefix[0..plen), in order (plen 0: every key). */
+hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
+                                uint32_t flags, hxq_iter **out);
+
+/*
+ * Go to key: the next hxq_iter_next gives the first key >= key in the
+ * iterator's range (reverse: the last key <= key). It may go back as well
+ * as forward, and after the end. HXQ_E_INVALID on an iterator from
+ * hxq_iter_open; an error the iterator met before stays.
+ */
+hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
 
 #endif /* HXQL_H */

@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** eight phases are done.
+**Status:** eight phases are done, and the ninth (ordered keys) has begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -31,6 +31,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    alternates between, spreading wear.
 8. **The command-line tool** `hxql`, for keys, documents and flash images
    (below).
+9. **Ordered keys**: ranges and prefixes of keys in key order, forwards
+   or backwards, with seeks (`hxq_iter_open_range`,
+   `hxq_iter_open_prefix`, `hxq_iter_seek`).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -90,6 +93,13 @@ one.
   refused with `HXQ_E_CORRUPT`, and the file is left untouched.
 * **Iterators freeze the store.** While one is open, writes and
   `hxq_close` return `HXQ_E_BUSY`; reads still work.
+* **Ordered iteration costs memory.** `hxq_iter_open` walks the log in no
+  order. A range or prefix iterator goes in key order (bytewise; write
+  numbers big-endian), on an ordered index the first one builds and every
+  write then keeps up to date. It holds each key's first 16 bytes, about
+  40 to 80 bytes a key (`ordered_bytes` in the stats), and reads the rest
+  of a key back only when two keys share those 16 bytes.
+  `HXQ_OPEN_ORDERED` builds it at open. It is never written to the file.
 * **Compact when it pays.** Overwrites and deletes add records, so the log
   grows. `hxq_get_stats` gives the log's size and what the live records
   need; `hxq_compact` rewrites the log with only those (a temp file renamed
