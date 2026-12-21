@@ -230,7 +230,8 @@ collection's documents the first time a query wants it (so that query may
 be slow, or `HXQ_E_NOMEM`), kept up to date by every write through the
 docs handle, and built again after `hxq_docs_compact`, after
 `hxq_docs_rollback` for the collections the transaction wrote to, and
-after an `hxq_docs_refresh` that moved a shared reader on.
+after an `hxq_docs_refresh` that could not follow the writer record by
+record (out of memory, or the writer compacted).
 
 ## 6. The same query in C
 

@@ -58,6 +58,9 @@ its milestones in order, one commit each.
   writer's at its last sync.
 - `tests/ckpt.c` covers checkpoints (format 4): an open from the last one
   must give exactly what `HXQ_OPEN_CHECK_ALL` (reading every record) gives.
+  `tests/docckpt.c` does the same for documents: a docs open from a
+  checkpoint's collections, and a refresh that follows the notes, must
+  give what learning everything again gives.
 - `tests/crash.c` simulates power cuts on a storage that knows which bytes
   were synced. Anything that changes what is written, or when it is
   synced, must keep it passing.

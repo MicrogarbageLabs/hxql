@@ -25,6 +25,7 @@
 typedef hxq__collection collection;
 
 static hxq_status fresh(hxq_docs *d); /* a shared reader's collections are current */
+static hxq_status docs_scan(hxq_docs *d); /* every key, at open */
 
 /* ---- blocks for hxq_doc_free ---------------------------------------------------- */
 
@@ -393,6 +394,264 @@ hxq_status hxq_docs_rollback(hxq_docs *docs)
 
 /* ---- the handle ---------------------------------------------------------------- */
 
+/* ---- the collections in checkpoints, and catching up from notes ------------------ */
+
+/*
+ * The section the store puts in its checkpoints (docs/FORMAT.md): a CBOR
+ * array of collections, each [name, count, next number id, has metadata,
+ * [index paths]].
+ */
+static hxq_status section_make(void *ctx, const uint8_t **bytes, size_t *len)
+{
+    hxq_docs *d = (hxq_docs *)ctx;
+    hxq_buf *b = &d->sect;
+    uint32_t i, j;
+    if (d->stale)
+        return HXQ_E_INVALID; /* not the store's: no section */
+    b->n = 0;
+    hxq__cbor_put_head(b, 4, d->n);
+    for (i = 0; i < d->n; i++) {
+        const collection *c = &d->c[i];
+        hxq__cbor_put_head(b, 4, 5);
+        hxq__cbor_put_head(b, 3, c->len);
+        hxq__buf_put(b, c->name, c->len);
+        hxq__cbor_put_head(b, 0, c->count);
+        hxq__cbor_put_head(b, 0, c->next_id);
+        hxq__buf_byte(b, c->has_meta ? 0xF5 : 0xF4);
+        hxq__cbor_put_head(b, 4, c->nix);
+        for (j = 0; j < c->nix; j++) {
+            hxq__cbor_put_head(b, 3, c->ix[j].tlen);
+            hxq__buf_put(b, c->ix[j].text, c->ix[j].tlen);
+        }
+    }
+    if (b->nomem) {
+        b->nomem = 0;
+        return HXQ_E_NOMEM;
+    }
+    *bytes = b->p;
+    *len = b->n;
+    return HXQ_OK;
+}
+
+/* One CBOR head of the given major at p[*at..n), moving *at past it. */
+static hxq_status sec_head(const uint8_t *p, size_t n, size_t *at, uint8_t major,
+                           uint64_t *arg)
+{
+    hxq_chead h;
+    if (*at >= n || hxq__cbor_head(p + *at, n - *at, &h) != HXQ_OK || h.major != major)
+        return HXQ_E_CORRUPT;
+    *at += h.len;
+    *arg = h.arg;
+    return HXQ_OK;
+}
+
+/* A text string's bytes at p[*at..n). */
+static hxq_status sec_text(const uint8_t *p, size_t n, size_t *at,
+                           const uint8_t **t, size_t *tlen)
+{
+    uint64_t len;
+    hxq_status s = sec_head(p, n, at, 3, &len);
+    if (s != HXQ_OK)
+        return s;
+    if (len > n - *at)
+        return HXQ_E_CORRUPT;
+    *t = p + *at;
+    *tlen = (size_t)len;
+    *at += (size_t)len;
+    return HXQ_OK;
+}
+
+/* Collections from the section of the checkpoint the store opened from. */
+static hxq_status section_load(hxq_docs *d, uint64_t off, uint32_t len)
+{
+    const uint8_t *p;
+    size_t at = 0;
+    uint64_t n, k;
+    hxq_status s;
+
+    d->buf.n = 0;
+    if (hxq__buf_reserve(&d->buf, len ? len : 1) != 0) {
+        d->buf.nomem = 0;
+        return HXQ_E_NOMEM;
+    }
+    s = hxq__db_read_bytes(d->db, off, d->buf.p, len);
+    if (s != HXQ_OK)
+        return s;
+    p = d->buf.p;
+    s = sec_head(p, len, &at, 4, &n);
+    for (k = 0; s == HXQ_OK && k < n; k++) {
+        const uint8_t *name;
+        size_t nlen;
+        uint64_t five, count, next, nix, j;
+        uint32_t idx;
+        int made;
+        collection *c;
+        s = sec_head(p, len, &at, 4, &five);
+        if (s == HXQ_OK && five != 5)
+            s = HXQ_E_CORRUPT;
+        if (s == HXQ_OK)
+            s = sec_text(p, len, &at, &name, &nlen);
+        if (s == HXQ_OK && (nlen == 0 || nlen > NAME_MAX_BYTES))
+            s = HXQ_E_CORRUPT;
+        if (s == HXQ_OK)
+            s = sec_head(p, len, &at, 0, &count);
+        if (s == HXQ_OK)
+            s = sec_head(p, len, &at, 0, &next);
+        if (s == HXQ_OK && (at >= len || (p[at] != 0xF4 && p[at] != 0xF5)))
+            s = HXQ_E_CORRUPT;
+        if (s != HXQ_OK)
+            break;
+        s = coll_make(d, (const char *)name, (uint32_t)nlen, &idx, &made);
+        if (s == HXQ_OK && !made)
+            s = HXQ_E_CORRUPT; /* a name twice */
+        if (s != HXQ_OK)
+            break;
+        c = &d->c[idx];
+        c->count = count;
+        c->next_id = next;
+        c->has_meta = p[at++] == 0xF5;
+        s = sec_head(p, len, &at, 4, &nix);
+        if (s == HXQ_OK && nix > HXQ_MAX_INDEXES)
+            s = HXQ_E_CORRUPT;
+        if (s == HXQ_OK && nix) {
+            c->ix = (hxq__cindex *)hxq__alloc(d->mem,
+                                              (size_t)HXQ_MAX_INDEXES * sizeof *c->ix);
+            if (!c->ix)
+                s = HXQ_E_NOMEM;
+            else
+                c->cix = HXQ_MAX_INDEXES;
+        }
+        for (j = 0; s == HXQ_OK && j < nix; j++) {
+            const uint8_t *t;
+            size_t tlen;
+            hxq__cindex *x = &c->ix[c->nix];
+            s = sec_text(p, len, &at, &t, &tlen);
+            if (s != HXQ_OK)
+                break;
+            memset(x, 0, sizeof *x);
+            s = hxq__path_parse(d->mem, (const char *)t, tlen, &x->path, NULL);
+            if (s == HXQ_E_INVALID)
+                s = HXQ_E_CORRUPT;
+            if (s != HXQ_OK)
+                break;
+            x->text = (char *)hxq__alloc(d->mem, tlen + 1);
+            if (!x->text) {
+                hxq__path_free(d->mem, x->path);
+                s = HXQ_E_NOMEM;
+                break;
+            }
+            memcpy(x->text, t, tlen);
+            x->text[tlen] = 0;
+            x->tlen = tlen;
+            c->nix++;
+        }
+    }
+    if (s == HXQ_OK && at != len)
+        s = HXQ_E_CORRUPT;
+    return s;
+}
+
+/*
+ * Apply one of the store's notes: the record at n->rec, of a key starting
+ * 00, replaced the key's record at n->old (or made it). Counts, ids,
+ * collections, index declarations and built indexes follow it.
+ */
+static hxq_status apply_note(hxq_docs *d, const hxq__note *n)
+{
+    uint32_t kl, idx;
+    int op, made, existed = n->old != HXQ_NOTE_NONE;
+    const uint8_t *k = d->key;
+    hxq_status s = hxq__db_record_key(d->db, n->rec, &op, d->key, &kl);
+    if (s != HXQ_OK)
+        return s;
+    if (kl < 3 || k[0] != 0)
+        return HXQ_OK;
+    if (k[1] == 'd') {
+        const uint8_t *sep = (const uint8_t *)memchr(k + 2, 0, kl - 2);
+        uint32_t nlen;
+        collection *c;
+        if (!sep || sep == k + 2 || sep == k + kl - 1)
+            return HXQ_OK; /* not a document key */
+        nlen = (uint32_t)(sep - (k + 2));
+        if (op == HXQ_OP_PUT) {
+            s = coll_make(d, (const char *)k + 2, nlen, &idx, &made);
+            if (s != HXQ_OK)
+                return s;
+            c = &d->c[idx];
+            if (!existed)
+                c->count++;
+            saw_id(c, sep + 1, kl - 3 - nlen);
+            return hxq__docs_ix_move(d, c, n->old, n->rec);
+        }
+        if (!existed)
+            return HXQ_OK; /* a delete of nothing changes nothing */
+        idx = coll_find(d, (const char *)k + 2, nlen, &made);
+        if (!made || d->c[idx].count == 0)
+            return HXQ_E_CORRUPT; /* the store had it */
+        c = &d->c[idx];
+        s = hxq__docs_ix_move(d, c, n->old, HXQ_NOTE_NONE);
+        if (s != HXQ_OK)
+            return s;
+        c->count--;
+        coll_tidy(d, idx);
+        return HXQ_OK;
+    }
+    if (k[1] == 'm') {
+        collection *c;
+        if (op == HXQ_OP_PUT) {
+            uint32_t vl = 0;
+            s = coll_make(d, (const char *)k + 2, kl - 2, &idx, &made);
+            if (s != HXQ_OK)
+                return s;
+            c = &d->c[idx];
+            c->has_meta = 1;
+            hxq__docs_ix_free(d, c); /* declared anew: built when wanted */
+            d->buf.n = 0;
+            s = hxq__db_read_at(d->db, n->rec, NULL, &kl, d->buf.p,
+                                (uint32_t)d->buf.cap, &vl);
+            if (s == HXQ_E_TOO_LARGE) {
+                if (hxq__buf_reserve(&d->buf, vl) != 0) {
+                    d->buf.nomem = 0;
+                    return HXQ_E_NOMEM;
+                }
+                s = hxq__db_read_at(d->db, n->rec, NULL, &kl, d->buf.p, vl, &vl);
+            }
+            if (s == HXQ_OK)
+                s = hxq__docs_ix_meta(d, c, d->buf.p, vl);
+            return s;
+        }
+        idx = coll_find(d, (const char *)k + 2, kl - 2, &made);
+        if (!made)
+            return existed ? HXQ_E_CORRUPT : HXQ_OK;
+        c = &d->c[idx];
+        c->has_meta = 0;
+        hxq__docs_ix_free(d, c);
+        coll_tidy(d, idx);
+    }
+    return HXQ_OK;
+}
+
+/* The collections at open: from the section of the checkpoint the store
+ * opened from and its notes of what followed, if it has both; else by
+ * reading every key. */
+static hxq_status docs_load(hxq_docs *d)
+{
+    const hxq__note *notes;
+    uint64_t off;
+    uint32_t len;
+    size_t n, i;
+    hxq_status s;
+    if (hxq__db_section(d->db, &off, &len) && hxq__db_notes(d->db, &notes, &n)) {
+        s = section_load(d, off, len);
+        for (i = 0; s == HXQ_OK && i < n; i++)
+            s = apply_note(d, &notes[i]);
+    } else {
+        s = docs_scan(d);
+    }
+    hxq__db_notes_drop(d->db);
+    return s;
+}
+
 static void docs_free(hxq_docs *d)
 {
     uint32_t i;
@@ -408,6 +667,7 @@ static void docs_free(hxq_docs *d)
     hxq__buf_free(&d->buf);
     hxq__buf_free(&d->json);
     hxq__buf_free(&d->old);
+    hxq__buf_free(&d->sect);
     hxq__free(d->mem, d, sizeof *d);
 }
 
@@ -501,9 +761,21 @@ hxq_status hxq_docs_refresh(hxq_docs *docs)
         return HXQ_E_INVALID;
     if (docs->cursors || hxq__db_attached(docs->db) > 1)
         return HXQ_E_BUSY; /* they would be left behind */
-    s = hxq__refresh_raw(docs->db, &changed);
-    if (changed)
-        docs->stale = 1;
+    s = hxq__refresh_raw(docs->db, &changed, 1);
+    /* Record by record, from the store's notes; if they are incomplete,
+     * or one cannot be applied (memory), everything is learned again. */
+    if (changed && !docs->stale) {
+        const hxq__note *notes;
+        size_t n, i;
+        if (s == HXQ_OK && hxq__db_notes(docs->db, &notes, &n)) {
+            for (i = 0; i < n && !docs->stale; i++)
+                if (apply_note(docs, &notes[i]) != HXQ_OK)
+                    docs->stale = 1;
+        } else {
+            docs->stale = 1;
+        }
+    }
+    hxq__db_notes_drop(docs->db);
     if (!docs->stale)
         return s;
     r = rescan(docs);
@@ -531,15 +803,18 @@ hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out)
     hxq__buf_init(&d->buf, mem);
     hxq__buf_init(&d->json, mem);
     hxq__buf_init(&d->old, mem);
+    hxq__buf_init(&d->sect, mem);
     d->key = (uint8_t *)hxq__alloc(mem, d->max_key);
     d->ikeys = (uint8_t *)hxq__alloc(mem, IKEYS_BYTES);
-    s = d->key && d->ikeys ? docs_scan(d) : HXQ_E_NOMEM;
+    s = d->key && d->ikeys ? docs_load(d) : HXQ_E_NOMEM;
     if (s == HXQ_OK)
         s = hxq__db_attach(db, +1);
     if (s != HXQ_OK) {
         docs_free(d);
         return s;
     }
+    if (hxq__db_attached(db) == 1)
+        hxq__db_set_section(db, section_make, d);
     *out = d;
     return HXQ_OK;
 }
@@ -552,6 +827,7 @@ hxq_status hxq_docs_close(hxq_docs *docs)
         return HXQ_E_BUSY;
     if (docs->txn)
         hxq_docs_rollback(docs);
+    hxq__db_unset_section(docs->db, docs);
     hxq__db_attach(docs->db, -1);
     docs_free(docs);
     return HXQ_OK;

@@ -379,8 +379,31 @@ documents layer sees them as plain keys.
   collection exists while it has a document key or a metadata key.
 * *id*: one or more bytes, any value. Ids that the layer hands out are
   8 bytes, an unsigned integer big-endian, counting from 1; the next is
-  one past the largest 8-byte id in the collection.
+  one past the largest 8-byte id in the collection, or (from a checkpoint's
+  section, below) one past the largest it has ever had: never less.
 * Other keys starting with `00` are reserved; a reader must ignore them.
+
+**In checkpoints (4.0).** A checkpoint's section, when it has one, holds
+the collections as they stand at the checkpoint, so that a reader need
+not read every key to learn them. It is one CBOR array, with one entry per
+collection, in any order. Each entry is a 5-element array:
+
+1. the name, a text string;
+2. the number of documents;
+3. the next number id (0: every id is taken);
+4. `true` if the metadata key is there;
+5. an array of text strings, the declared index paths, in the order of
+   the metadata.
+
+No name appears twice. A reader that starts from it applies the document
+and metadata keys after the checkpoint in log order. A PUT of a document
+key that was absent adds one to its collection, and any PUT of an 8-byte
+id moves the next number id past it. A DELETE of one that was there takes
+one away. A PUT of a metadata key declares its indexes anew, and a DELETE
+removes them. A collection with no documents and no metadata key is gone.
+Whether a key was there before a record is what the key index said just
+before it was applied. hxql writes a section only while one documents
+handle is attached to the writer, which is then what that handle knows.
 
 **The CBOR subset.** A document is one CBOR data item (RFC 8949), a map at
 the top, made of: unsigned and negative integers (values from -2^63 to

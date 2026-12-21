@@ -242,6 +242,7 @@ struct hxq_docs
     int stale;        /* a refresh moved the store on, and learning the
                          collections again ran out of memory: every call
                          tries again first */
+    hxq_buf sect;     /* the section for the store's checkpoints */
 };
 
 /* Free every index of collection c (declared and built). */
@@ -272,6 +273,12 @@ hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
                                 hxq__ixchange *ch);
 void hxq__docs_ix_apply(hxq_docs *d, hxq__collection *c, const uint8_t *key,
                         uint32_t klen, int put, const hxq__ixchange *ch);
+
+/* A record of c's moved from old_off to new_off (either HXQ_NOTE_NONE:
+ * new, or deleted): its built indexes follow. A failure (NOMEM, a read)
+ * may leave them part done: the caller then learns everything again. */
+hxq_status hxq__docs_ix_move(hxq_docs *d, hxq__collection *c, uint64_t old_off,
+                             uint64_t new_off);
 
 /* For tests: the cursor's plan. The index's path (NULL: no index), *mode
  * (0 stream, 1 sorted, 2 grouped by the index), *ranges of keys. */

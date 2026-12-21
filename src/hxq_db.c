@@ -67,6 +67,17 @@ struct hxq_db
     uint64_t ckpt_size; /* its record's size */
     uint64_t ckpt_end;  /* the log's end after it and its marker */
     uint64_t ckpt_min;  /* write one when the log has grown this much since */
+    /* for the documents layer: its section in the checkpoint an open loaded
+     * (sec_len 0: none), and notes of the records with keys starting 00
+     * applied after it, or by a refresh (notes_ok: complete, and still
+     * true of the store) */
+    uint64_t sec_off;
+    uint32_t sec_len;
+    hxq__note *notes;
+    size_t nnotes, notes_cap;
+    int notes_on, notes_ok;
+    hxq__section_fn section;
+    void *section_ctx;
     uint64_t txn;       /* the open transaction's id, or 0 */
     uint64_t txn_start; /* where it began: the log is cut back to here */
     int txn_dirty;      /* db->dirty when it began */
@@ -75,8 +86,9 @@ struct hxq_db
     size_t nundo, undo_cap;
     int readonly;
     int shared;       /* HXQ_OPEN_SHARED: reads up to the last marker */
-    int counting;     /* a refresh's check: count the PUTs it passes */
-    uint64_t counted;
+    int counting;     /* a refresh's check: count the PUTs it passes, and
+                         the records with keys starting 00 */
+    uint64_t counted, counted_notes;
     int failed;       /* log and index may disagree: refuse everything */
 };
 
@@ -190,6 +202,62 @@ static hxq_status read_header(hxq_db *db, uint64_t off,
                               db->opt.max_value_len, remaining, r);
 }
 
+/* ---- notes for the documents layer --------------------------------------------- */
+
+/* Room for `more` notes. */
+static hxq_status notes_reserve(hxq_db *db, size_t more)
+{
+    size_t cap = db->notes_cap, want = db->nnotes + more;
+    hxq__note *p;
+    if (want <= cap)
+        return HXQ_OK;
+    while (cap < want)
+        cap = cap ? cap * 2 : 64;
+    if (cap > (size_t)-1 / sizeof *p)
+        return HXQ_E_NOMEM;
+    p = (hxq__note *)hxq__realloc(&db->mem, db->notes, db->notes_cap * sizeof *p,
+                                  cap * sizeof *p);
+    if (!p)
+        return HXQ_E_NOMEM;
+    db->notes = p;
+    db->notes_cap = cap;
+    return HXQ_OK;
+}
+
+/* The record at rec, of the key in db->keybuf, is about to be applied:
+ * note where the key's record was. HXQ_E_NOMEM if the notes cannot grow (a
+ * refresh made room first, so only an open's can fail, and the open
+ * with it). */
+static hxq_status note(hxq_db *db, uint64_t rec, uint32_t klen)
+{
+    hxq__note n;
+    hxq_status s = notes_reserve(db, 1);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq__index_find(db->ix, db->keybuf, klen, &n.old);
+    if (s == HXQ_NOT_FOUND)
+        n.old = HXQ_NOTE_NONE;
+    else if (s != HXQ_OK)
+        return s;
+    n.rec = rec;
+    db->notes[db->nnotes++] = n;
+    return HXQ_OK;
+}
+
+static void notes_drop(hxq_db *db)
+{
+    hxq__free(&db->mem, db->notes, db->notes_cap * sizeof *db->notes);
+    db->notes = NULL;
+    db->nnotes = db->notes_cap = 0;
+    db->notes_on = db->notes_ok = 0;
+}
+
+static void notes_start(hxq_db *db)
+{
+    notes_drop(db);
+    db->notes_on = db->notes_ok = 1;
+}
+
 /* ---- checkpoints (format 4) ------------------------------------------------ */
 
 static const uint8_t ckpt_magic[8] = { 'H', 'X', 'Q', 'L', 'C', 'K', 'P', 'T' };
@@ -199,6 +267,8 @@ static const uint8_t ckpt_magic[8] = { 'H', 'X', 'Q', 'L', 'C', 'K', 'P', 'T' };
 typedef struct ckpt_info
 {
     uint64_t count, live, last_txn;
+    uint64_t sec_off; /* the section's offset in the log */
+    uint32_t sec_len;
 } ckpt_info;
 
 /*
@@ -262,6 +332,8 @@ static hxq_status ckpt_read(hxq_db *db, uint64_t off, const hxq_record *r,
     if (into && hxq__index_live_bytes(into) != hxq__get_u64(fixed + 24))
         return HXQ_E_CORRUPT;
     if (info) {
+        info->sec_off = at;
+        info->sec_len = seclen;
         info->count = count;
         info->live = hxq__get_u64(fixed + 24);
         info->last_txn = hxq__get_u64(fixed + 32);
@@ -317,10 +389,22 @@ static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE], fixed[HXQ_CKPT_FIXED];
     uint64_t count = hxq__index_count(ix);
     uint64_t vlen = HXQ_CKPT_FIXED + count * HXQ_CKPT_ENTRY;
+    const uint8_t *sec = NULL;
+    size_t seclen = 0;
     ckpt_out o;
 
     if (vlen > HXQ_MAX_VALUE_CAP)
         return HXQ_E_TOO_LARGE;
+    /* The documents layer's section, if one docs handle is attached (two
+     * could disagree), and it fits: else none, and a docs open reads all. */
+    if (db->section && db->docs == 1) {
+        hxq_status s = db->section(db->section_ctx, &sec, &seclen);
+        if (s == HXQ_E_NOMEM)
+            return s; /* reported: the caller decides */
+        if (s != HXQ_OK || vlen + seclen > HXQ_MAX_VALUE_CAP)
+            sec = NULL, seclen = 0;
+        vlen += seclen;
+    }
     memset(hdr, 0, sizeof hdr);
     hdr[0] = HXQ_OP_CHECKPOINT;
     hxq__put_u32(hdr + 4, (uint32_t)vlen);
@@ -329,7 +413,7 @@ static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
     hxq__put_u64(fixed + 16, count);
     hxq__put_u64(fixed + 24, hxq__index_live_bytes(ix));
     hxq__put_u64(fixed + 32, last_txn);
-    hxq__put_u32(fixed + 40, 0); /* no section */
+    hxq__put_u32(fixed + 40, (uint32_t)seclen);
 
     memset(&o, 0, sizeof o);
     o.db = db;
@@ -340,6 +424,7 @@ static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
     o.crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), fixed, sizeof fixed);
     hxq__index_each(ix, ckpt_entry, &o);
     o.crc = hxq__crc32c(o.crc, o.buf, o.n);
+    o.crc = hxq__crc32c(o.crc, sec, seclen);
     hxq__put_u32(hdr + 16, o.crc);
 
     o.n = 0;
@@ -350,6 +435,8 @@ static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
     hxq__index_each(ix, ckpt_entry, &o);
     if (o.s == HXQ_OK && o.n)
         o.s = put(ctx, o.buf, o.n);
+    if (o.s == HXQ_OK && seclen)
+        o.s = put(ctx, sec, seclen);
     *size = HXQ_RECORD_HEADER_SIZE + vlen;
     return o.s;
 }
@@ -380,6 +467,9 @@ static hxq_status ckpt_open(hxq_db *db, uint64_t c, uint64_t mend, uint64_t *fro
     db->ckpt_end = c + db->ckpt_size + msize(db);
     db->last_txn = info.last_txn;
     db->dirty = 0;
+    db->sec_off = info.sec_off;
+    db->sec_len = info.sec_len;
+    notes_start(db); /* what follows it, for the documents layer */
     *from = c + db->ckpt_size;
     return HXQ_OK;
 }
@@ -452,9 +542,16 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
     if (!apply) {
         if (db->counting && r.op == HXQ_OP_PUT)
             db->counted++;
+        if (db->counting && db->keybuf[0] == 0)
+            db->counted_notes++;
         return HXQ_OK;
     }
 
+    if (db->notes_on && db->keybuf[0] == 0) {
+        s = note(db, off, r.klen);
+        if (s != HXQ_OK)
+            return s;
+    }
     if (r.op == HXQ_OP_PUT)
         s = hxq__index_put(db->ix, db->keybuf, r.klen, off, r.vlen);
     else {
@@ -783,6 +880,7 @@ static void db_free(hxq_db *db)
     hxq__free(&mem, db->keybuf, db->opt.max_key_len);
     hxq__free(&mem, db->scratch, SCRATCH);
     hxq__free(&mem, db->undo, db->undo_cap * sizeof *db->undo);
+    hxq__free(&mem, db->notes, db->notes_cap * sizeof *db->notes);
     hxq__free(&mem, db, sizeof *db);
 }
 
@@ -896,6 +994,7 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
         s = ckpt_open(db, ck, mend, &from);
     if (s == HXQ_OK)
         s = rebuild(db, from);
+    db->notes_on = 0;
 
     if (s != HXQ_OK) {
         if (owned)
@@ -1295,6 +1394,8 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
     hxq_status s = check_key(db, key, klen);
     if (s != HXQ_OK)
         return s;
+    if (db->notes)
+        notes_drop(db); /* the store moves on without them */
     if (vlen && !val)
         return HXQ_E_INVALID;
     if (vlen > db->opt.max_value_len)
@@ -1329,6 +1430,8 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
     hxq_status s = check_key(db, key, klen);
     if (s != HXQ_OK)
         return s;
+    if (db->notes)
+        notes_drop(db);
     if (db->readonly)
         return HXQ_E_READONLY;
     if (db->iters)
@@ -1521,10 +1624,10 @@ hxq_status hxq_refresh(hxq_db *db)
     int changed;
     if (db && db->docs)
         return HXQ_E_BUSY; /* hxq_docs_refresh: the docs handle must know */
-    return hxq__refresh_raw(db, &changed);
+    return hxq__refresh_raw(db, &changed, 0);
 }
 
-hxq_status hxq__refresh_raw(hxq_db *db, int *changed)
+hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
 {
     uint64_t mend, old, at = 0;
     hxq_status s;
@@ -1536,6 +1639,11 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed)
         return HXQ_E_IO;
     if (db->iters)
         return HXQ_E_BUSY; /* it relies on the index holding still */
+    if (notes)
+        notes_start(db);
+    else
+        notes_drop(db); /* what the store says now is not what they noted */
+    db->notes_on = 0;
     if (db->kind == ST_FILE) {
         hxq_storage nst;
         int replaced;
@@ -1545,6 +1653,7 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed)
         if (replaced) {
             s = switch_file(db, &nst);
             *changed = s == HXQ_OK;
+            db->notes_ok = 0; /* every record may have moved */
             return s;
         }
     }
@@ -1562,16 +1671,21 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed)
     old = db->end;
     db->end = mend;
     db->counting = 1;
-    db->counted = 0;
+    db->counted = db->counted_notes = 0;
     s = scan_span(db, old, 0, &at);
     db->counting = 0;
     if (s == HXQ_OK)
         s = hxq__index_reserve(db->ix, hxq__index_count(db->ix) + db->counted);
+    if (s == HXQ_OK && notes)
+        s = db->counted_notes > (size_t)-1 ? HXQ_E_NOMEM
+                                           : notes_reserve(db, (size_t)db->counted_notes);
     if (s != HXQ_OK) {
         db->end = old;
         return s;
     }
+    db->notes_on = notes;
     s = scan_span(db, old, 1, &at);
+    db->notes_on = 0;
     if (s != HXQ_OK)
         db->failed = 1; /* a read failed half-way: the index is part done */
     *changed = 1;
@@ -1869,6 +1983,8 @@ static void drop_index(hxq_db *db, hxq_index *ix)
 static void take_index(hxq_db *db, hxq_index *nix, uint64_t end, uint64_t ckpt,
                        uint64_t ckpt_size)
 {
+    notes_drop(db); /* records moved */
+    db->sec_len = 0;
     db->ckpt = ckpt;
     db->ckpt_size = ckpt_size;
     db->ckpt_end = end;
@@ -2017,6 +2133,75 @@ hxq_status hxq__db_attach(hxq_db *db, int delta)
         db->docs--;
     }
     return HXQ_OK;
+}
+
+void hxq__db_set_section(hxq_db *db, hxq__section_fn fn, void *ctx)
+{
+    db->section = fn;
+    db->section_ctx = ctx;
+}
+
+void hxq__db_unset_section(hxq_db *db, void *ctx)
+{
+    if (db->section_ctx == ctx) {
+        db->section = NULL;
+        db->section_ctx = NULL;
+    }
+}
+
+int hxq__db_notes(hxq_db *db, const hxq__note **notes, size_t *n)
+{
+    *notes = db->notes;
+    *n = db->nnotes;
+    return db->notes_ok;
+}
+
+void hxq__db_notes_drop(hxq_db *db)
+{
+    notes_drop(db);
+}
+
+int hxq__db_section(const hxq_db *db, uint64_t *off, uint32_t *len)
+{
+    *off = db->sec_off;
+    *len = db->sec_len;
+    return db->sec_len != 0;
+}
+
+hxq_status hxq__db_read_bytes(hxq_db *db, uint64_t off, void *buf, size_t n)
+{
+    if (db->failed)
+        return HXQ_E_IO;
+    if (off > db->end || n > db->end - off)
+        return HXQ_E_CORRUPT;
+    return st_read(db, off, buf, n);
+}
+
+hxq_status hxq__db_record_key(hxq_db *db, uint64_t off, int *op, uint8_t *key,
+                              uint32_t *klen)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    uint32_t crc;
+    hxq_status s;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (off < HXQ_HEADER_SIZE || off >= db->end)
+        return HXQ_E_CORRUPT;
+    s = read_header(db, off, hdr, &r);
+    if (s != HXQ_OK)
+        return s;
+    if (r.op != HXQ_OP_PUT && r.op != HXQ_OP_DELETE)
+        return HXQ_E_CORRUPT;
+    crc = hxq__crc32c(0, hdr, 16);
+    s = crc_span(db, off + HXQ_RECORD_HEADER_SIZE, r.klen, key, &crc);
+    if (s == HXQ_OK)
+        s = crc_span(db, off + HXQ_RECORD_HEADER_SIZE + r.klen, r.vlen, NULL, &crc);
+    if (s == HXQ_OK && crc != r.crc)
+        s = HXQ_E_CORRUPT;
+    *op = r.op;
+    *klen = r.klen;
+    return s;
 }
 
 uint32_t hxq__db_attached(const hxq_db *db)

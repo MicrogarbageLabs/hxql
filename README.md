@@ -6,21 +6,29 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** Phases 1 and 2 are complete: open (with a checked rebuild of
-the log), put, get, get_alloc, delete, exists, count, iteration, sync,
-stats, compaction and close, on the RAM or file storage adapters (POSIX
-and Win32) or your own; sync markers, crash recovery, and file locking.
-Phase 4 is done too: transactions (format 3.0), on keys and on
-documents. Phase 5 is done too: shared readers beside a writer, for keys
-and documents (`hxq_refresh`, `hxq_docs_refresh`). Phase 6 has begun:
-checkpoints (format 4.0), so an open reads the last one and what follows
-it, not the whole log. Phase 3 (documents and queries, optional, `include/hxq_doc.h`)
-is done too: documents in named collections, CBOR or JSON in, canonical
-CBOR or JSON out, number ids; queries (comparisons, `in`, `exists`, and /
-or / not, parameters, order by, limit, offset) built in C or written in a
-small query language ([docs/QUERY.md](docs/QUERY.md)); and secondary
-indexes, which queries use on their own. The tests fail every allocation in turn, simulate thousands
-of power cuts, and run on Linux and (cross-compiled) under wine. The plan
+**Status:** all six planned phases are done.
+
+1. **The store:** open, put, get, get_alloc, delete, exists, count,
+   iteration, sync, stats and close, on the RAM or file storage adapters
+   (POSIX and Win32) or your own.
+2. **Durability:** sync markers, crash recovery, file locking and
+   compaction.
+3. **Documents and queries** (optional, `include/hxq_doc.h`): documents in
+   named collections, CBOR or JSON in, canonical CBOR or JSON out, and
+   number ids. Queries cover comparisons, `in`, `exists`, and / or / not,
+   parameters, order by, limit and offset, built in C or written in a small
+   query language ([docs/QUERY.md](docs/QUERY.md)). Secondary indexes are
+   used by queries on their own.
+4. **Transactions** (format 3.0), on keys and on documents.
+5. **Shared readers** beside a writer, for keys and documents
+   (`hxq_refresh`, `hxq_docs_refresh`).
+6. **Checkpoints** (format 4.0): an open reads the last one and what
+   follows it, not the whole log. They carry the documents layer's
+   collections, and a shared reader's `hxq_docs_refresh` follows the
+   writer record by record.
+
+The tests fail every allocation in turn, simulate thousands of power cuts,
+and run on Linux and (cross-compiled) under wine. The plan
 and API are in [docs/PLAN.md](docs/PLAN.md); the on-disk format is
 specified in [docs/FORMAT.md](docs/FORMAT.md).
 

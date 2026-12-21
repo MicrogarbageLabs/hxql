@@ -477,6 +477,62 @@ void hxq__docs_ix_apply(hxq_docs *d, hxq__collection *c, const uint8_t *key,
     }
 }
 
+/* Read the document record at off into b (its value). */
+static hxq_status read_doc(hxq_docs *d, uint64_t off, hxq_buf *b)
+{
+    uint32_t kl, vl = 0;
+    hxq_status s;
+    b->n = 0;
+    s = hxq__db_read_at(d->db, off, NULL, &kl, b->p, (uint32_t)b->cap, &vl);
+    if (s == HXQ_E_TOO_LARGE) {
+        if (hxq__buf_reserve(b, vl) != 0) {
+            b->nomem = 0;
+            return HXQ_E_NOMEM;
+        }
+        s = hxq__db_read_at(d->db, off, NULL, &kl, b->p, vl, &vl);
+    }
+    if (s == HXQ_OK)
+        b->n = vl;
+    return s;
+}
+
+hxq_status hxq__docs_ix_move(hxq_docs *d, hxq__collection *c, uint64_t old_off,
+                             uint64_t new_off)
+{
+    uint32_t i;
+    int any = 0;
+    hxq_status s;
+    for (i = 0; i < c->nix; i++)
+        if (c->ix[i].ix)
+            any = 1;
+    if (!any)
+        return HXQ_OK;
+    if (old_off != HXQ_NOTE_NONE && (s = read_doc(d, old_off, &d->old)) != HXQ_OK)
+        return s;
+    if (new_off != HXQ_NOTE_NONE && (s = read_doc(d, new_off, &d->buf)) != HXQ_OK)
+        return s;
+    for (i = 0; i < c->nix; i++) {
+        hxq__cindex *x = &c->ix[i];
+        uint8_t ok[HXQ_IKEY], nk[HXQ_IKEY];
+        if (!x->ix)
+            continue;
+        if (old_off != HXQ_NOTE_NONE) {
+            if (hxq__ikey_doc(d->old.p, d->old.n, x->path, ok) != HXQ_OK)
+                return HXQ_E_CORRUPT;
+            dix_remove(x->ix, ok, old_off);
+        }
+        if (new_off != HXQ_NOTE_NONE) {
+            if (hxq__ikey_doc(d->buf.p, d->buf.n, x->path, nk) != HXQ_OK)
+                return HXQ_E_CORRUPT;
+            s = dix_reserve(d->mem, x->ix);
+            if (s != HXQ_OK)
+                return s;
+            dix_insert(x->ix, nk, new_off);
+        }
+    }
+    return HXQ_OK;
+}
+
 int hxq__path_eq(const hxq_path *a, const hxq_path *b)
 {
     uint32_t i;

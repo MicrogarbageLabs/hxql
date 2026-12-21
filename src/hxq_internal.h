@@ -288,6 +288,19 @@ hxq_status hxq__file_reopen_if_replaced(const hxq_storage *st, hxq_storage *out,
 
 /* ---- the store, for the documents layer (hxq_db.c) ---------------------- */
 
+/* A record with a key that starts 00, applied after the checkpoint an open
+ * loaded, or by a refresh: where it is, and where the key's record was
+ * before it (HXQ_NOTE_NONE: the key was absent). */
+typedef struct hxq__note
+{
+    uint64_t rec, old;
+} hxq__note;
+#define HXQ_NOTE_NONE UINT64_MAX
+
+/* The documents layer's section for a checkpoint: its bytes, valid until
+ * the next call; anything but HXQ_OK writes the checkpoint without one. */
+typedef hxq_status (*hxq__section_fn)(void *ctx, const uint8_t **bytes, size_t *len);
+
 /* hxq_put / hxq_delete without the reserved-key check: keys starting with
  * byte 00 are the documents layer's. */
 hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
@@ -305,6 +318,26 @@ hxq_mem *hxq__db_mem(hxq_db *db);
 /* How many docs handles are attached. */
 uint32_t hxq__db_attached(const hxq_db *db);
 
+/* The section function (NULL: none); a checkpoint carries a section only
+ * while exactly one docs handle is attached. */
+void hxq__db_set_section(hxq_db *db, hxq__section_fn fn, void *ctx);
+/* Clear it, if ctx is the one set. */
+void hxq__db_unset_section(hxq_db *db, void *ctx);
+
+/* The notes so far; 1 if they are complete and still true of the store
+ * (no write of a 00 key, no compaction, no refresh without notes since). */
+int hxq__db_notes(hxq_db *db, const hxq__note **notes, size_t *n);
+void hxq__db_notes_drop(hxq_db *db);
+
+/* The section of the checkpoint the open loaded: 1 if there is one. */
+int hxq__db_section(const hxq_db *db, uint64_t *off, uint32_t *len);
+hxq_status hxq__db_read_bytes(hxq_db *db, uint64_t off, void *buf, size_t n);
+
+/* The PUT or DELETE record at off, CRC-checked: its op, its key into key
+ * (max_key bytes), *klen. */
+hxq_status hxq__db_record_key(hxq_db *db, uint64_t off, int *op, uint8_t *key,
+                              uint32_t *klen);
+
 /* A transaction of the documents layer: begun while a docs handle is
  * attached, and ended only through these (hxq_commit and hxq_rollback
  * are HXQ_E_BUSY for it, as they are for the layer on a plain one). */
@@ -314,7 +347,7 @@ hxq_status hxq__rollback_raw(hxq_db *db);
 
 /* hxq_refresh without the attached-docs check; *changed: it moved on (or
  * to a compacted file). */
-hxq_status hxq__refresh_raw(hxq_db *db, int *changed);
+hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes);
 void hxq__db_limits(const hxq_db *db, uint32_t *max_key, uint32_t *max_value);
 
 /* Where key's live record starts (HXQ_NOT_FOUND if it has none). */

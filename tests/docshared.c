@@ -245,6 +245,7 @@ static uint32_t rnd(void)
 
 static void random_run(uint32_t seed, int *refreshes, int *compactions)
 {
+    (void)compactions; /* none on Windows */
     static char at_sync[1 << 15];
     static const char *const colls[3] = { "c", "d", "e" };
     static const char *const paths[2] = { "n", "s" };
@@ -430,7 +431,7 @@ HXTEST(allocation_failures, .timeout_ms = 300000)
                          once ? "once" : "from there on", fail);
         }
     hxtests_note("%d runs left the docs handle stale", stale_runs);
-    HXCHECK(stale_runs > 10);
+    HXCHECK(stale_runs > 3); /* fewer since refreshes follow notes */
 }
 
 HXTESTS_MAIN()

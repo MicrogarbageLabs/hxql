@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is under way: milestone 21 is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -423,5 +423,23 @@ Decided (2026-12-20): Phase 6 makes opening **cost what was written since the la
     * the crash simulator's document trials;
     * nomem.
 
+    Done. Changes and findings:
+    * **The section** is a CBOR array of `[name, count, next id, has metadata, [index paths]]` (FORMAT.md). It is written only while exactly one docs handle is attached to the writer. A section that cannot be built fails an explicit checkpoint or a compaction with `HXQ_E_NOMEM`; a checkpoint that comes due at a sync is then written plainly.
+    * **The store's notes** are, for each record with a key starting `00`, where it is and where the key's record was before it. They are kept from an open that loaded a checkpoint until the first docs open takes them. Any write of such a key, a compaction, or a refresh without notes makes them untrue, and drops them.
+    * **A refresh** counts the notes it will need while checking and reserves room for them, as for the index, so applying cannot fail for them. If the notes cannot be followed (memory), the layer falls back to milestone 20's rebuild.
+    * **Number ids** from a checkpoint never go back: a docs open keeps the section's next id. Reading every key still gives one past the largest present (FORMAT.md says "never less").
+    * **Index upkeep**: `hxq__docs_ix_move` keeps built indexes up to date from a record's old and new offsets.
+
+    Tests: `tests/docckpt.c` covers:
+    * eight random runs, 108 docs opens, 103 of them from a checkpoint's collections, each equal to a full read (with number ids at least as high);
+    * a section only from one docs handle;
+    * number ids that never go back;
+    * a plain refresh before a docs open;
+    * six random runs of a shared reader: 2311 refreshes equal to the writer at its last sync and to a reader learning everything, many of those that moved it on keeping their built indexes (none would without the notes);
+    * allocation failures in a refresh (with the fallback) and in a docs open from a checkpoint.
+
+    Elsewhere: `tests/crash.c`'s document trials write checkpoints, and 1124 of the docs opens after a crash start from one's collections.
+
 Not in this phase: a checkpoint of the secondary indexes themselves (they are still built when first wanted), and checkpoints split over several records.
 
+Phase 6 is complete.

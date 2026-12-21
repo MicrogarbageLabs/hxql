@@ -479,7 +479,7 @@ typedef struct
 
 static doc_write dw[DOC_MAXW];
 static char dallowed[DOC_MAXW + 1]; /* prefixes that end outside a transaction */
-static int dtxn_commits, dtxn_rollbacks, dtxn_open;
+static int dtxn_commits, dtxn_rollbacks, dtxn_open, doc_checkpoints, doc_from_ckpt;
 static const char *const dcoll[2] = { "c", "cc" };
 
 /* The state after the first n writes: json[coll][id], "" if absent. */
@@ -618,6 +618,9 @@ static void doc_trial(uint32_t seed)
     st = storage_of(&live_m);
     hxq_options_init(&o);
     o.storage = &st;
+    if (rnd() % 2)
+        o.checkpoint_bytes = 1; /* a checkpoint, with the collections, at
+                                   nearly every sync */
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
@@ -659,7 +662,12 @@ static void doc_trial(uint32_t seed)
             continue;
         }
         if (r < 2) {
-            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            if (rnd() % 3 == 0) {
+                HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+                doc_checkpoints++;
+            } else {
+                HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            }
             synced = nw;
             continue;
         }
@@ -701,6 +709,11 @@ static void doc_trial(uint32_t seed)
     o.storage = &st;
     o.flags = rnd() % 2 ? HXQ_OPEN_READONLY : 0;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    {
+        uint64_t so;
+        uint32_t sl;
+        doc_from_ckpt += hxq__db_section(db, &so, &sl);
+    }
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
     for (j = nw; j >= synced; j--) {
         if (!dallowed[j])
@@ -737,6 +750,9 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
     hxtests_note("document transactions: %d committed, %d rolled back, %d open at the crash",
                  dtxn_commits, dtxn_rollbacks, dtxn_open);
     HXCHECK(dtxn_commits > 200 && dtxn_rollbacks > 100 && dtxn_open > 100);
+    hxtests_note("%d checkpoints; %d docs opens after a crash from one's collections",
+                 doc_checkpoints, doc_from_ckpt);
+    HXCHECK(doc_from_ckpt > 300);
     free(live_m.data);
     free(crashed_m.data);
 }
