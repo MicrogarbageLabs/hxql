@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** eleven phases are done, and the twelfth (value compression) has begun.
+**Status:** twelve phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -46,7 +46,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     ([examples/kv_compact_steps.c](examples/kv_compact_steps.c)).
 12. **Value compression** (format 5.0): with `compress_min` set, values at
     least that long are stored compressed (a small LZ codec of hxql's own)
-    when that saves space, and every read gives them back as they were.
+    when that saves space, and every read gives them back as they were; a
+    compaction converts a database either way
+    ([examples/kv_compressed.c](examples/kv_compressed.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -125,7 +127,11 @@ one.
   iterators, the feed, replicas, documents). A database that compresses is
   format 5.0, which hxql versions before it cannot read, so a new database
   becomes 5.0 only when created with it; a 4.x one stays 4.x, written
-  plainly. `hxq_stats` gives `compress_in` and `compress_out`.
+  plainly, until a compaction with it converts it (and a compaction
+  without it turns a 5.0 database back into a plain 4.1 one). It works
+  within a value, so it pays on values that repeat themselves: a batch of
+  log lines, JSON with its field names. `hxq_stats` gives `compress_in`
+  and `compress_out`.
 * **Compaction can be spread out.** `hxq_compact_begin`, then
   `hxq_compact_step(db, budget, &done)` as often as suits you: each step
   reads at most `budget` bytes of the log, the database is used as usual
@@ -238,6 +244,7 @@ hxql my.db dump > keys.jsonl         # JSON lines; base64 for non-UTF-8 bytes
 hxql other.db load < keys.jsonl      # in one transaction
 hxql my.db backup copy.db            # a compacted copy
 hxql my.db compact 65536             # compact in steps of 64 KiB, showing progress
+hxql --compress 64 my.db compact     # convert to compressed values (5.0); info shows the saving
 hxql --shared my.db keys             # beside a running writer
 hxql my.db feed [POS]                # committed, synced changes, as JSON lines
 hxql replica.db apply < changes      # ... applied to a replica

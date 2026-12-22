@@ -676,6 +676,55 @@ HXTEST(compact_in_steps)
     HXCHECK_EQ_INT(run(NULL, "--readonly", DB("cs.db"), "compact", "100", NULL), 1);
 }
 
+/* ---- compression ----------------------------------------------------------------------- */
+
+HXTEST(compress_option)
+{
+    char v[400];
+    int i;
+    fresh("z.db");
+    memset(v, 0, sizeof v);
+    for (i = 0; i < 4; i++)
+        strcat(v, "the valve pressure is nominal; the valve temperature is nominal. ");
+    for (i = 0; i < 10; i++) {
+        char k[24];
+        sprintf(k, "log%d", i);
+        HXREQUIRE_EQ_INT(run(NULL, DB("z.db"), "put", k, v, NULL), 0);
+    }
+    HXCHECK_EQ_INT(run(NULL, DB("z.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "format 4\n") == out_buf);
+    HXCHECK(strstr(out_buf, "values ") == NULL);
+    /* compacted with --compress: 5.0, and the saving shown */
+    HXCHECK_EQ_INT(run(NULL, "--compress", "32", DB("z.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("z.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "format 5\n") == out_buf);
+    {
+        unsigned long long as_put = 0, stored = 0;
+        const char *line = strstr(out_buf, "values ");
+        HXREQUIRE(line != NULL);
+        HXREQUIRE(sscanf(line, "values %llu bytes, stored in %llu", &as_put, &stored) == 2);
+        HXCHECK_EQ_UINT(as_put, 10 * strlen(v));
+        HXCHECK(stored * 4 < as_put);
+    }
+    HXCHECK_EQ_INT(run(NULL, DB("z.db"), "get", "log3", NULL), 0);
+    HXCHECK(strncmp(out_buf, v, strlen(v)) == 0);
+    HXCHECK_EQ_INT(run(NULL, DB("z.db"), "check", NULL), 0);
+    /* compacted without it: 4.1 again */
+    HXCHECK_EQ_INT(run(NULL, DB("z.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("z.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "format 4\n") == out_buf);
+    HXCHECK_EQ_INT(run(NULL, DB("z.db"), "get", "log3", NULL), 0);
+    HXCHECK(strncmp(out_buf, v, strlen(v)) == 0);
+    /* a new database made with it is 5.0 from the start */
+    fresh("z2.db");
+    HXCHECK_EQ_INT(run(NULL, "--compress", "16", DB("z2.db"), "put", "a", v, NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("z2.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "format 5\n") == out_buf);
+    HXCHECK_EQ_INT(run(NULL, "--compress", "0", DB("z2.db"), "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--compress", "x", DB("z2.db"), "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--compress", NULL), 2);
+}
+
 /* ---- flash images -------------------------------------------------------------------- */
 
 static void sim_to_file(const flash_sim *f, const char *p)

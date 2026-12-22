@@ -598,6 +598,63 @@ HXTEST(a_header_whose_crc_fails)
     flash_free(&f);
 }
 
+/* ---- compression ------------------------------------------------------------ */
+
+/* Batches of text-like readings (a device logging a minute's lines as one
+ * value: compression works within a value), put until the bank is full
+ * (an append fails), with and without compression: a compressing database
+ * holds well over half as many again, and every one reads back. */
+static int fill_bank(uint32_t compress_min)
+{
+    flash_sim f;
+    hxq_flash ops;
+    hxq_storage st;
+    hxq_options o;
+    hxq_db *db = NULL;
+    int n = 0, i;
+    char k[16], v[1024];
+    flash_init(&f, 512, 40); /* banks of 20 blocks */
+    ops = flash_ops(&f);
+    HXREQUIRE_EQ_INT(hxq_storage_flash(&ops, NULL, &st), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.compress_min = compress_min;
+    o.checkpoint_bytes = HXQ_CHECKPOINT_NEVER;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    for (;;) {
+        int vl = 0, line;
+        hxq_status s;
+        sprintf(k, "r%04d", n);
+        for (line = 0; line < 6; line++)
+            vl += sprintf(v + vl, "station %d: temperature 21.%d C, humidity 4%d %%, pressure "
+                                  "101.%d kPa, wind 3.%d m/s; all sensors nominal\n",
+                          n % 7, (n + line) % 10, line, (n * 3 + line) % 10, line % 10);
+        s = hxq_put(db, k, (uint32_t)strlen(k), v, (uint32_t)vl);
+        if (s == HXQ_E_IO)
+            break; /* the bank is full */
+        HXREQUIRE_EQ_INT(s, HXQ_OK);
+        n++;
+        HXREQUIRE(n < 100000);
+    }
+    for (i = 0; i < n; i++) { /* every one reads back */
+        char got[1024];
+        uint32_t gl = 0;
+        sprintf(k, "r%04d", i);
+        HXREQUIRE_EQ_INT(hxq_get(db, k, (uint32_t)strlen(k), got, sizeof got, &gl), HXQ_OK);
+    }
+    hxq_close(db);
+    HXCHECK_EQ_INT(f.violations, 0);
+    flash_free(&f);
+    return n;
+}
+
+HXTEST(a_bank_holds_more_compressed)
+{
+    int plain = fill_bank(0), packed = fill_bank(32);
+    hxtests_note("a bank of 20 blocks holds %d batches plain, %d compressed", plain, packed);
+    HXCHECK(packed * 2 > plain * 3);
+}
+
 /* ---- two banks and compaction --------------------------------------------- */
 
 static void churn(hxq_db *db, int rounds)

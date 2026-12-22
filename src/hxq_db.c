@@ -2493,7 +2493,9 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
     c->how = how;
     s = new_index(db, &c->dst, &c->nix);
     if (s == HXQ_OK) {
-        c->major = db->major >= HXQ_FORMAT_COMPRESSED ? HXQ_FORMAT_COMPRESSED : HXQ_FORMAT_MAJOR;
+        /* compress_min: 5.0, every value from it on compressed where that
+         * pays; else 4.1, every value plain (readable by 4.x hxql again) */
+        c->major = db->opt.compress_min ? HXQ_FORMAT_COMPRESSED : HXQ_FORMAT_MAJOR;
         hxq__header_encode_epoch(hdr, c->major, db->epoch + 1); /* a new epoch */
         s = dst_append(&c->dst, hdr, sizeof hdr, &c->at);
         if (s != HXQ_OK)
@@ -2507,6 +2509,64 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
     c->mark = db->end;
     c->pos = HXQ_HEADER_SIZE;
     return HXQ_OK;
+}
+
+/*
+ * The live PUT at `off` written to the copy as a new record of the copy's
+ * kind: decompressed, for a copy that does not compress; compressed, for
+ * one that does, a plain value from compress_min on that saves a
+ * sixteenth (else plain). The value is read whole (its CRC checked, a
+ * compressed one decoded); memory is taken before anything is appended,
+ * so HXQ_E_NOMEM appends nothing. *svlen: the new record's vlen.
+ */
+static hxq_status cp_rewrite(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                             const hxq_record *r, int squeeze, uint32_t *svlen)
+{
+    compaction *c = &db->cp;
+    uint8_t h2[HXQ_RECORD_HEADER_SIZE], *plain, *packed = NULL, flags = 0;
+    size_t pcap = 0, packed_cap = 0;
+    const uint8_t *val;
+    uint32_t len = 0, vl;
+    hxq_status s = value_len(db, off, r, &len);
+    if (s != HXQ_OK)
+        return s;
+    pcap = len ? len : 1;
+    plain = (uint8_t *)hxq__alloc(&db->mem, pcap);
+    if (!plain)
+        return HXQ_E_NOMEM;
+    val = plain;
+    vl = len;
+    if (squeeze) {
+        size_t limit = (size_t)len - len / 16 - 4;
+        packed_cap = limit + 4;
+        packed = (uint8_t *)hxq__alloc(&db->mem, packed_cap);
+        if (!packed) {
+            hxq__free(&db->mem, plain, pcap);
+            return HXQ_E_NOMEM;
+        }
+    }
+    s = read_value(db, off, hdr, r, plain);
+    if (s == HXQ_OK && squeeze) {
+        size_t got = 0;
+        if (hxq__lz_encode(db->lz, plain, len, packed + 4, packed_cap - 4, &got) == 0) {
+            hxq__put_u32(packed, len);
+            val = packed;
+            vl = (uint32_t)(got + 4);
+            flags = HXQ_REC_COMPRESSED;
+        }
+    }
+    if (s == HXQ_OK)
+        s = hxq__record_encode_flags(h2, HXQ_OP_PUT, flags, 0, db->keybuf, r->klen, val, vl);
+    if (s == HXQ_OK)
+        s = dst_append(&c->dst, h2, sizeof h2, &c->at);
+    if (s == HXQ_OK)
+        s = dst_append(&c->dst, db->keybuf, r->klen, &c->at);
+    if (s == HXQ_OK && vl)
+        s = dst_append(&c->dst, val, vl, &c->at);
+    hxq__free(&db->mem, plain, pcap);
+    hxq__free(&db->mem, packed, packed_cap);
+    *svlen = vl;
+    return s;
 }
 
 /*
@@ -2539,14 +2599,23 @@ static hxq_status cp_record(hxq_db *db, uint64_t *size)
     if (s != HXQ_OK && s != HXQ_NOT_FOUND)
         return s;
     if (r.op == HXQ_OP_PUT) {
+        /* a record of another kind than the copy's is rewritten: a copy
+         * that compresses squeezes plain values, one that does not
+         * decompresses */
+        int squeeze = c->major >= HXQ_FORMAT_COMPRESSED && db->lz &&
+                      !(r.flags & HXQ_REC_COMPRESSED) && r.vlen >= db->opt.compress_min &&
+                      r.vlen >= 16;
+        int unsqueeze = c->major < HXQ_FORMAT_COMPRESSED && (r.flags & HXQ_REC_COMPRESSED);
+        uint32_t sv = r.vlen;
         if (s == HXQ_NOT_FOUND || live != off)
             return HXQ_OK; /* deleted, or overwritten later */
         s = hxq__index_reserve(c->nix, hxq__index_count(c->nix) + 1);
-        if (s == HXQ_OK && (s = copy_record(db, off, hdr, &r, &c->dst, &c->at)) != HXQ_OK)
-            return s == HXQ_E_NOMEM && cp_cut(db, rec) != HXQ_OK ? HXQ_E_IO : s;
         if (s == HXQ_OK)
-            s = hxq__index_put(c->nix, db->keybuf, r.klen, rec, r.vlen);
-        return s;
+            s = squeeze || unsqueeze ? cp_rewrite(db, off, hdr, &r, squeeze, &sv)
+                                     : copy_record(db, off, hdr, &r, &c->dst, &c->at);
+        if (s != HXQ_OK)
+            return s == HXQ_E_NOMEM && cp_cut(db, rec) != HXQ_OK ? HXQ_E_IO : s;
+        return hxq__index_put(c->nix, db->keybuf, r.klen, rec, sv);
     }
     /* a DELETE written since the compaction began */
     if (s == HXQ_OK)

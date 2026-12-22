@@ -56,7 +56,8 @@
 #endif
 
 #define USAGE                                                                          \
-    "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] DATABASE COMMAND [ARGS]\n" \
+    "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
+    "            DATABASE COMMAND [ARGS]\n"                                               \
     "commands:\n"                                                                      \
     "  info                  format, keys, sizes, checkpoint\n"                       \
     "  check                 read and check every record and value\n"                 \
@@ -76,7 +77,9 @@
     USAGE_DOCS                                                                         \
     "keys and values: text, or x:HEX\n"                                                \
     "--flash BLOCK: DATABASE is a raw flash image of BLOCK-byte erase blocks\n"   \
-    "--reverse: keys, range and dump go backwards\n"
+    "--reverse: keys, range and dump go backwards\n"                                 \
+    "--compress MIN: store values from MIN bytes on compressed (format 5.0: a new\n"   \
+    "  database is created so, and compact converts one, or back without it)\n"
 
 typedef struct image
 {
@@ -89,6 +92,7 @@ typedef struct cli
     FILE *in, *out, *err;
     const char *path, *cmd;
     int readonly, shared, reverse;
+    uint32_t compress_min; /* --compress MIN */
     hxq_db *db;
     image img;      /* --flash: the image (img.block 0: none) */
     hxq_storage st; /* --flash: a copy of the flash storage the handle uses */
@@ -607,6 +611,7 @@ static int open_db(cli *c, uint32_t flags)
         o.flags = HXQ_OPEN_SHARED;
     else if (c->readonly)
         o.flags = HXQ_OPEN_READONLY | (flags & HXQ_OPEN_CHECK_ALL);
+    o.compress_min = c->compress_min;
     if (!c->img.block)
         s = hxq_open(c->path, &o, &c->db);
     else {
@@ -726,6 +731,24 @@ static int cmd_info(cli *c)
     else
         fprintf(c->out, "checkpoint none\n");
     fprintf(c->out, "recovered bytes %llu\n", (unsigned long long)st.recovered_bytes);
+    if (st.format_major >= 5) { /* values as put, and what they take */
+        hxq_iter *it = NULL;
+        const void *k;
+        uint32_t kl, vl;
+        unsigned long long as_put = 0, keys_and_headers = 0;
+        s = hxq_iter_open(c->db, &it);
+        if (s != HXQ_OK)
+            return fail(c, "info", s);
+        while ((s = hxq_iter_next(it, &k, &kl, &vl)) == HXQ_OK) {
+            as_put += vl;
+            keys_and_headers += 20 + (unsigned long long)kl;
+        }
+        hxq_iter_close(it);
+        if (s != HXQ_NOT_FOUND)
+            return fail(c, "info", s);
+        fprintf(c->out, "values %llu bytes, stored in %llu\n", as_put,
+                (unsigned long long)(st.live_bytes - 32 - keys_and_headers));
+    }
     if (c->img.block) {
         uint32_t bank, gen;
         s = hxq_storage_flash_bank(&c->st, &bank, &gen);
@@ -1813,6 +1836,14 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
             c.readonly = 1;
         else if (strcmp(argv[i], "--reverse") == 0)
             c.reverse = 1;
+        else if (strcmp(argv[i], "--compress") == 0) {
+            uint64_t n;
+            if (i + 1 >= argc || parse_number(argv[i + 1], &n) != 0 || n == 0 ||
+                n > 0xFFFFFFFFu)
+                return usage(&c, "--compress takes the length from which values are compressed");
+            c.compress_min = (uint32_t)n;
+            i++;
+        }
         else if (strcmp(argv[i], "--shared") == 0)
             c.shared = 1;
         else if (strcmp(argv[i], "--flash") == 0) {

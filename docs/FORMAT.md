@@ -549,7 +549,10 @@ up to date by the writes after that.
 Compaction (`hxq_compact`, or the same in steps, `hxq_compact_step`)
 is not a format operation either: it writes a
 new 4.1 stream, its epoch one higher, with the live records in their old
-order, all with transaction id 0; then, for one done in steps, the writes
+order, all with transaction id 0 (and, when the writer is asked to
+compress values, each written as 5.0 would: compressed where that pays;
+when it is not, decompressed, and the copy 4.1 again); then, for one done
+in steps, the writes
 made while it ran (each newest value, and a DELETE for a key the copy holds
 that was deleted meanwhile); then a checkpoint of them and a sync marker
 naming it, and replaces the old stream with it. A file database does

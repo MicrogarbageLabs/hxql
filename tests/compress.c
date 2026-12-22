@@ -310,8 +310,6 @@ HXTEST(formats_stay_what_they_are)
     churn(db, m, 60);
     HXCHECK_EQ_UINT(stats(db).format_major, 4);
     HXCHECK_EQ_UINT(stats(db).compress_in, 0);
-    HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
-    HXCHECK_EQ_UINT(stats(db).format_major, 4); /* (milestone 34 upgrades) */
     matches(db, m);
     hxq_close(db);
 
@@ -375,6 +373,142 @@ HXTEST(when_values_are_compressed)
     HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
     HXCHECK_EQ_UINT(stats(db).checkpoint_at, stats(db).live_bytes);
     hxq_close(db);
+}
+
+/*
+ * Compaction converts: with compression on, a 4.1 database becomes 5.0 and
+ * its values are compressed; with it off, a 5.0 one goes back to 4.1 with
+ * every value plain (a full-check open of a 4.x file refuses any record
+ * flag, so it shows none is left). Whole, and in steps with writes between.
+ */
+static void convert(int stepped)
+{
+    model *m = &m_;
+    hxq_db *db = NULL;
+    hxq_options o;
+    char p[1100];
+    uint64_t plain_live, packed_live;
+    memset(m, 0, sizeof *m);
+    rng = stepped ? 13 : 17;
+    snprintf(p, sizeof p, "%s", test_path("convert.db"));
+    remove(p);
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE;
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    churn(db, m, 80);
+    HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
+    plain_live = stats(db).live_bytes;
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+#define COMPACT(db)                                                                      \
+    do {                                                                                 \
+        if (!stepped) {                                                                  \
+            HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);                                   \
+        } else {                                                                         \
+            int done_ = 0;                                                               \
+            HXREQUIRE_EQ_INT(hxq_compact_begin(db), HXQ_OK);                             \
+            while (!done_) {                                                             \
+                churn(db, m, 1);                                                         \
+                HXREQUIRE_EQ_INT(hxq_compact_step(db, 2000, &done_), HXQ_OK);            \
+            }                                                                            \
+        }                                                                                \
+    } while (0)
+    o.flags = 0;
+    o.compress_min = 32; /* up to 5.0 */
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    HXCHECK_EQ_UINT(stats(db).format_major, 4);
+    COMPACT(db);
+    HXCHECK_EQ_UINT(stats(db).format_major, 5);
+    matches(db, m);
+    packed_live = stats(db).live_bytes;
+    if (!stepped) /* (the same values, compressed) */
+        HXCHECK(packed_live * 3 < plain_live * 2);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    HXCHECK_EQ_UINT(stats(db).format_major, 5);
+    matches(db, m);
+    churn(db, m, 30); /* compressed as they come now */
+    HXCHECK(stats(db).compress_in > 0);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+
+    o.compress_min = 0; /* and back to 4.1 */
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    COMPACT(db);
+    HXCHECK_EQ_UINT(stats(db).format_major, 4);
+    matches(db, m);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    o.flags = HXQ_OPEN_READONLY | HXQ_OPEN_CHECK_ALL; /* no record flag left */
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    HXCHECK_EQ_UINT(stats(db).format_major, 4);
+    matches(db, m);
+    hxq_close(db);
+#undef COMPACT
+}
+
+/* A converting compaction compresses what a put would: from compress_min
+ * on, and only what saves a sixteenth. Values below it, and noise, are
+ * left as they were: the live data does not grow. */
+HXTEST(compaction_compresses_what_pays)
+{
+    hxq_db *db = NULL;
+    hxq_options o;
+    char p[1100];
+    static uint8_t v[1000];
+    uint64_t before, after;
+    int i;
+    uint32_t j;
+    snprintf(p, sizeof p, "%s", test_path("pays.db"));
+    remove(p);
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE;
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    memset(v, 's', 500);
+    HXREQUIRE_EQ_INT(hxq_put(db, "short", 5, v, 500), HXQ_OK); /* below compress_min */
+    for (i = 0; i < 5; i++) { /* noise: saves nothing */
+        char k[16];
+        for (j = 0; j < sizeof v; j++)
+            v[j] = (uint8_t)rnd();
+        sprintf(k, "n%d", i);
+        HXREQUIRE_EQ_INT(hxq_put(db, k, 2, v, sizeof v), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
+    before = stats(db).live_bytes;
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    o.flags = 0;
+    o.compress_min = 600;
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
+    HXCHECK_EQ_UINT(stats(db).format_major, 5);
+    after = stats(db).live_bytes;
+    HXCHECK_EQ_UINT(after, before); /* nothing was worth it */
+    memset(v, 'r', sizeof v);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    o.compress_min = 0; /* one that pays, written plainly, then converted */
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put(db, "pays", 4, v, sizeof v), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    o.compress_min = 600;
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
+    HXCHECK(stats(db).live_bytes < before + 20 + 4 + 100); /* "pays" took little */
+    {
+        static uint8_t back[1000];
+        uint32_t n = 0;
+        HXREQUIRE_EQ_INT(hxq_get(db, "pays", 4, back, sizeof back, &n), HXQ_OK);
+        HXCHECK(n == sizeof v && memcmp(back, v, n) == 0);
+        HXREQUIRE_EQ_INT(hxq_get(db, "short", 5, back, sizeof back, &n), HXQ_OK);
+        HXCHECK_EQ_UINT(n, 500);
+    }
+    hxq_close(db);
+}
+
+HXTEST(compaction_converts)
+{
+    convert(0);
+}
+
+HXTEST(compaction_in_steps_converts)
+{
+    convert(1);
 }
 
 /* A compressed value's length is past a handle's max_value_len: too large
@@ -561,6 +695,27 @@ HXTEST(every_allocation_failing, .timeout_ms = 120000)
                 m->live[kk] = 1;
                 m->len[kk] = n;
                 memcpy(m->val[kk], v, n);
+            }
+            { /* a compaction that rewrites (compress_min raised: values
+               * stored plain are tried again), whole, then in steps */
+                hxq_status cs = hxq_compact(db);
+                int done = 0, tries = 0;
+                if (cs == HXQ_E_NOMEM)
+                    nomems++;
+                else
+                    HXREQUIRE_EQ_INT(cs, HXQ_OK);
+                cs = hxq_compact_begin(db);
+                while (cs == HXQ_OK && !done) {
+                    cs = hxq_compact_step(db, 1500, &done);
+                    if (cs == HXQ_E_NOMEM && ++tries < 4)
+                        cs = HXQ_OK; /* the next step goes on */
+                }
+                if (cs == HXQ_E_NOMEM)
+                    nomems++;
+                else
+                    HXREQUIRE_EQ_INT(cs, HXQ_OK);
+                if (!done)
+                    hxq_compact_abort(db); /* (none, if begin failed) */
             }
             c.paused = 1;
             matches(db, m);

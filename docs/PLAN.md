@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is planned. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1079,5 +1079,24 @@ Decided (2026-12-21): Phase 12 is **value compression**: values stored compresse
     * **The tool**: a `--compress MIN` option, and `info` showing the space compression saves.
     * **Flash**: a bank holds more (a test of how much more, on text-like data).
     * **README and an example.**
+
+    Done. Changes and findings:
+    * **Compaction picks the copy's format from `compress_min`**: set, 5.0; not set, 4.1. A record of the other kind is rewritten (`cp_rewrite`): read whole (its CRC checked, a compressed one decoded), then compressed, or written plain. Its buffers are taken before anything is appended, so running out of memory still loses nothing in a step. A compressed record copied into a compressing copy, and a plain one below `compress_min`, are copied as they are.
+    * **Compression works within a value**, which the flash test showed first: one line of a reading (140 bytes, no repeats inside it) did not compress at all, and a bank held 63 readings either way. Batches of lines (a minute's readings as one value) are what pays: a bank of 20 blocks holds 14 batches plain and 41 compressed. The README says so; a shared dictionary is outside this phase.
+    * **The tool**:
+      * `--compress MIN` is an option (before the database), since it applies to every command that writes, `compact` included;
+      * `info` on a 5.0 database adds `values N bytes, stored in M`, from the values' lengths as put against the live records.
+    * **The example**, `examples/kv_compressed.c`: an hour of pump logs, a minute per value, takes 196 KB plain and 39 KB compressed.
+
+    Tests:
+    * `tests/compress.c`:
+      * a 4.1 database compacted with compression on becomes 5.0 (its live data down by more than a third), and back to 4.1 without it, which a full-check open of the 4.x file then accepts (it refuses any record flag); whole, and in steps with writes between;
+      * the allocation sweep compacts too, whole and in steps.
+    * `tests/flash.c`: a bank filled with batches of readings, plain and compressed.
+    * `tests/tool.c`: `--compress` (converting both ways, `info`'s line, a new database made 5.0, bad arguments).
+    * `tests/compress.c` also checks that a converting compaction compresses only what a put would: nothing below `compress_min`, and no noise (the live data does not grow).
+    * The crash trials that compress already compacted with `compress_min` set, so their compactions now rewrite the values stored plain.
+
+    Mutation checks: 10 of 11 planted bugs caught, 2 of them after that test was added (a compaction compressing below `compress_min`, and one ignoring the 1/16 rule). The one that survives compresses again a value already compressed, which decodes and re-encodes to the same record.
 
 Not in this phase: compressing keys, compressing across records (a shared dictionary), other codecs, and choosing per collection.
