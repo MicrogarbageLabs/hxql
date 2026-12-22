@@ -93,7 +93,9 @@ its milestones in order, one commit each.
   side by side, each against a model of its own through writes, expiry,
   transactions and drops, reopens and compactions, by every read, count,
   iteration (ranges, prefixes, seeks, reverse) and the listing, and a
-  replica; names and keys at their limits. `tests/nomem.c` writes to one.
+  replica, and a snapshot of each held over rounds of writes; names and
+  keys at their limits. `tests/nomem.c` writes to one, and
+  `tests/crash.c` cuts the power under transactions across them.
 - `tests/expire.c` covers key expiry (format 6.0) against a model with a
   test clock moved both ways: every read path (gets, exists, plain, range,
   prefix and reverse iterators, snapshots, copies, a replica through the

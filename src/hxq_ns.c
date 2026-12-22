@@ -367,3 +367,81 @@ hxq_status hxq_ns_at(hxq_db *db, uint32_t i, char *name, uint32_t cap, uint64_t 
     hxq_iter_close(it);
     return s;
 }
+
+/* ---- snapshots of a namespace ------------------------------------------------------- */
+
+hxq_status hxq_snap_ns_get(hxq_snap *sn, hxq_ns *ns, const void *key, uint32_t klen, void *buf,
+                           uint32_t cap, uint32_t *vlen)
+{
+    uint32_t fl;
+    hxq_status s;
+    if (!sn || !ns || hxq__snap_db(sn) != ns->db)
+        return HXQ_E_INVALID;
+    s = full_key(ns, key, klen, &fl);
+    return s == HXQ_OK ? hxq_snap_get(sn, ns->buf, fl, buf, cap, vlen) : s;
+}
+
+hxq_status hxq_snap_ns_get_alloc(hxq_snap *sn, hxq_ns *ns, const void *key, uint32_t klen,
+                                 void **val, uint32_t *vlen)
+{
+    uint32_t fl;
+    hxq_status s;
+    if (val)
+        *val = NULL;
+    if (!sn || !ns || hxq__snap_db(sn) != ns->db)
+        return HXQ_E_INVALID;
+    s = full_key(ns, key, klen, &fl);
+    return s == HXQ_OK ? hxq_snap_get_alloc(sn, ns->buf, fl, val, vlen) : s;
+}
+
+hxq_status hxq_snap_ns_exists(hxq_snap *sn, hxq_ns *ns, const void *key, uint32_t klen)
+{
+    uint32_t fl;
+    hxq_status s;
+    if (!sn || !ns || hxq__snap_db(sn) != ns->db)
+        return HXQ_E_INVALID;
+    s = full_key(ns, key, klen, &fl);
+    return s == HXQ_OK ? hxq_snap_exists(sn, ns->buf, fl) : s;
+}
+
+hxq_status hxq_snap_ns_iter_open_range(hxq_snap *sn, hxq_ns *ns, const void *lo, uint32_t lolen,
+                                       const void *hi, uint32_t hilen, uint32_t flags,
+                                       hxq_iter **out)
+{
+    uint8_t *l = NULL, *h = NULL;
+    size_t ln = 0, hn = 0;
+    hxq_status s;
+    if (out)
+        *out = NULL;
+    if (!sn || !ns || !out || hxq__snap_db(sn) != ns->db || (lolen && !lo) || (hilen && !hi))
+        return HXQ_E_INVALID;
+    s = bound(ns, lo ? lo : "", lo ? lolen : 0, &l, &ln);
+    if (s == HXQ_OK)
+        s = bound(ns, hi, hilen, &h, &hn);
+    if (s == HXQ_OK)
+        s = hxq_snap_iter_open_range(sn, l, (uint32_t)ln, h, (uint32_t)hn, flags, out);
+    if (s == HXQ_OK)
+        hxq__iter_strip(*out, ns->plen);
+    hxq__free(ns->mem, l, ln);
+    hxq__free(ns->mem, h, hn);
+    return s;
+}
+
+hxq_status hxq_snap_ns_iter_open_prefix(hxq_snap *sn, hxq_ns *ns, const void *prefix,
+                                        uint32_t plen, uint32_t flags, hxq_iter **out)
+{
+    uint8_t *p = NULL;
+    size_t n = 0;
+    hxq_status s;
+    if (out)
+        *out = NULL;
+    if (!sn || !ns || !out || hxq__snap_db(sn) != ns->db || (plen && !prefix))
+        return HXQ_E_INVALID;
+    s = bound(ns, prefix ? prefix : "", prefix ? plen : 0, &p, &n);
+    if (s == HXQ_OK)
+        s = hxq_snap_iter_open_prefix(sn, p, (uint32_t)n, flags, out);
+    if (s == HXQ_OK)
+        hxq__iter_strip(*out, ns->plen);
+    hxq__free(ns->mem, p, n);
+    return s;
+}

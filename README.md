@@ -6,8 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** fifteen phases are done, and the sixteenth (namespaces) has
-begun.
+**Status:** sixteen phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -60,6 +59,10 @@ begun.
     clock the caller gives, hidden from every read from then on, and
     purged (deleted for real, so replicas and feeds see it) a step at a
     time or as writes go.
+16. **Namespaces**: keyspaces of their own in one database, with the
+    key-value API each, one transaction across them, snapshots of them and
+    the tool's `--ns`
+    ([examples/kv_namespaces.c](examples/kv_namespaces.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -144,7 +147,8 @@ one.
   a keyspace of its own, with the key-value API (`hxq_ns_put`, `_get`,
   `_delete`, `_count`, iteration in key order, `hxq_ns_drop`): one log,
   one sync and one transaction across all of them, and replicas, snapshots
-  and expiry as for any key. `hxq_ns_at` lists them.
+  and expiry as for any key (`hxq_snap_ns_get` and the rest read one in
+  a snapshot). `hxq_ns_at` lists them.
 * **Keys can expire.** Give the handle a clock (`hxq_options.clock`, in any
   units) and `hxq_put_expiring` stores a key with the time it expires
   (format 6.0). From then on every read hides it, by the clock: gets,
@@ -285,6 +289,8 @@ hxql my.db compact 65536             # compact in steps of 64 KiB, showing progr
 hxql --compress 64 my.db compact     # convert to compressed values (5.0); info shows the saving
 hxql --ttl 3600 my.db put session x  # expires in an hour (6.0: --clock compact converts one)
 hxql my.db purge                     # delete what has expired (replicas see the deletes)
+hxql --ns cfg my.db put theme dark   # a key of namespace "cfg" (get, keys, dump... too)
+hxql my.db namespaces                # the namespaces, with their counts
 hxql --shared my.db keys             # beside a running writer
 hxql my.db feed [POS]                # committed, synced changes, as JSON lines
 hxql replica.db apply < changes      # ... applied to a replica

@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is planned. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1463,5 +1463,17 @@ Iterators are the existing `hxq_iter` (`hxq_iter_next`, `_value`, `_seek`, `_clo
     * the tool: `--ns NAME` for `get`, `put`, `delete`, `keys`, `range`, `dump` and `load`, and `namespaces`, which lists them with their counts;
     * an example (`examples/kv_namespaces.c`).
     * Tests: snapshot reads against the model through writes; the tool's commands; `tests/crash.c` with writes to namespaces.
+
+    Done. Changes and findings:
+    * **Snapshot reads of a namespace** are the snapshot's own calls on the namespace's keys, built in the handle as its live calls are; the snapshot and the handle must be of the same database (`HXQ_E_INVALID` otherwise). `hxq_snap_ns_get_alloc` joined the four the plan named.
+    * **The tool** opens a handle when given `--ns`, for the seven commands that take one (any other is a usage error), and routes puts, gets, deletes, expiries, iteration and loading through it. Inside a namespace a key may start with `00`: only the database's own listing leaves those out. `namespaces` lists names (escaped as keys are) and counts.
+    * **The example** keeps settings, sessions that expire (purged after a while) and a cache that is dropped whole.
+
+    Tests:
+    * `tests/ns.c` (5): a snapshot held over rounds of writes, transactions and drops, each namespace in it checked against its moment's model by get, get_alloc, exists, a range (reverse) and a prefix; a snapshot of another database refused.
+    * `tests/crash.c`: 2,000 runs of writes to two namespaces and the default one, single and in transactions across them, with the power cut: the database comes back as a state from the last sync on, at a transaction's edge (counts included).
+    * `tests/tool.c`: `--ns` with get, put, delete, keys (forwards, backwards, a key starting `00`), range, dump and load into another database's namespace, expiry in one, `namespaces`, and the usage errors.
+
+    Mutation checks: all 10 planted bugs caught, one only after a test was added for it (the tool leaving out a namespace's keys that start with `00`).
 
 Not in this phase: a feed or a replica of one namespace alone, per-namespace limits or options, and namespaces inside the documents layer (collections are its own).

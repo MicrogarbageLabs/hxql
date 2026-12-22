@@ -715,6 +715,22 @@ hxq_status hxq_snap_copy_begin(hxq_snap *s, const hxq_storage *dst);
 hxq_status hxq_snap_copy_step(hxq_snap *s, uint64_t budget, int *done);
 hxq_status hxq_snap_copy_abort(hxq_snap *s);
 
+/*
+ * A namespace in a snapshot: as hxq_snap_get, _get_alloc, _exists and
+ * _iter_open_range / _prefix, for the namespace of ns (a handle on the
+ * snapshot's database), keys without its prefix.
+ */
+hxq_status hxq_snap_ns_get(hxq_snap *s, hxq_ns *ns, const void *key, uint32_t klen, void *buf,
+                           uint32_t cap, uint32_t *vlen);
+hxq_status hxq_snap_ns_get_alloc(hxq_snap *s, hxq_ns *ns, const void *key, uint32_t klen,
+                                 void **val, uint32_t *vlen);
+hxq_status hxq_snap_ns_exists(hxq_snap *s, hxq_ns *ns, const void *key, uint32_t klen);
+hxq_status hxq_snap_ns_iter_open_range(hxq_snap *s, hxq_ns *ns, const void *lo, uint32_t lolen,
+                                       const void *hi, uint32_t hilen, uint32_t flags,
+                                       hxq_iter **out);
+hxq_status hxq_snap_ns_iter_open_prefix(hxq_snap *s, hxq_ns *ns, const void *prefix,
+                                        uint32_t plen, uint32_t flags, hxq_iter **out);
+
 /* ---- the change feed ------------------------------------------------------------ */
 
 /*

@@ -3102,6 +3102,11 @@ hxq_status hxq__snap_iter_changed(hxq_snap *sn, const void *prefix, uint32_t ple
     return snap_prefix(sn, prefix, plen, 0, 1, out);
 }
 
+hxq_db *hxq__snap_db(const hxq_snap *sn)
+{
+    return sn->db;
+}
+
 int hxq__snap_changed(hxq_snap *sn, const void *key, uint32_t klen)
 {
     return hxq__index_find(&sn->pre, key, klen, NULL) == HXQ_OK;

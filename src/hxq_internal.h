@@ -433,6 +433,7 @@ void hxq__db_set_section(hxq_db *db, hxq__section_fn fn, void *ctx);
  * snapshot? The keys under prefix that writes have changed since, as the
  * snapshot had them (those it had), in key order. A copy whose checkpoint
  * carries fn's section. */
+hxq_db *hxq__snap_db(const hxq_snap *sn); /* its database */
 int hxq__snap_changed(hxq_snap *sn, const void *key, uint32_t klen);
 /* A plain iterator that gives expired keys too (a replica's reset deletes
  * every record). */

@@ -58,7 +58,8 @@
 
 #define USAGE                                                                          \
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
-    "            [--clock] [--now T] [--expires T | --ttl N] DATABASE COMMAND [ARGS]\n"    \
+    "            [--clock] [--now T] [--expires T | --ttl N] [--ns NAME]\n"            \
+    "            DATABASE COMMAND [ARGS]\n"                                               \
     "commands:\n"                                                                      \
     "  info                  format, keys, sizes, checkpoint\n"                       \
     "  check                 read and check every record and value\n"                 \
@@ -76,6 +77,7 @@
     "  feed [POS]            committed, synced changes since POS (EPOCH:OFFSET)\n"     \
     "  apply                 a feed from standard input, into this replica\n"         \
     "  replica-pos           where this replica's feed resumes\n"                     \
+    "  namespaces            the namespaces, with their counts\n"                     \
     USAGE_DOCS                                                                         \
     "keys and values: text, or x:HEX\n"                                                \
     "--flash BLOCK: DATABASE is a raw flash image of BLOCK-byte erase blocks\n"   \
@@ -86,7 +88,8 @@
     "  database is created so, and compact converts one; a 6.0 one has it anyway)\n" \
     "--now T: the clock says T (implies --clock)\n"                                   \
     "--expires T, --ttl N: put's key expires at T, or N seconds from now (implies\n"  \
-    "  --clock); dump writes each key's expiry, and load keeps it\n"
+    "  --clock); dump writes each key's expiry, and load keeps it\n"                  \
+    "--ns NAME: get, put, delete, keys, range, dump and load work in namespace NAME\n"
 
 typedef struct image
 {
@@ -105,6 +108,8 @@ typedef struct cli
     uint64_t now;
     int expiry;            /* --expires (1) or --ttl (2): put's expiry */
     uint64_t exp_arg;
+    const char *ns;        /* --ns NAME */
+    hxq_ns *nsh;           /* its handle */
     hxq_db *db;
     image img;      /* --flash: the image (img.block 0: none) */
     hxq_storage st; /* --flash: a copy of the flash storage the handle uses */
@@ -849,6 +854,30 @@ static int cmd_info(cli *c)
 #endif
 }
 
+/* The key-value calls, in the namespace of --ns or the database's own. */
+static hxq_status t_put(cli *c, const void *k, uint32_t kl, const void *v, uint32_t vl,
+                        uint64_t exp)
+{
+    if (c->nsh)
+        return hxq_ns_put_expiring(c->nsh, k, kl, v, vl, exp);
+    return exp ? hxq_put_expiring(c->db, k, kl, v, vl, exp) : hxq_put(c->db, k, kl, v, vl);
+}
+
+static hxq_status t_get_alloc(cli *c, const void *k, uint32_t kl, void **v, uint32_t *vl)
+{
+    return c->nsh ? hxq_ns_get_alloc(c->nsh, k, kl, v, vl) : hxq_get_alloc(c->db, k, kl, v, vl);
+}
+
+static hxq_status t_delete(cli *c, const void *k, uint32_t kl)
+{
+    return c->nsh ? hxq_ns_delete(c->nsh, k, kl) : hxq_delete(c->db, k, kl);
+}
+
+static hxq_status t_expires(cli *c, const void *k, uint32_t kl, uint64_t *at)
+{
+    return c->nsh ? hxq_ns_expires(c->nsh, k, kl, at) : hxq_expires(c->db, k, kl, at);
+}
+
 /* Iterate the plain keys (not 00...) in key order (--reverse: backwards):
  * those with prefix, or in [lo, hi) (NULL: unbounded), calling fn. */
 typedef int (*each_fn)(cli *c, const unsigned char *k, uint32_t kl, hxq_iter *it,
@@ -863,7 +892,12 @@ static int each_key(cli *c, const bytes *prefix, const bytes *lo, const bytes *h
     static const unsigned char plain[1] = { 1 }; /* past the documents' 00 keys */
     hxq_status s;
     int r = 0;
-    if (prefix)
+    if (c->nsh && prefix)
+        s = hxq_ns_iter_open_prefix(c->nsh, prefix->p, (uint32_t)prefix->n, flags, &it);
+    else if (c->nsh)
+        s = hxq_ns_iter_open_range(c->nsh, lo ? lo->p : NULL, lo ? (uint32_t)lo->n : 0,
+                                   hi ? hi->p : NULL, hi ? (uint32_t)hi->n : 0, flags, &it);
+    else if (prefix)
         s = hxq_iter_open_prefix(c->db, prefix->p, (uint32_t)prefix->n, flags, &it);
     else
         s = hxq_iter_open_range(c->db, lo ? lo->p : plain, lo ? (uint32_t)lo->n : 1,
@@ -872,8 +906,8 @@ static int each_key(cli *c, const bytes *prefix, const bytes *lo, const bytes *h
         return fail(c, c->cmd, s);
     while ((s = hxq_iter_next(it, &k, &kl, &vl)) == HXQ_OK) {
         const unsigned char *kb = (const unsigned char *)k;
-        if (kl && kb[0] == 0)
-            continue; /* documents */
+        if (kl && kb[0] == 0 && !c->nsh)
+            continue; /* documents, namespaces */
         r = fn(c, kb, kl, it, vl);
         if (r)
             break;
@@ -921,7 +955,7 @@ static int dump_line(cli *c, const unsigned char *k, uint32_t kl, hxq_iter *it,
     put_field(c->out, "k", k, kl);
     fputs(", ", c->out);
     put_field(c->out, "v", v, vl);
-    if (hxq_expires(c->db, k, kl, &at) == HXQ_OK && at)
+    if (t_expires(c, k, kl, &at) == HXQ_OK && at)
         fprintf(c->out, ", \"expires\": %llu", (unsigned long long)at);
     fputs("}\n", c->out);
     free(v);
@@ -969,7 +1003,7 @@ static int cmd_get(cli *c, const char *key)
     hxq_status s;
     if (arg_bytes(key, &k) != 0)
         return usage(c, "bad key");
-    s = hxq_get_alloc(c->db, k.p, (uint32_t)k.n, &v, &vl);
+    s = t_get_alloc(c, k.p, (uint32_t)k.n, &v, &vl);
     free(k.p);
     if (s != HXQ_OK)
         return fail(c, "get", s);
@@ -991,9 +1025,9 @@ static int cmd_put(cli *c, const char *key, const char *val)
     }
     if (c->expiry) {
         uint64_t at = c->expiry == 1 ? c->exp_arg : tool_clock(c) + c->exp_arg;
-        s = hxq_put_expiring(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, at ? at : 1);
+        s = t_put(c, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, at ? at : 1);
     } else {
-        s = hxq_put(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n);
+        s = t_put(c, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, 0);
     }
     free(k.p);
     free(v.p);
@@ -1009,7 +1043,7 @@ static int cmd_delete(cli *c, const char *key)
     hxq_status s;
     if (arg_bytes(key, &k) != 0)
         return usage(c, "bad key");
-    s = hxq_delete(c->db, k.p, (uint32_t)k.n);
+    s = t_delete(c, k.p, (uint32_t)k.n);
     free(k.p);
     return s == HXQ_OK ? 0 : fail(c, "delete", s);
 }
@@ -1066,8 +1100,7 @@ static int cmd_load(cli *c)
             free(line);
             return 1;
         }
-        s = exp ? hxq_put_expiring(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, exp)
-                : hxq_put(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n);
+        s = t_put(c, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, exp);
         free(k.p);
         free(v.p);
         if (s != HXQ_OK) {
@@ -1092,6 +1125,20 @@ static int cmd_load(cli *c)
     }
     fprintf(c->out, "loaded %ld keys\n", n);
     return 0;
+}
+
+/* The namespaces, in name order: each name (escaped) and its count. */
+static int cmd_namespaces(cli *c)
+{
+    char name[256];
+    uint64_t count;
+    uint32_t i;
+    hxq_status s;
+    for (i = 0; (s = hxq_ns_at(c->db, i, name, sizeof name, &count)) == HXQ_OK; i++) {
+        put_escaped(c->out, name, strlen(name));
+        fprintf(c->out, " %llu\n", (unsigned long long)count);
+    }
+    return s == HXQ_NOT_FOUND ? 0 : fail(c, "namespaces", s);
 }
 
 /* A whole pass of purging; without a clock (not 6.0) nothing can expire. */
@@ -1899,7 +1946,7 @@ static const command commands[] = {
     { "put", 2, 2, 2, 0 },         { "delete", 1, 1, 1, 0 },    { "keys", 0, 1, 0, 0 },
     { "range", 2, 2, 0, 0 },
     { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 1, 1, 1 },
-    { "checkpoint", 0, 0, 1, 1 },  { "purge", 0, 0, 1, 0 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
+    { "checkpoint", 0, 0, 1, 1 },  { "purge", 0, 0, 1, 0 },      { "namespaces", 0, 0, 0, 0 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
     { "feed", 0, 1, 0, 0 },        { "apply", 0, 0, 2, 0 },     { "replica-pos", 0, 0, 0, 0 },
 #ifdef HXQ_ENABLE_DOCS
     { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },
@@ -1951,6 +1998,8 @@ static int run_command(cli *c, char **args, int nargs)
         return cmd_backup(c, args[0]);
     if (is(c, "purge"))
         return cmd_purge(c);
+    if (is(c, "namespaces"))
+        return cmd_namespaces(c);
 #ifdef HXQ_ENABLE_DOCS
     if (is(c, "collections"))
         return list_collections(c, "");
@@ -2006,6 +2055,11 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
         }
         else if (strcmp(argv[i], "--clock") == 0)
             c.clock = 1;
+        else if (strcmp(argv[i], "--ns") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0])
+                return usage(&c, "--ns takes a namespace's name");
+            c.ns = argv[++i];
+        }
         else if (strcmp(argv[i], "--now") == 0 || strcmp(argv[i], "--expires") == 0 ||
                  strcmp(argv[i], "--ttl") == 0) {
             uint64_t n;
@@ -2059,9 +2113,19 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
     flags = cmd->writes == 2 ? HXQ_OPEN_CREATE : cmd->writes ? 0 : HXQ_OPEN_READONLY;
     if (is(&c, "check"))
         flags |= HXQ_OPEN_CHECK_ALL;
+    if (c.ns && !is(&c, "get") && !is(&c, "put") && !is(&c, "delete") && !is(&c, "keys") &&
+        !is(&c, "range") && !is(&c, "dump") && !is(&c, "load"))
+        return usage(&c, "--ns is for get, put, delete, keys, range, dump and load");
     r = open_db(&c, flags);
     if (r)
         return r;
+    if (c.ns && (s = hxq_ns_open(c.db, c.ns, &c.nsh)) != HXQ_OK) {
+        r = fail(&c, c.ns, s);
+        hxq_close(c.db);
+        if (c.img.f)
+            fclose(c.img.f);
+        return r;
+    }
 #ifdef HXQ_ENABLE_DOCS
     if (cmd->docs && (s = hxq_docs_open(c.db, &c.docs)) != HXQ_OK)
         r = fail(&c, "documents", s);
@@ -2073,6 +2137,7 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
     if (s != HXQ_OK && r == 0)
         r = fail(&c, "close", s);
 #endif
+    hxq_ns_close(c.nsh);
     s = hxq_close(c.db);
     if (s != HXQ_OK && r == 0)
         r = fail(&c, "close", s);

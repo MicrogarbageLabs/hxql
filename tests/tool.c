@@ -594,6 +594,61 @@ HXTEST(keys_that_expire)
                        DB("ex2.db"), "load", NULL), 1);
 }
 
+/* ---- namespaces ----------------------------------------------------------------------- */
+
+HXTEST(namespaces)
+{
+    static char dumped[1 << 12];
+    fresh("ns.db");
+    fresh("ns2.db");
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "put", "theme", "dark", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "put", "lang", "en", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cache", DB("ns.db"), "put", "theme", "css", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ns.db"), "put", "theme", "plain", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "get", "theme", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "dark\n");
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cache", DB("ns.db"), "get", "theme", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "css\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ns.db"), "get", "theme", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "plain\n");
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "lang\ntheme\n");
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", "--reverse", DB("ns.db"), "keys", "t", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "theme\n");
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "range", "", "m", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "lang\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ns.db"), "keys", NULL), 0); /* the database's own only */
+    HXCHECK_EQ_STR(out_buf, "theme\n");
+    HXCHECK_EQ_INT(run(NULL, "--ns", "bin", DB("ns.db"), "put", "x:00ab", "v", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "bin", DB("ns.db"), "keys", NULL), 0); /* a 00 key is its */
+    HXCHECK_EQ_STR(out_buf, "\\x00\\xab\n");
+    HXCHECK_EQ_INT(run(NULL, "--ns", "bin", DB("ns.db"), "delete", "x:00ab", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ns.db"), "namespaces", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "cache 1\ncfg 2\n");
+    /* dump and load within one */
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "dump", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"k\": \"lang\", \"v\": \"en\"}\n{\"k\": \"theme\", \"v\": \"dark\"}\n");
+    strcpy(dumped, out_buf);
+    HXCHECK_EQ_INT(run(dumped, "--ns", "other", DB("ns2.db"), "load", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "other", DB("ns2.db"), "dump", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, dumped);
+    HXCHECK_EQ_INT(run(NULL, DB("ns2.db"), "namespaces", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "other 2\n");
+    /* delete, and expiry in one */
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "delete", "lang", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "get", "lang", NULL), 1);
+    fresh("ns3.db"); /* (a --ttl makes it 6.0) */
+    HXCHECK_EQ_INT(run(NULL, "--ns", "s", "--now", "100", "--ttl", "10", DB("ns3.db"), "put",
+                       "tok", "x", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "s", "--now", "105", DB("ns3.db"), "get", "tok", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "s", "--now", "110", DB("ns3.db"), "get", "tok", NULL), 1);
+    /* the options */
+    HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "info", NULL), 2);
+    HXCHECK(strstr(err_buf, "--ns is for") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--ns", "", DB("ns.db"), "keys", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--ns", DB("ns.db"), NULL), 2);
+}
+
 HXTEST(keys_in_order_ranges_and_reverse)
 {
     static const char *const keys[] = { "b", "a", "ab", "c", "x:ff", "x:01", "aa", "b\\" };

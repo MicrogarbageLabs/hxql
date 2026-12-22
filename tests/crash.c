@@ -1549,6 +1549,137 @@ HXTEST(purges_through_power_cuts, .timeout_ms = 120000)
     free(x_crashed.data);
 }
 
+/*
+ * Namespaces through power cuts: writes to two namespaces and the default
+ * one (single and in transactions), syncs, and the power goes. The
+ * database comes back as one of the states from the last sync on, every
+ * namespace with it: never one namespace's writes without another's from
+ * the same transaction.
+ */
+#define NSPACES 3 /* "a", "b", and the default */
+typedef struct nstate
+{
+    int live[NSPACES][XK];
+    uint8_t v[NSPACES][XK];
+} nstate;
+static nstate nsx[XW + 1];
+static int nsx_whole[XW + 1]; /* a state the database can be in: no transaction open */
+
+static int n_is(hxq_db *db, hxq_ns **h, const nstate *x)
+{
+    int sp, k;
+    uint64_t total = 0;
+    for (sp = 0; sp < NSPACES; sp++) {
+        uint64_t live = 0, count = 0;
+        for (k = 0; k < XK; k++) {
+            char key[16];
+            uint8_t v[4];
+            uint32_t n = 0;
+            hxq_status s;
+            sprintf(key, "x%d", k);
+            s = sp < 2 ? hxq_ns_get(h[sp], key, (uint32_t)strlen(key), v, sizeof v, &n)
+                       : hxq_get(db, key, (uint32_t)strlen(key), v, sizeof v, &n);
+            if (x->live[sp][k] != (s == HXQ_OK))
+                return 0;
+            if (s == HXQ_OK && (n != 1 || v[0] != x->v[sp][k]))
+                return 0;
+            live += x->live[sp][k];
+        }
+        if (sp < 2 && (hxq_ns_count(h[sp], &count) != HXQ_OK || count != live))
+            return 0;
+        total += live;
+    }
+    return hxq_count(db) == total;
+}
+
+static void ns_trial(uint32_t seed, int *behind)
+{
+    hxq_db *db = NULL;
+    hxq_ns *h[2];
+    hxq_storage st;
+    hxq_options o;
+    int w, last_sync = 0, n, found = -1, in_txn = 0;
+    rng = seed ? seed : 1;
+    x_m.size = x_m.durable = 0;
+    x_m.marker_at = -1;
+    st = storage_of(&x_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.checkpoint_bytes = 512;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_ns_open(db, "a", &h[0]), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_ns_open(db, "b", &h[1]), HXQ_OK);
+    memset(&nsx[0], 0, sizeof nsx[0]);
+    nsx_whole[0] = 1;
+    n = 1 + (int)(rnd() % XW);
+    for (w = 1; w <= n; w++) {
+        int sp = (int)(rnd() % NSPACES), k = (int)(rnd() % XK);
+        char key[16];
+        uint8_t v = (uint8_t)rnd();
+        uint32_t kl;
+        nsx[w] = nsx[w - 1];
+        sprintf(key, "x%d", k);
+        kl = (uint32_t)strlen(key);
+        if (!in_txn && rnd() % 5 == 0) {
+            HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+            in_txn = 1;
+        }
+        if (rnd() % 4 == 0) {
+            hxq_status s = sp < 2 ? hxq_ns_delete(h[sp], key, kl) : hxq_delete(db, key, kl);
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+            nsx[w].live[sp][k] = 0;
+        } else {
+            HXREQUIRE_EQ_INT(sp < 2 ? hxq_ns_put(h[sp], key, kl, &v, 1) : hxq_put(db, key, kl, &v, 1),
+                             HXQ_OK);
+            nsx[w].live[sp][k] = 1;
+            nsx[w].v[sp][k] = v;
+        }
+        if (in_txn && (rnd() % 3 == 0 || w == n)) {
+            HXREQUIRE_EQ_INT(hxq_commit(db), HXQ_OK);
+            in_txn = 0;
+        }
+        nsx_whole[w] = !in_txn;
+        if (!in_txn && rnd() % 6 == 0) {
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            last_sync = w;
+        }
+    }
+    crash(&x_m, &x_crashed);
+    hxq_ns_close(h[0]);
+    hxq_ns_close(h[1]);
+    hxq_close(db);
+    st = storage_of(&x_crashed);
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_ns_open(db, "a", &h[0]), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_ns_open(db, "b", &h[1]), HXQ_OK);
+    while (!nsx_whole[last_sync]) /* (a sync is never inside a transaction) */
+        last_sync--;
+    for (w = n; w >= last_sync && found < 0; w--)
+        if (nsx_whole[w] && n_is(db, h, &nsx[w]))
+            found = w;
+    HXREQUIRE(found >= 0);
+    if (found < n)
+        (*behind)++;
+    hxq_ns_close(h[0]);
+    hxq_ns_close(h[1]);
+    hxq_close(db);
+}
+
+HXTEST(namespaces_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    int behind = 0;
+    x_m.data = (uint8_t *)malloc(CAP);
+    x_crashed.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(x_m.data && x_crashed.data);
+    for (seed = 1; seed <= 2000; seed++)
+        ns_trial(seed * 2246822519u, &behind);
+    hxtests_note("%d of 2000 came back before their last write", behind);
+    HXCHECK(behind > 200);
+    free(x_m.data);
+    free(x_crashed.data);
+}
+
 HXTEST(expiring_keys_through_power_cuts, .timeout_ms = 120000)
 {
     uint32_t seed;

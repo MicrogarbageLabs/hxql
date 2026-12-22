@@ -289,6 +289,47 @@ static void ns_matches(hxq_db *db, hxq_ns *ns, const space *m)
     }
 }
 
+/* A namespace in a snapshot: its moment's model (expiry by the clock now). */
+static void snap_ns_matches(hxq_db *db, hxq_snap *sn, hxq_ns *ns, const space *m)
+{
+    static uint8_t v[MAXV];
+    int k, want[NK], n;
+    hxq_iter *it = NULL;
+    for (k = 0; k < NK; k++) {
+        uint8_t key[16];
+        uint32_t kl = kname(k, key), got = 0;
+        void *a = NULL;
+        hxq_status s = hxq_snap_ns_get(sn, ns, key, kl, v, sizeof v, &got);
+        if (!visible(m, k)) {
+            HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+            HXREQUIRE_EQ_INT(hxq_snap_ns_exists(sn, ns, key, kl), HXQ_NOT_FOUND);
+            continue;
+        }
+        HXREQUIRE_EQ_INT(s, HXQ_OK);
+        HXREQUIRE(got == m->len[k] && memcmp(v, m->val[k], got) == 0);
+        HXREQUIRE_EQ_INT(hxq_snap_ns_exists(sn, ns, key, kl), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_snap_ns_get_alloc(sn, ns, key, kl, &a, &got), HXQ_OK);
+        HXREQUIRE(got == m->len[k] && (got == 0 || memcmp(a, m->val[k], got) == 0));
+        hxq_free(db, a);
+    }
+    n = sorted(m, NULL, 0, NULL, 0, want);
+    HXREQUIRE_EQ_INT(hxq_snap_ns_iter_open_range(sn, ns, NULL, 0, NULL, 0, 0, &it), HXQ_OK);
+    iter_is(it, m, want, n);
+    n = sorted(m, (const uint8_t *)"key05", 5, (const uint8_t *)"key17", 5, want);
+    {
+        int rev[NK], i;
+        for (i = 0; i < n; i++)
+            rev[i] = want[n - 1 - i];
+        HXREQUIRE_EQ_INT(hxq_snap_ns_iter_open_range(sn, ns, "key05", 5, "key17", 5,
+                                                     HXQ_ITER_REVERSE, &it),
+                         HXQ_OK);
+        iter_is(it, m, rev, n);
+    }
+    n = sorted(m, (const uint8_t *)"key1", 4, (const uint8_t *)"key2", 4, want);
+    HXREQUIRE_EQ_INT(hxq_snap_ns_iter_open_prefix(sn, ns, "key1", 4, 0, &it), HXQ_OK);
+    iter_is(it, m, want, n);
+}
+
 /* The default namespace: plain keys (the 00 ones are not its, nor all-FF
  * here: kept out of it). */
 static void default_matches(hxq_db *db, const space *m)
@@ -407,8 +448,22 @@ HXTEST(namespaces_against_models, .timeout_ms = 300000)
     HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
 #endif
     for (round = 0; round < 60; round++) {
+        static world sw;
+        static hxq_snap *sn;
+        if (!sn && rnd() % 3 == 0) {
+            HXREQUIRE_EQ_INT(hxq_snapshot(db, &sn), HXQ_OK);
+            sw = w;
+        }
         churn(db, h, &w, 20 + (int)(rnd() % 20));
         all_match(db, h, &w);
+        if (sn) { /* a snapshot from a round or more ago: its moment still */
+            for (i = 0; i < NNS; i++)
+                snap_ns_matches(db, sn, h[i], &sw.ns[i]);
+            if (rnd() % 2 || round % 10 == 9) {
+                HXREQUIRE_EQ_INT(hxq_snap_close(sn), HXQ_OK);
+                sn = NULL;
+            }
+        }
 #ifdef HXQ_ENABLE_DOCS
         {
             uint64_t n = 0;
@@ -600,6 +655,22 @@ HXTEST(rules)
     HXCHECK_EQ_INT(hxq_ns_count(ns, &count), HXQ_OK);
     HXCHECK_EQ_UINT(count, 0);
     HXCHECK_EQ_INT(hxq_ns_drop(ns), HXQ_OK); /* nothing: fine */
+    { /* a snapshot of another database, with this one's handle */
+        hxq_db *other = NULL;
+        hxq_snap *sn = NULL;
+        uint8_t v[4];
+        uint32_t n = 0;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &other), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_snapshot(other, &sn), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_snap_ns_get(sn, ns, "k", 1, v, sizeof v, &n), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_snap_ns_exists(sn, ns, "k", 1), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_snap_ns_iter_open_range(sn, ns, NULL, 0, NULL, 0, 0, &it),
+                       HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_snap_ns_iter_open_prefix(sn, ns, NULL, 0, 0, &it), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_snap_ns_get(NULL, ns, "k", 1, v, sizeof v, &n), HXQ_E_INVALID);
+        HXREQUIRE_EQ_INT(hxq_snap_close(sn), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_close(other), HXQ_OK);
+    }
     hxq_ns_close(ns);
     hxq_ns_close(NULL);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
