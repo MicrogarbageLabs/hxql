@@ -437,6 +437,20 @@ int hxq__snap_changed(hxq_snap *sn, const void *key, uint32_t klen);
 /* A plain iterator that gives expired keys too (a replica's reset deletes
  * every record). */
 hxq_status hxq__iter_open_all(hxq_db *db, hxq_iter **out);
+
+/* For namespaces (hxq_ns.c): an iterator whose keys are given without
+ * their first n bytes (its lower bound starts with them; a seek puts them
+ * back); what the log holds, to know an answer is still good; namespace
+ * handles open (close waits); the keys of [lo, hi) (hi NULL: unbounded) in
+ * the ordered index (built if it is not). */
+void hxq__iter_strip(hxq_iter *it, uint32_t n);
+/* Expired keys too, from now on (as hxq__iter_open_all). */
+void hxq__iter_show_all(hxq_iter *it);
+int hxq__db_in_txn(const hxq_db *db);
+void hxq__db_state(const hxq_db *db, uint64_t *gen, uint64_t *end, uint64_t *epoch);
+hxq_status hxq__db_ns(hxq_db *db, int delta);
+hxq_status hxq__db_count_range(hxq_db *db, const void *lo, uint32_t lolen, const void *hi,
+                               uint32_t hilen, uint64_t *count);
 hxq_status hxq__snap_iter_changed(hxq_snap *sn, const void *prefix, uint32_t plen,
                                   hxq_iter **out);
 hxq_status hxq__snap_copy_begin_sec(hxq_snap *sn, const hxq_storage *dst, hxq__section_fn fn,

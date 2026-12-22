@@ -494,6 +494,15 @@ and the marker after it, at 146 (`0x92`), naming it:
 3c 00 00 00 00 00 00 00                            the checkpoint at 60
 ```
 
+## Namespaces (a convention over the records)
+
+Namespaces add no record type either: a namespace's key *k* is stored as
+an ordinary key, `00 6E` (`"n"`) *name* `00` *k*, where *name* is 1 to 255
+bytes, none of them `00`, and *k* is 1 byte or more. A namespace exists
+while it has a key; nothing else records it. The key-value API refuses to
+write keys that start with `00`, so only namespaces write these; a reader
+that does not know them sees plain keys.
+
 ## Documents (a convention over the records)
 
 The documents layer (`hxq_doc.h`, built with `HXQ_ENABLE_DOCS`) adds no

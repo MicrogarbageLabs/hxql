@@ -126,6 +126,8 @@ struct hxq_db
     uint64_t purged;      /* keys deleted by purging */
     int purging;          /* a purge step is writing its deletes */
     uint8_t *purge_key;   /* max_key_len bytes, a purge's key (made when first wanted) */
+    uint64_t gen;         /* one more at every append and cut: what the log holds moved */
+    uint32_t nss;         /* namespace handles open: close is HXQ_E_BUSY */
 };
 
 /*
@@ -139,6 +141,8 @@ struct hxq_iter
     hxq_db *db;
     hxq_snap *snap; /* a snapshot's iterator: its view, up to its end */
     int all;        /* expired keys too (hxq__iter_open_all) */
+    uint32_t strip; /* a namespace's: keys given without their first strip
+                       bytes (the prefix, which it->lo starts with) */
     int snap_ord;   /* ... in key order (hxq_snap_iter_open_range); 2: only
                        the keys changed since it (preimages) */
     uint8_t *last;  /* snap_ord: the last key given (max_key_len bytes) */
@@ -184,6 +188,7 @@ static hxq_status st_append(hxq_db *db, const void *buf, size_t n)
     if (off != db->end) /* the adapter must append where it says the end is */
         return HXQ_E_IO;
     db->end += n;
+    db->gen++;
     return HXQ_OK;
 }
 
@@ -202,6 +207,7 @@ static void roll_back(hxq_db *db, uint64_t to)
         db->end = to;
     else
         db->failed = 1;
+    db->gen++;
     if (db->purge_pos > to)
         db->purge_pos = to; /* (a purge goes on from a record's start) */
 }
@@ -1291,7 +1297,7 @@ hxq_status hxq_close(hxq_db *db)
     hxq_status s = HXQ_OK;
     if (!db)
         return HXQ_OK;
-    if (db->iters || db->docs || db->feeds || db->nsnaps)
+    if (db->iters || db->docs || db->feeds || db->nsnaps || db->nss)
         return HXQ_E_BUSY; /* they hold pointers into the handle */
     if (db->txn)
         s = hxq__rollback_raw(db);
@@ -2251,6 +2257,60 @@ hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out)
     return s;
 }
 
+void hxq__iter_strip(hxq_iter *it, uint32_t n)
+{
+    it->strip = n;
+}
+
+void hxq__iter_show_all(hxq_iter *it)
+{
+    it->all = 1;
+}
+
+int hxq__db_in_txn(const hxq_db *db)
+{
+    return db->txn != 0;
+}
+
+void hxq__db_state(const hxq_db *db, uint64_t *gen, uint64_t *end, uint64_t *epoch)
+{
+    *gen = db->gen;
+    *end = db->end;
+    *epoch = db->epoch;
+}
+
+hxq_status hxq__db_ns(hxq_db *db, int delta)
+{
+    if (delta > 0) {
+        if (db->nss == (uint32_t)-1)
+            return HXQ_E_BUSY;
+        db->nss++;
+    } else if (db->nss) {
+        db->nss--;
+    }
+    return HXQ_OK;
+}
+
+hxq_status hxq__db_count_range(hxq_db *db, const void *lo, uint32_t lolen, const void *hi,
+                               uint32_t hilen, uint64_t *count)
+{
+    hxq_status s = ord_build(db);
+    uint32_t c, end;
+    uint64_t n = 0;
+    *count = 0;
+    if (s != HXQ_OK)
+        return s;
+    c = hxq__ord_seek(db->ord, lo, lolen, 0, &s);
+    if (s == HXQ_OK)
+        end = hi ? hxq__ord_seek(db->ord, hi, hilen, 0, &s) : HXDS_TREE_NIL;
+    if (s != HXQ_OK)
+        return s;
+    for (; c != end && c != HXDS_TREE_NIL; c = hxq__ord_next(db->ord, c))
+        n++;
+    *count = n;
+    return HXQ_OK;
+}
+
 hxq_status hxq__iter_open_all(hxq_db *db, hxq_iter **out)
 {
     hxq_status s = hxq_iter_open(db, out);
@@ -2377,6 +2437,14 @@ hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen)
     hxq_status s = HXQ_OK;
     if (!it || !it->ordered || (klen && !key))
         return HXQ_E_INVALID;
+    if (it->strip) { /* a namespace's key: its prefix first (from it->lo) */
+        if ((uint64_t)it->strip + klen > it->db->opt.max_key_len)
+            return HXQ_E_TOO_LARGE;
+        memmove(it->key + it->strip, key, klen); /* (key may be it->key's own) */
+        memcpy(it->key, it->lo, it->strip);
+        key = it->key;
+        klen += it->strip;
+    }
     it->has_cur = 0;
     if (it->err != HXQ_OK && it->err != HXQ_NOT_FOUND)
         return it->err;
@@ -2432,7 +2500,7 @@ static hxq_status ord_node(hxq_iter *it)
         it->at = HXDS_TREE_NIL; /* past the range's end */
         return HXQ_NOT_FOUND;
     }
-    s = hide_expired(db, off, it->hdr, &it->r);
+    s = it->all ? HXQ_OK : hide_expired(db, off, it->hdr, &it->r);
     if (s == HXQ_OK)
         it->cur = off;
     return s;
@@ -2511,9 +2579,9 @@ hxq_status hxq_iter_next(hxq_iter *it, const void **key, uint32_t *klen,
     }
     it->has_cur = 1;
     if (key)
-        *key = it->key;
+        *key = it->key + it->strip;
     if (klen)
-        *klen = it->r.klen;
+        *klen = it->r.klen - it->strip;
     if (vlen)
         *vlen = it->len;
     return HXQ_OK;

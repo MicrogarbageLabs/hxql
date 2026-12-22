@@ -578,6 +578,58 @@ hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
  */
 hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
 
+/* ---- namespaces ---------------------------------------------------------------- */
+
+/*
+ * Independent keyspaces in one database: a namespace's keys are its own
+ * (stored as 00 'n' name 00 key, docs/FORMAT.md), with the key-value API
+ * below; one log, one sync and one transaction across them all, and the
+ * change feed, replicas, snapshots, compaction and expiry as for any key.
+ * A namespace exists while it has a key. hxq_count counts every key,
+ * namespaces' too.
+ *
+ * hxq_ns_open: a handle on the namespace `name` (1 to 255 bytes); memory
+ * only, nothing written. HXQ_E_TOO_LARGE if not even a one-byte key would
+ * fit max_key_len after it. hxq_close is HXQ_E_BUSY while handles are open.
+ * A key is 1 byte or more; with the namespace's 3 + name bytes before it,
+ * it must fit max_key_len (HXQ_E_TOO_LARGE). Each call is as its
+ * hxq_... namesake (status codes, busy rules, expiry).
+ */
+typedef struct hxq_ns hxq_ns;
+hxq_status hxq_ns_open(hxq_db *db, const char *name, hxq_ns **out);
+void hxq_ns_close(hxq_ns *ns);
+hxq_status hxq_ns_put(hxq_ns *ns, const void *key, uint32_t klen, const void *val,
+                      uint32_t vlen);
+hxq_status hxq_ns_put_expiring(hxq_ns *ns, const void *key, uint32_t klen, const void *val,
+                               uint32_t vlen, uint64_t expires);
+hxq_status hxq_ns_get(hxq_ns *ns, const void *key, uint32_t klen, void *buf, uint32_t cap,
+                      uint32_t *vlen);
+hxq_status hxq_ns_get_alloc(hxq_ns *ns, const void *key, uint32_t klen, void **val,
+                            uint32_t *vlen);
+hxq_status hxq_ns_exists(hxq_ns *ns, const void *key, uint32_t klen);
+hxq_status hxq_ns_expires(hxq_ns *ns, const void *key, uint32_t klen, uint64_t *at);
+hxq_status hxq_ns_delete(hxq_ns *ns, const void *key, uint32_t klen);
+
+/* Its keys (expired ones still there too, as hxq_count), counted in the
+ * ordered index (built if it is not); kept until the next write. */
+hxq_status hxq_ns_count(hxq_ns *ns, uint64_t *count);
+
+/* Its keys in key order, as hxq_iter_open_range and _prefix within it:
+ * keys are given (and hxq_iter_seek takes them) without the prefix. */
+hxq_status hxq_ns_iter_open_range(hxq_ns *ns, const void *lo, uint32_t lolen, const void *hi,
+                                  uint32_t hilen, uint32_t flags, hxq_iter **out);
+hxq_status hxq_ns_iter_open_prefix(hxq_ns *ns, const void *prefix, uint32_t plen,
+                                   uint32_t flags, hxq_iter **out);
+
+/* Delete every key of the namespace: in one transaction of its own, or as
+ * part of the one open. */
+hxq_status hxq_ns_drop(hxq_ns *ns);
+
+/* The i-th namespace in name order (bytewise): its name into name[0..cap)
+ * (NUL-terminated; HXQ_E_TOO_LARGE if it does not fit) and its count.
+ * HXQ_NOT_FOUND past the last. */
+hxq_status hxq_ns_at(hxq_db *db, uint32_t i, char *name, uint32_t cap, uint64_t *count);
+
 /* ---- snapshots ----------------------------------------------------------------- */
 
 /* A position in a database's change feed: the log's epoch and an offset

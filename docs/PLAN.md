@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1399,3 +1399,69 @@ Decided (2026-12-22): Phase 15 is **key expiry**: puts that carry an expiry time
     * automatic purging inside a transaction: the purge refuses it (`HXQ_E_BUSY`) itself.
 
 Not in this phase: expiry for documents (a document's own TTL), relative expiry stored in the record, and a purge that finds expired keys without walking the log (an index of expiry times).
+
+## 22. Phase 16: namespaces
+
+Decided (2026-12-22): Phase 16 is **namespaces**: several independent keyspaces in one database, opened by name, each with the key-value API of its own (gets, puts, expiry, iteration, a count), and one log, one sync and one transaction across them all. For an application that keeps settings, sessions and a cache apart without three files. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### How it works
+
+* **A convention over keys** *(default)*, as the documents layer is: no new record type, and no format change. A namespace's key *k* is stored as `00 6E` (`"n"`) *name* `00` *k*. The key-value API already refuses keys that start with `00`, so nothing else writes there.
+  * *name*: 1 to 255 bytes, none of them `00`.
+  * The whole key must fit the database's `max_key_len` (`HXQ_E_TOO_LARGE` otherwise).
+* **So everything below the key works as it is**: transactions (one across namespaces), syncs, checkpoints, the change feed and replicas, snapshots and their copies, compaction, expiry and purging, compression.
+* **A namespace exists while it has a key.** There is nothing to create, and no metadata.
+* **Iteration in a namespace is in key order**, on the database's ordered index (Phase 9: built when first wanted), over the namespace's prefix. Keys come back without the prefix.
+* **Counts** *(default)*: a namespace's count is the number of its keys in the ordered index, counted when asked. The answer is kept until the next write, so asking twice costs once. Like `hxq_count`, it counts keys whose expired records are still there.
+* **The default namespace** is the plain keys, as before. `hxq_count` still counts every key: plain, namespaces' and documents'.
+
+### The API
+
+```c
+typedef struct hxq_ns hxq_ns;
+hxq_status hxq_ns_open(hxq_db *db, const char *name, hxq_ns **out); /* a handle: memory only */
+void       hxq_ns_close(hxq_ns *ns);
+hxq_status hxq_ns_put(hxq_ns *ns, const void *key, uint32_t klen, const void *val, uint32_t vlen);
+hxq_status hxq_ns_put_expiring(hxq_ns *ns, ..., uint64_t expires);
+hxq_status hxq_ns_get(hxq_ns *ns, const void *key, uint32_t klen, void *buf, uint32_t cap, uint32_t *vlen);
+hxq_status hxq_ns_get_alloc(hxq_ns *ns, const void *key, uint32_t klen, void **val, uint32_t *vlen);
+hxq_status hxq_ns_exists(hxq_ns *ns, const void *key, uint32_t klen);
+hxq_status hxq_ns_expires(hxq_ns *ns, const void *key, uint32_t klen, uint64_t *at);
+hxq_status hxq_ns_delete(hxq_ns *ns, const void *key, uint32_t klen);
+hxq_status hxq_ns_count(hxq_ns *ns, uint64_t *count);
+hxq_status hxq_ns_iter_open_range(hxq_ns *ns, lo, lolen, hi, hilen, flags, hxq_iter **out);
+hxq_status hxq_ns_iter_open_prefix(hxq_ns *ns, prefix, plen, flags, hxq_iter **out);
+hxq_status hxq_ns_drop(hxq_ns *ns);                   /* every key, in one transaction */
+hxq_status hxq_ns_at(hxq_db *db, uint32_t i, char *name, uint32_t cap, uint64_t *count); /* the i-th by name */
+```
+
+Iterators are the existing `hxq_iter` (`hxq_iter_next`, `_value`, `_seek`, `_close`), giving the keys without the namespace's prefix. While one is open, writes are `HXQ_E_BUSY`, as ever. An `hxq_ns` handle holds no state the database depends on. Closing the database while handles are open is `HXQ_E_BUSY` *(default)*, so a handle never outlives its database.
+
+### Milestones (each a separate commit)
+
+41. **Namespaces**: the key layout (FORMAT.md: a convention over the records), the handle, puts, gets, deletes and expiry, iteration in key order, counts, listing, and drop. Tests (`tests/ns.c`):
+    * several namespaces, the default one and documents side by side, through random writes, deletes, expiring puts, transactions (some rolled back), syncs, reopens and compactions: each namespace against a model of its own, by every read, count and iteration (forwards, backwards, ranges, prefixes, seeks), and the listing;
+    * names and keys at their limits (255-byte names, keys that just fit `max_key_len`, bytes `00` and `FF` inside keys);
+    * a drop, rolled back with its transaction, and committed;
+    * a replica that replicates every namespace;
+    * the rules, and every allocation failing (with the script in `tests/nomem.c` writing to a namespace).
+
+    Done. Namespaces are `src/hxq_ns.c`, on the raw key paths of `src/hxq_db.c`. Changes and findings:
+    * **An iterator can give its keys without a prefix** (`hxq__iter_strip`): the namespace's iterators are the database's ordered ones over its range, and a seek puts the prefix back in front of the key it is given (taken from the iterator's lower bound, which always starts with it).
+    * **Counts are a walk of the ordered index between two seeks**, with no record read. A count is kept with what the log held when it was taken: a generation the store moves at every append and every cut, the end and the epoch. Any write, rollback, compaction or refresh makes it count again.
+    * **Listing and drop see expired keys too**, as counts do: a namespace whose keys have all expired still exists until they are purged. Ordered iterators gained the same switch the plain one has (`hxq__iter_show_all`).
+    * **A drop is a transaction of its own, or part of the one open**: its keys are gathered a chunk at a time with an iterator, which is closed before they are deleted.
+    * **Plain transactions wait while a docs handle is attached** (as they did): the test attaches one only to look at its collection between rounds.
+
+    Tests:
+    * `tests/ns.c` (5): three namespaces (one with a 255-byte name), the default one and a document collection, over 60 rounds of random puts (a third expiring), deletes, transactions (a third rolled back, some with drops in them), drops of their own and the clock moving, a reopen and a compaction every ten rounds: every key by get, get_alloc, exists and expires, the count, and iteration forwards, backwards, over a range, two prefixes (one all FF) and seeks both ways, against each one's model after every round; the listing; a replica of them all; the limits (a 255-byte name, keys that just fit `max_key_len`, one that leaves no room for a key, names that share a start, "q" beside "q\x01", a count across a rollback); the rules (a handle keeps `hxq_close` busy, an iterator keeps writes busy, read-only, arguments); a drop over many chunks, rolled back and then kept; every allocation failing (18 points, a drop of 107 keys among them).
+    * `tests/nomem.c`: its script opens a namespace, writes to it, counts it, iterates it and drops it.
+
+    Mutation checks: all 21 planted bugs caught, seven of them only after tests were added for them: a count kept past a rollback and a write that leaves the log as long as it was (three bugs: the generation not moved by appends, by cuts, or not looked at), a namespace's end that takes in "q\x01"'s keys as "q"'s, a drop that keeps what it deleted before failing (the drop now spans 107 keys, so its transaction grows mid-way), a name buffer one byte short, and a name too long for any key accepted at open.
+42. **Namespaces through the rest**:
+    * snapshots of a namespace (`hxq_snap_ns_get`, `_exists`, `_iter_open_range` / `_prefix`);
+    * the tool: `--ns NAME` for `get`, `put`, `delete`, `keys`, `range`, `dump` and `load`, and `namespaces`, which lists them with their counts;
+    * an example (`examples/kv_namespaces.c`).
+    * Tests: snapshot reads against the model through writes; the tool's commands; `tests/crash.c` with writes to namespaces.
+
+Not in this phase: a feed or a replica of one namespace alone, per-namespace limits or options, and namespaces inside the documents layer (collections are its own).

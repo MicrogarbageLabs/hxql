@@ -393,6 +393,51 @@ static void compact_in_steps(run *r, hxq_db *db)
     agree(r, db);
 }
 
+/* A namespace: a handle (opening it may fail), writes (each may fail,
+ * writing nothing), its count, its keys in order, and a drop (all or
+ * nothing). The database's own keys are not touched. */
+static void namespace_steps(run *r, hxq_db *db)
+{
+    hxq_ns *ns = NULL;
+    hxq_iter *it = NULL;
+    hxq_status s = hxq_ns_open(db, "space", &ns);
+    uint64_t count = 0;
+    int i, live = 0;
+    if (!ok_or_nomem(r, s, HXQ_OK)) {
+        HXREQUIRE(ns == NULL);
+        return;
+    }
+    for (i = 0; i < 8; i++) {
+        char k[16];
+        sprintf(k, "n%d", i);
+        live += ok_or_nomem(r, hxq_ns_put(ns, k, 2, "value", 5), HXQ_OK);
+    }
+    if (ok_or_nomem(r, hxq_ns_count(ns, &count), HXQ_OK))
+        HXREQUIRE_EQ_UINT(count, (uint64_t)live);
+    s = hxq_ns_iter_open_range(ns, NULL, 0, NULL, 0, HXQ_ITER_REVERSE, &it);
+    if (ok_or_nomem(r, s, HXQ_OK)) {
+        const void *k;
+        uint32_t kl, vl;
+        int n = 0;
+        while ((s = hxq_iter_next(it, &k, &kl, &vl)) == HXQ_OK)
+            n++;
+        if (s == HXQ_NOT_FOUND)
+            HXREQUIRE_EQ_INT(n, live);
+        else
+            ok_or_nomem(r, s, HXQ_NOT_FOUND);
+        hxq_iter_close(it);
+    }
+    s = hxq_ns_drop(ns);
+    r->c.paused = 1;
+    HXREQUIRE_EQ_INT(hxq_ns_count(ns, &count), HXQ_OK);
+    HXREQUIRE_EQ_UINT(count, s == HXQ_OK ? 0 : (uint64_t)live);
+    if (!ok_or_nomem(r, s, HXQ_OK)) /* (gone, for the script's own count) */
+        HXREQUIRE_EQ_INT(hxq_ns_drop(ns), HXQ_OK);
+    r->c.paused = 0;
+    hxq_ns_close(ns);
+    agree(r, db);
+}
+
 /* A snapshot (taking it may fail), writes after it (each may fail to
  * record its preimage, writing nothing), and the snapshot still the
  * database as it was: by get, in key order, and as a copy. */
@@ -635,6 +680,7 @@ static void script(run *r)
     feed_all(r, db);
     replicate_all(r, db);
     snapshot_through_writes(r, db);
+    namespace_steps(r, db);
     ok_or_nomem(r, hxq_close(db), HXQ_OK); /* gone either way */
 
     if (r->w != ON_FILE)

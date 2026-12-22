@@ -89,6 +89,11 @@ its milestones in order, one commit each.
   steps of random budgets, on RAM, a file and a custom storage, against a
   model; `hxq_compact` is the same engine in one step, so every compaction
   test runs it. `tests/crash.c` cuts the power in the middle of one.
+- `tests/ns.c` covers namespaces: several, the default one and documents
+  side by side, each against a model of its own through writes, expiry,
+  transactions and drops, reopens and compactions, by every read, count,
+  iteration (ranges, prefixes, seeks, reverse) and the listing, and a
+  replica; names and keys at their limits. `tests/nomem.c` writes to one.
 - `tests/expire.c` covers key expiry (format 6.0) against a model with a
   test clock moved both ways: every read path (gets, exists, plain, range,
   prefix and reverse iterators, snapshots, copies, a replica through the

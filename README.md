@@ -6,7 +6,8 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** fifteen phases are done.
+**Status:** fifteen phases are done, and the sixteenth (namespaces) has
+begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -139,6 +140,11 @@ one.
   40 to 80 bytes a key (`ordered_bytes` in the stats), and reads the rest
   of a key back only when two keys share those 16 bytes.
   `HXQ_OPEN_ORDERED` builds it at open. It is never written to the file.
+* **Namespaces keep keys apart.** `hxq_ns_open(db, "sessions", &ns)` gives
+  a keyspace of its own, with the key-value API (`hxq_ns_put`, `_get`,
+  `_delete`, `_count`, iteration in key order, `hxq_ns_drop`): one log,
+  one sync and one transaction across all of them, and replicas, snapshots
+  and expiry as for any key. `hxq_ns_at` lists them.
 * **Keys can expire.** Give the handle a clock (`hxq_options.clock`, in any
   units) and `hxq_put_expiring` stores a key with the time it expires
   (format 6.0). From then on every read hides it, by the clock: gets,
