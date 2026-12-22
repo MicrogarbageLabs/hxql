@@ -381,6 +381,47 @@ static void compact_in_steps(run *r, hxq_db *db)
     agree(r, db);
 }
 
+/* A snapshot (taking it may fail), writes after it (each may fail to
+ * record its preimage, writing nothing), and the snapshot still the
+ * database as it was. */
+static void snapshot_through_writes(run *r, hxq_db *db)
+{
+    static int present[NK];
+    static char val[NK][48];
+    hxq_snap *sn = (hxq_snap *)&sn;
+    hxq_status s = hxq_snapshot(db, &sn);
+    char v[64];
+    int i;
+    if (!ok_or_nomem(r, s, HXQ_OK)) {
+        HXREQUIRE(sn == NULL);
+        return;
+    }
+    memcpy(present, r->present, sizeof present);
+    memcpy(val, r->val, sizeof val);
+    for (i = 0; i < NK; i += 3) {
+        sprintf(v, "after the snapshot %d", i);
+        if (i % 2)
+            del(r, db, i);
+        else
+            put(r, db, i, v);
+    }
+    r->c.paused = 1;
+    for (i = 0; i < NK; i++) {
+        char k[400];
+        uint32_t kl = key_of(i, k), n = 0;
+        char got[64];
+        s = hxq_snap_get(sn, k, kl, got, sizeof got, &n);
+        if (present[i]) {
+            HXREQUIRE_EQ_INT(s, HXQ_OK);
+            HXREQUIRE(n == strlen(val[i]) && memcmp(got, val[i], n) == 0);
+        } else {
+            HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+        }
+    }
+    r->c.paused = 0;
+    HXREQUIRE_EQ_INT(hxq_snap_close(sn), HXQ_OK);
+}
+
 /* A transaction of more writes than the first undo buffer holds, then a
  * commit (RAM: its record may not fit; the transaction stays open, and a
  * second try may work) or a rollback, which needs no memory. */
@@ -527,6 +568,7 @@ static void script(run *r)
     agree(r, db);
     feed_all(r, db);
     replicate_all(r, db);
+    snapshot_through_writes(r, db);
     ok_or_nomem(r, hxq_close(db), HXQ_OK); /* gone either way */
 
     if (r->w != ON_FILE)

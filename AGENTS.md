@@ -93,6 +93,11 @@ its milestones in order, one commit each.
   the sanitizers). `tests/compress.c` runs a model with compression on
   through every read path; `tests/crash.c` and `tests/nomem.c` (its
   `ON_RAM_COMPRESSED` runs) cover it too.
+- `tests/snapshot.c` covers snapshots: several open at once, taken at
+  different moments of random writes and transactions (rolled back too),
+  each equal to a model of its moment by get and iteration, all along.
+  A write records each open snapshot's preimage of its key before it
+  writes; `tests/nomem.c` takes one in its script.
 - `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
   simulated NOR flash that counts any program over a byte that is not
   erased (there must be none) and cuts the power mid-program or erase;

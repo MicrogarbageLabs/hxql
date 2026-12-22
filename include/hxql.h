@@ -286,6 +286,8 @@ typedef struct hxq_stats
     uint64_t compress_in;     /* bytes of values this handle's puts stored
                                  compressed ... */
     uint64_t compress_out;    /* ... and what they took (prefix included) */
+    uint32_t snapshots;       /* open snapshots ... */
+    uint64_t snapshot_bytes;  /* ... and the memory their preimages take */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */
@@ -533,6 +535,42 @@ hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
  * hxq_iter_open; an error the iterator met before stays.
  */
 hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
+
+/* ---- snapshots ----------------------------------------------------------------- */
+
+/*
+ * A consistent read view of the database as it was when the snapshot was
+ * taken, kept while writes go on. The log is append-only and nothing is
+ * cut back below a snapshot's end; what a write changes is the key index,
+ * so while a snapshot is open every write first records, for each open
+ * snapshot, what the key it writes held at that snapshot (its preimage),
+ * the first time it writes that key. A snapshot costs memory in
+ * proportion to the keys changed since it was taken (each one's key and
+ * about 40 bytes: hxq_stats.snapshot_bytes), and nothing while none is
+ * open.
+ *
+ * hxq_snapshot is HXQ_E_BUSY inside a transaction (a snapshot holds
+ * committed state). While snapshots are open, writes may be HXQ_E_NOMEM
+ * for a preimage (before anything is written); compaction, hxq_close and
+ * hxq_refresh are HXQ_E_BUSY. A snapshot's iterators walk its view (CRC
+ * checked, as hxq_iter_next does) and never make writes busy. Values
+ * hxq_snap_get_alloc returns are freed with hxq_free on the database.
+ */
+typedef struct hxq_snap hxq_snap;
+
+hxq_status hxq_snapshot(hxq_db *db, hxq_snap **out);
+hxq_status hxq_snap_get(hxq_snap *s, const void *key, uint32_t klen, void *buf, uint32_t cap,
+                        uint32_t *vlen);
+hxq_status hxq_snap_get_alloc(hxq_snap *s, const void *key, uint32_t klen, void **val,
+                              uint32_t *vlen);
+hxq_status hxq_snap_exists(hxq_snap *s, const void *key, uint32_t klen);
+uint64_t hxq_snap_count(const hxq_snap *s);
+/* An iterator over the snapshot's keys, as hxq_iter_open's (then
+ * hxq_iter_next, hxq_iter_value, hxq_iter_close). */
+hxq_status hxq_snap_iter_open(hxq_snap *s, hxq_iter **out);
+/* HXQ_E_BUSY (nothing done) while one of its iterators is open. NULL is
+ * HXQ_OK. */
+hxq_status hxq_snap_close(hxq_snap *s);
 
 /* ---- the change feed ------------------------------------------------------------ */
 

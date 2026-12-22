@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1100,3 +1100,83 @@ Decided (2026-12-21): Phase 12 is **value compression**: values stored compresse
     Mutation checks: 10 of 11 planted bugs caught, 2 of them after that test was added (a compaction compressing below `compress_min`, and one ignoring the 1/16 rule). The one that survives compresses again a value already compressed, which decodes and re-encodes to the same record.
 
 Not in this phase: compressing keys, compressing across records (a shared dictionary), other codecs, and choosing per collection.
+
+## 19. Phase 13: snapshots
+
+Decided (2026-12-21): Phase 13 is **snapshots**: a consistent read view of the database at a moment (gets and iteration), kept while writes go on, for backups and long reads without stopping the writer. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### How it works
+
+* **The log holds still below a snapshot's end.** The log is append-only, and nothing cuts it back below a point a snapshot was taken at:
+  * a failed write cuts back only its own record;
+  * a rollback cuts back to its transaction's start, and a snapshot is not taken inside a transaction (below).
+  * So a snapshot is the log's end, **E**, and every record before E stays where it is.
+* **What changes is the key index**, in place. A snapshot keeps the **preimage** of every key changed since it was taken: the first time a write after the snapshot touches a key (put or delete), the snapshot records what that key held at the snapshot. That is its record's offset (always before E), or "absent".
+  * Each preimage holds its own copy of the key, in an arena of the snapshot's. So nothing it holds points at a record after E, which a rollback could cut away.
+  * The preimages are kept in an `hxq_index` whose key reads come from that arena, so lookups by key cost what the database's own do.
+* **A lookup in a snapshot**: the key's preimage if it has one, otherwise the database's key index. A key with no preimage has not changed since the snapshot, so the index still points at its record from before E.
+* **Iterating a snapshot** walks the log up to E and gives each PUT record that a lookup in the snapshot points at, as plain iteration does, CRC-checked.
+* **Cost** *(default)*: memory in proportion to the keys changed since the snapshot (each change's key, and about 40 bytes), and one lookup per open snapshot on every write. Nothing at all while no snapshot is open.
+  * Copying the whole key index at the snapshot instead would cost memory in proportion to every key, and time to copy it. That is not done.
+
+### Rules *(default)*
+
+* `hxq_snapshot` is `HXQ_E_BUSY` inside a transaction: it takes committed state only.
+* **While a snapshot is open**:
+  * writes, transactions, syncs, checkpoints, iterators and feeds work as usual; a snapshot's own iterators never make writes `HXQ_E_BUSY`;
+  * a write may be `HXQ_E_NOMEM` for a preimage, before anything is written;
+  * compaction, `hxq_close` and `hxq_refresh` (a shared reader's, which changes the index without writes) are `HXQ_E_BUSY`.
+* **Documents**: a snapshot reads the documents' keys like any others, but the documents layer's view (collections, queries) of a snapshot is not in this phase.
+
+### The API
+
+```c
+typedef struct hxq_snap hxq_snap;
+hxq_status hxq_snapshot(hxq_db *db, hxq_snap **out);
+hxq_status hxq_snap_get(hxq_snap *s, const void *key, uint32_t klen, void *buf, uint32_t cap, uint32_t *vlen);
+hxq_status hxq_snap_get_alloc(hxq_snap *s, const void *key, uint32_t klen, void **val, uint32_t *vlen);
+hxq_status hxq_snap_exists(hxq_snap *s, const void *key, uint32_t klen);
+uint64_t   hxq_snap_count(const hxq_snap *s);
+hxq_status hxq_snap_iter_open(hxq_snap *s, hxq_iter **out);  /* then hxq_iter_next / _value / _close */
+hxq_status hxq_snap_close(hxq_snap *s);                       /* HXQ_E_BUSY while its iterators are open */
+```
+
+### Milestones (each a separate commit)
+
+35. **Snapshots**: the preimages, the lookups, gets and iteration, the rules, and the stats (`hxq_stats.snapshots` and `snapshot_bytes`). Tests (`tests/snapshot.c`):
+    * random writes, deletes and transactions (committed and rolled back) with several snapshots open, taken at different moments: each one equals a model of the database as it was when it was taken, by get and by iteration, all along;
+    * a snapshot iterated while writes go on;
+    * the rules (busy, a snapshot in a transaction);
+    * compressed values;
+    * every allocation failing (a write that cannot record its preimage writes nothing), with `tests/nomem.c`'s script taking a snapshot.
+
+    Done. The snapshots are in `src/hxq_db.c`, beside the iterators they share. Changes and findings:
+    * **The preimages' index is an `hxq_index` like the database's**, with a key reader of its own: an entry's offset is a position in the snapshot's arena, where the old record's offset (8 bytes) is followed by the key. So lookups and collisions work exactly as the database's own, and nothing a preimage holds can be cut away.
+    * **A write records the preimages before it appends** (after its other reservations): it looks the key up once in the database's index, then gives that to every open snapshot that has none for it. A snapshot that records one before another runs out of memory keeps it; it is true either way.
+    * **A rollback needs nothing from the snapshots**: a preimage says what the key held at the snapshot, which a rollback does not change, and the records it points at are before the snapshot's end, which a rollback (of a transaction begun after the snapshot) does not reach.
+    * **Snapshot iterators share `hxq_iter`**: a snapshot pointer gives its end and its lookups. They count against their snapshot (`hxq_snap_close` waits for them), not against the database, so they never make writes busy.
+    * **Automatic compaction steps** do not run while a snapshot is open, as a compaction cannot.
+    * **The hash index gained `hxq__index_bytes`**, for `snapshot_bytes`.
+
+    Tests:
+    * `tests/snapshot.c` (6):
+      * up to four snapshots, taken and closed at random over 60 rounds of random writes, deletes, transactions (a third rolled back), syncs and checkpoints, each checked by get, get_alloc, exists, count and iteration against a model of its moment after every round; with values compressed too;
+      * a snapshot's iterator read through 3 writes after each entry;
+      * the rules (in a transaction, compaction, close, a shared reader's refresh, a second snapshot beside an iterator, arguments);
+      * every allocation failing (two snapshots, writes between: a failed write leaves the log and the keys as they were, every snapshot stays its model).
+    * `tests/nomem.c`: a snapshot taken, writes after it, and the snapshot checked, in its script.
+
+    Mutation checks: 17 of 19 planted bugs caught. The two that survive cannot change a result:
+    * stopping the preimage loop at the first snapshot that already has the key's: snapshots are listed newest first, and every older one was open at the write that gave the newest its preimage, so they all have one too;
+    * a snapshot's iterator walking past its end: no record there can match the snapshot's lookups, which all point before it, so the walk only reads more.
+36. **Backups from a snapshot**:
+    * `hxq_snap_copy_to(snap, dst)`: a compacted copy of the snapshot into an empty storage, while writes go on. With `HXQ_SNAP_SYNCED` (a sync first), it also records a feed position, the snapshot's end, so a replica can start from the copy and follow the feed from there.
+    * `hxq_snap_copy_begin` / `_step`, in steps like compaction.
+    * **The tool**: `backup` uses it, so it no longer switches the handle to the copy, and it prints the position.
+    * **Ordered iteration of a snapshot** (`hxq_snap_iter_open_range`), from the database's ordered index and the preimages *(default)*.
+    * Tests:
+      * a copy equal to its snapshot under writes;
+      * a replica started from a copy and its position equal to the primary;
+      * the copy cut by a power cut (`tests/crash.c`).
+
+Not in this phase: the documents layer's view of a snapshot, snapshots on a shared reader across refreshes, and snapshots kept across a close.

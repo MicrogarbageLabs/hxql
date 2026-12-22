@@ -297,6 +297,9 @@ void hxq__index_each(const hxq_index *ix,
 
 size_t hxq__index_count(const hxq_index *ix);
 
+/* Its memory: buckets and pool. */
+size_t hxq__index_bytes(const hxq_index *ix);
+
 /* The live records' total size: (20 + klen + vlen) summed over the keys. */
 uint64_t hxq__index_live_bytes(const hxq_index *ix);
 

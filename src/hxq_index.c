@@ -153,6 +153,12 @@ hxq_status hxq__index_init(hxq_index *ix, hxq_mem *mem, uint32_t initial,
     return HXQ_OK;
 }
 
+size_t hxq__index_bytes(const hxq_index *ix)
+{
+    uint32_t cap = (uint32_t)hxds_avlhash_capacity(&ix->h);
+    return (size_t)cap * sizeof(uint32_t) + pool_bytes(cap);
+}
+
 void hxq__index_free(hxq_index *ix)
 {
     if (!ix || !ix->mem)

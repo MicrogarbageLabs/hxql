@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** twelve phases are done.
+**Status:** twelve phases are done, and the thirteenth (snapshots) has begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -108,6 +108,12 @@ one.
   refused with `HXQ_E_CORRUPT`, and the file is left untouched.
 * **Iterators freeze the store.** While one is open, writes and
   `hxq_close` return `HXQ_E_BUSY`; reads still work.
+* **Snapshots don't.** `hxq_snapshot` takes a consistent read view of the
+  database (`hxq_snap_get`, `hxq_snap_exists`, `hxq_snap_count`,
+  `hxq_snap_iter_open`) that stays as it was while writes, transactions and
+  syncs go on, and its iterators never make writes busy. It costs memory
+  only for the keys written since it was taken (`snapshot_bytes` in the
+  stats). While one is open, compaction and `hxq_close` wait for it.
 * **Ordered iteration costs memory.** `hxq_iter_open` walks the log in no
   order. A range or prefix iterator goes in key order (bytewise; write
   numbers big-endian), on an ordered index the first one builds and every

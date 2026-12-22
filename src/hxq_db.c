@@ -117,6 +117,8 @@ struct hxq_db
     uint32_t feeds;   /* open change feeds: close and compaction are BUSY */
     compaction cp;    /* an incremental compaction, if cp.on */
     uint32_t *lz;     /* compress_min: the encoder's table (HXQ_LZ_TABLE) */
+    hxq_snap *snaps;  /* open snapshots: each write records their preimages */
+    uint32_t nsnaps;
     uint64_t compress_in, compress_out; /* values compressed, and to what */
 };
 
@@ -129,6 +131,7 @@ struct hxq_db
 struct hxq_iter
 {
     hxq_db *db;
+    hxq_snap *snap; /* a snapshot's iterator: its view, up to its end */
     size_t size;   /* its allocation */
     int ordered;   /* from hxq_iter_open_range / _prefix */
     int reverse;
@@ -1268,7 +1271,7 @@ hxq_status hxq_close(hxq_db *db)
     hxq_status s = HXQ_OK;
     if (!db)
         return HXQ_OK;
-    if (db->iters || db->docs || db->feeds)
+    if (db->iters || db->docs || db->feeds || db->nsnaps)
         return HXQ_E_BUSY; /* they hold pointers into the handle */
     if (db->txn)
         s = hxq__rollback_raw(db);
@@ -1542,13 +1545,15 @@ hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
 }
 
 static hxq_status step(hxq_db *db, uint64_t budget, int *done);
+static hxq_status snaps_before_write(hxq_db *db, const void *key, uint32_t klen);
+static uint64_t snaps_bytes(const hxq_db *db);
 
 /* hxq_options.compact_step_bytes: a step after a write, when one can run. */
 static void auto_step(hxq_db *db)
 {
     int done;
     if (!db->cp.on || !db->opt.compact_step_bytes || db->txn || db->iters || db->feeds ||
-        db->docs || db->failed)
+        db->docs || db->failed || db->nsnaps)
         return;
     step(db, db->opt.compact_step_bytes, &done); /* (its failures: see hxql.h) */
 }
@@ -1597,6 +1602,8 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
         s = ord_reserve(db, 1);
     if (s == HXQ_OK)
         s = undo_prepare(db, key, klen, &u);
+    if (s == HXQ_OK && db->snaps)
+        s = snaps_before_write(db, key, klen);
     if (s == HXQ_OK)
         s = append_record(db, HXQ_OP_PUT, flags, key, klen, sval, svlen, &off);
     if (s == HXQ_OK)
@@ -1634,6 +1641,8 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
         return s; /* HXQ_NOT_FOUND: nothing to delete, nothing written */
 
     s = undo_prepare(db, key, klen, &u);
+    if (s == HXQ_OK && db->snaps)
+        s = snaps_before_write(db, key, klen);
     if (s == HXQ_OK)
         s = append_record(db, HXQ_OP_DELETE, 0, key, klen, NULL, 0, &off);
     if (s == HXQ_OK)
@@ -1847,6 +1856,8 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->epoch = db->epoch;
     out->compress_in = db->compress_in;
     out->compress_out = db->compress_out;
+    out->snapshots = db->nsnaps;
+    out->snapshot_bytes = snaps_bytes(db);
     if (db->cp.on) {
         out->compact_copied = db->cp.copied;
         out->compact_left = db->end - db->cp.pos;
@@ -1917,8 +1928,10 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
         return HXQ_E_INVALID;
     if (db->failed)
         return HXQ_E_IO;
-    if (db->iters)
-        return HXQ_E_BUSY; /* it relies on the index holding still */
+    if (db->iters || db->nsnaps)
+        return HXQ_E_BUSY; /* it relies on the index holding still (and a
+                              refresh changes it without writes, so with no
+                              preimages) */
     if (notes)
         notes_start(db);
     else
@@ -2161,6 +2174,10 @@ hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen)
     return s;
 }
 
+static uint64_t snap_end(const hxq_snap *sn);
+static hxq_status snap_find(hxq_snap *sn, const void *key, uint32_t klen, uint64_t *off);
+static void snap_iter_done(hxq_snap *sn);
+
 /* An ordered iterator's next node, its record CRC-checked, into it->cur. */
 static hxq_status ord_step(hxq_iter *it)
 {
@@ -2200,9 +2217,10 @@ static hxq_status ord_step(hxq_iter *it)
 static hxq_status iter_step(hxq_iter *it)
 {
     hxq_db *db = it->db;
+    uint64_t end = it->snap ? snap_end(it->snap) : db->end;
     if (it->ordered)
         return ord_step(it);
-    while (it->pos < db->end) {
+    while (it->pos < end) {
         uint64_t off = it->pos, kat = off + HXQ_RECORD_HEADER_SIZE, live;
         uint32_t crc;
         hxq_status s = read_header(db, off, it->hdr, &it->r);
@@ -2219,7 +2237,8 @@ static hxq_status iter_step(hxq_iter *it)
             return s;
         if (crc != it->r.crc)
             return HXQ_E_CORRUPT;
-        s = hxq__index_find(db->ix, it->key, it->r.klen, &live);
+        s = it->snap ? snap_find(it->snap, it->key, it->r.klen, &live)
+                     : hxq__index_find(db->ix, it->key, it->r.klen, &live);
         if (s == HXQ_NOT_FOUND || (s == HXQ_OK && live != off))
             continue; /* deleted, or overwritten later in the log */
         if (s != HXQ_OK)
@@ -2275,8 +2294,284 @@ void hxq_iter_close(hxq_iter *it)
     if (!it)
         return;
     db = it->db;
-    db->iters--;
+    if (it->snap)
+        snap_iter_done(it->snap);
+    else
+        db->iters--;
     hxq__free(&db->mem, it, it->size);
+}
+
+/* ---- snapshots --------------------------------------------------------------- */
+
+/*
+ * A snapshot is the log's end when it was taken, and the preimage of
+ * every key a write has changed since: what the key held at the snapshot
+ * (its record's offset, before that end, or none). Each preimage is
+ * [old offset u64][the key] in the snapshot's arena, found by key through
+ * an hxq_index whose entries' offsets are arena positions and whose key
+ * reads come from the arena: no preimage points at a record after the
+ * end, which a rollback could cut away.
+ */
+#define PRE_NONE UINT64_MAX
+#define PRE_HEAD 8
+
+struct hxq_snap
+{
+    hxq_db *db;
+    hxq_snap *next;   /* the handle's list */
+    uint64_t end;     /* the log's end when it was taken */
+    uint64_t count;   /* its keys */
+    hxq_index pre;    /* key -> arena position of its preimage */
+    uint8_t *arena;
+    size_t used, cap;
+    uint32_t iters;   /* its open iterators */
+};
+
+static uint64_t snap_end(const hxq_snap *sn)
+{
+    return sn->end;
+}
+
+static void snap_iter_done(hxq_snap *sn)
+{
+    sn->iters--;
+}
+
+static hxq_status arena_read(void *ctx, uint64_t at, uint32_t pos, void *buf, uint32_t n)
+{
+    hxq_snap *sn = (hxq_snap *)ctx;
+    memcpy(buf, sn->arena + (size_t)at + PRE_HEAD + pos, n);
+    return HXQ_OK;
+}
+
+/* Where key's record is in the snapshot's view (HXQ_NOT_FOUND: absent). */
+static hxq_status snap_find(hxq_snap *sn, const void *key, uint32_t klen, uint64_t *off)
+{
+    uint64_t at, old;
+    hxq_status s = hxq__index_find(&sn->pre, key, klen, &at);
+    if (s == HXQ_NOT_FOUND) /* unchanged since: the index has it as it was */
+        return hxq__index_find(sn->db->ix, key, klen, off);
+    if (s != HXQ_OK)
+        return s;
+    old = hxq__get_u64(sn->arena + (size_t)at);
+    if (old == PRE_NONE)
+        return HXQ_NOT_FOUND;
+    *off = old;
+    return HXQ_OK;
+}
+
+/* Before a write of key: every open snapshot that has no preimage of it
+ * records one (what the key holds now). HXQ_E_NOMEM writes nothing; a
+ * preimage recorded for another snapshot before it stays, true as ever. */
+static hxq_status snaps_before_write(hxq_db *db, const void *key, uint32_t klen)
+{
+    hxq_snap *sn;
+    uint64_t now = PRE_NONE;
+    int looked = 0;
+    for (sn = db->snaps; sn; sn = sn->next) {
+        uint64_t at;
+        size_t need = PRE_HEAD + (size_t)klen;
+        hxq_status s = hxq__index_find(&sn->pre, key, klen, &at);
+        if (s == HXQ_OK)
+            continue; /* changed before: its preimage stands */
+        if (s != HXQ_NOT_FOUND)
+            return s;
+        if (!looked) {
+            s = hxq__index_find(db->ix, key, klen, &now);
+            if (s == HXQ_NOT_FOUND)
+                now = PRE_NONE;
+            else if (s != HXQ_OK)
+                return s;
+            looked = 1;
+        }
+        if (need > sn->cap - sn->used) {
+            size_t nc = sn->cap ? sn->cap : 1024;
+            uint8_t *p;
+            while (nc - sn->used < need) {
+                if (nc > (size_t)-1 / 2)
+                    return HXQ_E_NOMEM;
+                nc *= 2;
+            }
+            p = (uint8_t *)hxq__realloc(&db->mem, sn->arena, sn->cap, nc);
+            if (!p)
+                return HXQ_E_NOMEM;
+            sn->arena = p;
+            sn->cap = nc;
+        }
+        s = hxq__index_reserve(&sn->pre, hxq__index_count(&sn->pre) + 1);
+        if (s != HXQ_OK)
+            return s;
+        at = sn->used;
+        hxq__put_u64(sn->arena + (size_t)at, now);
+        memcpy(sn->arena + (size_t)at + PRE_HEAD, key, klen);
+        s = hxq__index_put(&sn->pre, key, klen, at, 0);
+        if (s != HXQ_OK)
+            return s; /* (never: room was made, and the key is new to it) */
+        sn->used += need;
+    }
+    return HXQ_OK;
+}
+
+static uint64_t snaps_bytes(const hxq_db *db)
+{
+    const hxq_snap *sn;
+    uint64_t n = 0;
+    for (sn = db->snaps; sn; sn = sn->next)
+        n += sizeof *sn + sn->cap + hxq__index_bytes(&sn->pre);
+    return n;
+}
+
+hxq_status hxq_snapshot(hxq_db *db, hxq_snap **out)
+{
+    hxq_snap *sn;
+    hxq_status s;
+    if (!out)
+        return HXQ_E_INVALID;
+    *out = NULL;
+    if (!db)
+        return HXQ_E_INVALID;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (db->txn)
+        return HXQ_E_BUSY; /* committed state only */
+    sn = (hxq_snap *)hxq__alloc(&db->mem, sizeof *sn);
+    if (!sn)
+        return HXQ_E_NOMEM;
+    memset(sn, 0, sizeof *sn);
+    s = hxq__index_init(&sn->pre, &db->mem, 0, NULL, arena_read, sn);
+    if (s != HXQ_OK) {
+        hxq__free(&db->mem, sn, sizeof *sn);
+        return s;
+    }
+    sn->db = db;
+    sn->end = db->end;
+    sn->count = hxq__index_count(db->ix);
+    sn->next = db->snaps;
+    db->snaps = sn;
+    db->nsnaps++;
+    *out = sn;
+    return HXQ_OK;
+}
+
+hxq_status hxq_snap_close(hxq_snap *sn)
+{
+    hxq_db *db;
+    hxq_snap **p;
+    if (!sn)
+        return HXQ_OK;
+    if (sn->iters)
+        return HXQ_E_BUSY;
+    db = sn->db;
+    for (p = &db->snaps; *p != sn; p = &(*p)->next)
+        ;
+    *p = sn->next;
+    db->nsnaps--;
+    hxq__index_free(&sn->pre);
+    hxq__free(&db->mem, sn->arena, sn->cap);
+    hxq__free(&db->mem, sn, sizeof *sn);
+    return HXQ_OK;
+}
+
+/* key's record in the snapshot, its header checked. */
+static hxq_status snap_record(hxq_snap *sn, const void *key, uint32_t klen, uint64_t *off,
+                              uint8_t hdr[HXQ_RECORD_HEADER_SIZE], hxq_record *r)
+{
+    hxq_status s;
+    if (!sn)
+        return HXQ_E_INVALID;
+    s = check_key(sn->db, key, klen);
+    if (s == HXQ_OK)
+        s = snap_find(sn, key, klen, off);
+    if (s == HXQ_OK)
+        s = read_header(sn->db, *off, hdr, r);
+    if (s == HXQ_OK && (r->op != HXQ_OP_PUT || r->klen != klen))
+        s = HXQ_E_CORRUPT;
+    return s;
+}
+
+hxq_status hxq_snap_get(hxq_snap *sn, const void *key, uint32_t klen, void *buf, uint32_t cap,
+                        uint32_t *vlen)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    uint64_t off;
+    uint32_t len = 0;
+    hxq_status s = snap_record(sn, key, klen, &off, hdr, &r);
+    if (s == HXQ_OK)
+        s = value_len(sn->db, off, &r, &len);
+    if (s != HXQ_OK)
+        return s;
+    if (vlen)
+        *vlen = len;
+    if (len > cap || (len && !buf))
+        return HXQ_E_TOO_LARGE;
+    return read_value(sn->db, off, hdr, &r, buf);
+}
+
+hxq_status hxq_snap_get_alloc(hxq_snap *sn, const void *key, uint32_t klen, void **val,
+                              uint32_t *vlen)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE], *block;
+    hxq_record r;
+    uint64_t off;
+    uint32_t len = 0;
+    hxq_status s;
+    if (!val)
+        return HXQ_E_INVALID;
+    *val = NULL;
+    s = snap_record(sn, key, klen, &off, hdr, &r);
+    if (s == HXQ_OK)
+        s = value_len(sn->db, off, &r, &len);
+    if (s != HXQ_OK)
+        return s;
+    if (vlen)
+        *vlen = len;
+    if (len == 0)
+        return read_value(sn->db, off, hdr, &r, NULL);
+    block = (uint8_t *)hxq__alloc(&sn->db->mem, (size_t)len + ALLOC_PREFIX);
+    if (!block)
+        return HXQ_E_NOMEM;
+    hxq__put_u32(block, len);
+    s = read_value(sn->db, off, hdr, &r, block + ALLOC_PREFIX);
+    if (s != HXQ_OK) {
+        hxq__free(&sn->db->mem, block, (size_t)len + ALLOC_PREFIX);
+        return s;
+    }
+    *val = block + ALLOC_PREFIX; /* freed with hxq_free(db, ...) */
+    return HXQ_OK;
+}
+
+hxq_status hxq_snap_exists(hxq_snap *sn, const void *key, uint32_t klen)
+{
+    uint64_t off;
+    hxq_status s;
+    if (!sn)
+        return HXQ_E_INVALID;
+    s = check_key(sn->db, key, klen);
+    return s == HXQ_OK ? snap_find(sn, key, klen, &off) : s;
+}
+
+uint64_t hxq_snap_count(const hxq_snap *sn)
+{
+    return sn ? sn->count : 0;
+}
+
+hxq_status hxq_snap_iter_open(hxq_snap *sn, hxq_iter **out)
+{
+    hxq_status s;
+    if (!out)
+        return HXQ_E_INVALID;
+    *out = NULL;
+    if (!sn)
+        return HXQ_E_INVALID;
+    if (sn->iters == (uint32_t)-1)
+        return HXQ_E_BUSY;
+    s = iter_new(sn->db, 0, out);
+    if (s != HXQ_OK)
+        return s;
+    (*out)->snap = sn;
+    sn->iters++;
+    return HXQ_OK;
 }
 
 /* ---- compaction ------------------------------------------------------------- */
@@ -2442,8 +2737,8 @@ static hxq_status compact_check(hxq_db *db)
         return HXQ_E_IO;
     if (db->readonly)
         return HXQ_E_READONLY;
-    if (db->iters || db->txn || db->feeds)
-        return HXQ_E_BUSY;
+    if (db->iters || db->txn || db->feeds || db->nsnaps)
+        return HXQ_E_BUSY; /* (a snapshot's records must not move) */
     return HXQ_OK;
 }
 
