@@ -91,6 +91,10 @@ typedef struct hxq_options
                                      database is format 6.0; NULL (the
                                      default) = nothing expires */
     void *clock_ctx;
+    uint32_t purge_step_bytes;    /* with a clock: every put and delete also
+                                     does a purge step of this budget
+                                     (hxq_purge_step); 0 (the default) =
+                                     none */
 } hxq_options;
 
 #define HXQ_CHECKPOINT_NEVER 0xFFFFFFFFu
@@ -248,6 +252,21 @@ hxq_status hxq_put_expiring(hxq_db *db, const void *key, uint32_t klen, const vo
  * has expired. */
 hxq_status hxq_expires(hxq_db *db, const void *key, uint32_t klen, uint64_t *at);
 
+/*
+ * Purge expired keys: walk the log from where the last step stopped, at
+ * most `budget` bytes of it, and delete each key whose own record there
+ * has expired (an ordinary DELETE: the change feed, replicas, snapshots
+ * and hxq_count see it as one). *purged (if not NULL): how many. *done
+ * (if not NULL) at the log's end: the pass is over, and the next step
+ * starts another from its start (as one does after a compaction, and the
+ * first of a handle). A pass that began there has seen every record.
+ * A failure stops at that record, for the next step. HXQ_E_INVALID
+ * without a clock or with budget 0; HXQ_E_BUSY in a transaction or with
+ * an iterator open; HXQ_E_READONLY. Before 6.0 nothing can expire: *done
+ * at once.
+ */
+hxq_status hxq_purge_step(hxq_db *db, uint64_t budget, uint64_t *purged, int *done);
+
 hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
                    const void *val, uint32_t vlen);
 /* HXQ_NOT_FOUND if the key is absent (and nothing is written). */
@@ -308,6 +327,7 @@ typedef struct hxq_stats
     uint64_t compress_in;     /* bytes of values this handle's puts stored
                                  compressed ... */
     uint64_t compress_out;    /* ... and what they took (prefix included) */
+    uint64_t purged;          /* keys this handle deleted by purging */
     uint32_t snapshots;       /* open snapshots ... */
     uint64_t snapshot_bytes;  /* ... and the memory their preimages take */
 } hxq_stats;

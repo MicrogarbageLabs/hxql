@@ -121,6 +121,11 @@ struct hxq_db
     hxq_snap *snaps;  /* open snapshots: each write records their preimages */
     uint32_t nsnaps;
     uint64_t compress_in, compress_out; /* values compressed, and to what */
+    uint64_t purge_pos;   /* hxq_purge_step: the next record to look at ... */
+    uint64_t purge_epoch; /* ... in the log of this epoch */
+    uint64_t purged;      /* keys deleted by purging */
+    int purging;          /* a purge step is writing its deletes */
+    uint8_t *purge_key;   /* max_key_len bytes, a purge's key (made when first wanted) */
 };
 
 /*
@@ -197,6 +202,8 @@ static void roll_back(hxq_db *db, uint64_t to)
         db->end = to;
     else
         db->failed = 1;
+    if (db->purge_pos > to)
+        db->purge_pos = to; /* (a purge goes on from a record's start) */
 }
 
 /* The index reads keys back from the log: a key starts right after its
@@ -1025,6 +1032,7 @@ static void db_free(hxq_db *db)
         hxq__free(&mem, db->ix, sizeof *db->ix);
     }
     hxq__free(&mem, db->keybuf, db->opt.max_key_len);
+    hxq__free(&mem, db->purge_key, db->opt.max_key_len);
     hxq__free(&mem, db->scratch, SCRATCH);
     hxq__free(&mem, db->undo, db->undo_cap * sizeof *db->undo);
     hxq__free(&mem, db->notes, db->notes_cap * sizeof *db->notes);
@@ -1576,6 +1584,8 @@ hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
 }
 
 static hxq_status step(hxq_db *db, uint64_t budget, int *done);
+static hxq_status hide_expired(hxq_db *db, uint64_t off,
+                               const uint8_t hdr[HXQ_RECORD_HEADER_SIZE], const hxq_record *r);
 static hxq_status snaps_before_write(hxq_db *db, const void *key, uint32_t klen);
 static uint64_t snaps_bytes(const hxq_db *db);
 
@@ -1583,10 +1593,88 @@ static uint64_t snaps_bytes(const hxq_db *db);
 static void auto_step(hxq_db *db)
 {
     int done;
+    if (db->purging)
+        return; /* a purge's own deletes: nothing moves under it */
+    if (db->opt.purge_step_bytes && db->opt.clock && !db->txn && !db->iters && !db->failed &&
+        !db->readonly)
+        hxq_purge_step(db, db->opt.purge_step_bytes, NULL, NULL); /* (failures: hxql.h) */
     if (!db->cp.on || !db->opt.compact_step_bytes || db->txn || db->iters || db->feeds ||
         db->docs || db->failed || db->nsnaps)
         return;
     step(db, db->opt.compact_step_bytes, &done); /* (its failures: see hxql.h) */
+}
+
+hxq_status hxq_purge_step(hxq_db *db, uint64_t budget, uint64_t *purged, int *done)
+{
+    uint64_t used = 0, n = 0;
+    hxq_status s = HXQ_OK;
+    if (purged)
+        *purged = 0;
+    if (done)
+        *done = 0;
+    if (!db || budget == 0 || !db->opt.clock)
+        return HXQ_E_INVALID;
+    if (db->readonly)
+        return HXQ_E_READONLY;
+    if (db->failed)
+        return HXQ_E_IO;
+    if (db->txn || db->iters || db->purging)
+        return HXQ_E_BUSY;
+    if (db->major < HXQ_FORMAT_EXPIRY) { /* nothing here can expire */
+        if (done)
+            *done = 1;
+        return HXQ_OK;
+    }
+    if (!db->purge_key) {
+        db->purge_key = (uint8_t *)hxq__alloc(&db->mem, db->opt.max_key_len);
+        if (!db->purge_key)
+            return HXQ_E_NOMEM;
+    }
+    if (db->purge_epoch != db->epoch || db->purge_pos < HXQ_HEADER_SIZE ||
+        db->purge_pos > db->end) { /* a new log (a compaction): from its start */
+        db->purge_epoch = db->epoch;
+        db->purge_pos = HXQ_HEADER_SIZE;
+    }
+    db->purging = 1;
+    while (db->purge_pos < db->end && used < budget) {
+        uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+        hxq_record r;
+        uint64_t off = db->purge_pos, size, live;
+        s = read_header(db, off, hdr, &r);
+        if (s != HXQ_OK)
+            break;
+        size = r.op == HXQ_OP_SYNC ? msize(db)
+                                   : HXQ_RECORD_HEADER_SIZE + (uint64_t)r.klen + r.vlen;
+        if (r.op == HXQ_OP_PUT && (r.flags & HXQ_REC_EXPIRES)) {
+            s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, db->purge_key, r.klen);
+            if (s == HXQ_OK)
+                s = hxq__index_find(db->ix, db->purge_key, r.klen, &live);
+            if (s == HXQ_OK && live == off) { /* the key's own: expired? */
+                s = hide_expired(db, off, hdr, &r);
+                if (s == HXQ_NOT_FOUND) {
+                    s = hxq__delete_raw(db, db->purge_key, r.klen);
+                    if (s == HXQ_OK)
+                        n++;
+                }
+            } else if (s == HXQ_NOT_FOUND || s == HXQ_OK) {
+                s = HXQ_OK; /* deleted or written again since */
+            }
+            if (s != HXQ_OK)
+                break; /* (this record again at the next step) */
+        }
+        db->purge_pos += size;
+        used += size;
+    }
+    db->purging = 0;
+    db->purged += n;
+    if (purged)
+        *purged = n;
+    if (s == HXQ_OK && db->purge_pos >= db->end) {
+        db->purge_pos = HXQ_HEADER_SIZE; /* the pass is over: the next from the start */
+        if (done)
+            *done = 1;
+    }
+    return s;
 }
 
 hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
@@ -1982,6 +2070,7 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->epoch = db->epoch;
     out->compress_in = db->compress_in;
     out->compress_out = db->compress_out;
+    out->purged = db->purged;
     out->snapshots = db->nsnaps;
     out->snapshot_bytes = snaps_bytes(db);
     if (db->cp.on) {

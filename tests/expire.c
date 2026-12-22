@@ -603,4 +603,327 @@ HXTEST(allocation_failures, .timeout_ms = 120000)
     }
 }
 
+/* ---- purging (milestone 40) ---------------------------------------------------------------- */
+
+/* What the model has as a record but not visible: what a purge may delete. */
+static int purgeable(const model *m)
+{
+    int k, n = 0;
+    for (k = 0; k < NK; k++)
+        n += m->live[k] && !visible(m, k);
+    return n;
+}
+
+/* After a purge step: the keys it deleted are gone from the model too
+ * (the records left, read with an iterator that shows expired keys). */
+static void follow_purge(hxq_db *db, model *m)
+{
+    hxq_iter *it = NULL;
+    const void *key;
+    uint32_t kl, vl;
+    int there[NK], k;
+    hxq_status s;
+    memset(there, 0, sizeof there);
+    HXREQUIRE_EQ_INT(hxq__iter_open_all(db, &it), HXQ_OK);
+    while ((s = hxq_iter_next(it, &key, &kl, &vl)) == HXQ_OK) {
+        k = key_index(key, kl);
+        if (k >= 0)
+            there[k] = 1;
+    }
+    HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+    hxq_iter_close(it);
+    for (k = 0; k < NK; k++) {
+        if (m->live[k] && !there[k]) {
+            HXREQUIRE(!visible(m, k)); /* only what had expired */
+            m->live[k] = 0;
+        }
+        HXREQUIRE(there[k] == m->live[k]);
+    }
+}
+
+/* A whole pass with nothing written between steps: every expired key goes. */
+static uint64_t whole_pass(hxq_db *db, model *m)
+{
+    uint64_t total = 0;
+    int done = 0, k, passes;
+    for (passes = 0; passes < 2; passes++) { /* the end of the one going, then one whole */
+        done = 0;
+        while (!done) {
+            uint64_t n = 0;
+            HXREQUIRE_EQ_INT(hxq_purge_step(db, 1 + rnd() % 2000, &n, &done), HXQ_OK);
+            total += n;
+        }
+    }
+    for (k = 0; k < NK; k++)
+        if (!visible(m, k))
+            m->live[k] = 0;
+    return total;
+}
+
+/* Purge steps of random budgets between random writes (the clock moving
+ * on); now and then a whole pass with nothing between: then hxq_count is
+ * exactly the visible keys. A replica follows the feed, purges and all. */
+HXTEST(purging_against_a_model, .timeout_ms = 300000)
+{
+    hxq_db *db = NULL, *rep = NULL;
+    hxq_stats st;
+    int round, passes = 0;
+    uint64_t purged = 0;
+    memset(&now_m, 0, sizeof now_m);
+    now = 1000;
+    rng = 31;
+    HXREQUIRE_EQ_INT(open_db(0, 1, NULL, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_db(0, 1, NULL, &rep), HXQ_OK);
+    for (round = 0; round < 60; round++) {
+        int i, k;
+        churn(db, &now_m, 10 + (int)(rnd() % 10));
+        for (i = 0; i < 6; i++) { /* steps, writes between */
+            uint64_t n = 0;
+            int done = 0, before = purgeable(&now_m);
+            uint64_t count0 = hxq_count(db);
+            HXREQUIRE_EQ_INT(hxq_purge_step(db, 1 + rnd() % 800, &n, &done), HXQ_OK);
+            purged += n;
+            HXREQUIRE(n <= (uint64_t)before);
+            HXREQUIRE_EQ_UINT(hxq_count(db), count0 - n);
+            follow_purge(db, &now_m);
+            HXREQUIRE_EQ_INT(purgeable(&now_m), before - (int)n);
+            write_one(db, &now_m);
+        }
+        /* what reads see is the same whatever was purged */
+        {
+            int want[NK], n = sorted_visible(&now_m, NULL, want);
+            hxq_iter *it = NULL;
+            HXREQUIRE_EQ_INT(hxq_iter_open_range(db, NULL, 0, NULL, 0, 0, &it), HXQ_OK);
+            iter_is(it, &now_m, want, n);
+        }
+        if (round % 4 == 3) {
+            purged += whole_pass(db, &now_m);
+            passes++;
+            matches(db, &now_m); /* the count exact too */
+            if (round % 8 == 7) /* a compaction: the next pass from the copy's start */
+                HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
+        }
+        HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_replicate(db, rep, 0, NULL), HXQ_OK);
+        HXREQUIRE_EQ_UINT(hxq_count(rep), hxq_count(db) + 1); /* (+ its position) */
+        for (k = 0; k < NK; k++) {
+            char name[200];
+            uint32_t nl = kname(k, name);
+            HXREQUIRE_EQ_INT(hxq_exists(rep, name, nl), hxq_exists(db, name, nl));
+        }
+    }
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.purged, purged);
+    hxtests_note("%llu keys purged, %d whole passes", (unsigned long long)purged, passes);
+    HXCHECK(purged > 100 && passes == 15);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(rep), HXQ_OK);
+}
+
+/* A snapshot from before a purge keeps the key as it was: with the clock
+ * set back, it is there in the snapshot and gone from the database. */
+HXTEST(a_snapshot_keeps_what_a_purge_deletes)
+{
+    hxq_db *db = NULL;
+    hxq_snap *sn = NULL;
+    uint8_t v[8];
+    uint32_t n = 0;
+    uint64_t purged = 0;
+    int done = 0;
+    now = 150;
+    HXREQUIRE_EQ_INT(open_db(0, 1, NULL, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put_expiring(db, "k", 1, "v", 1, 200), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put(db, "p", 1, "w", 1), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_snapshot(db, &sn), HXQ_OK);
+    now = 250;
+    HXREQUIRE_EQ_INT(hxq_purge_step(db, UINT64_MAX, &purged, &done), HXQ_OK);
+    HXCHECK(done && purged == 1);
+    HXCHECK_EQ_UINT(hxq_count(db), 1);
+    now = 150; /* back */
+    HXCHECK_EQ_INT(hxq_get(db, "k", 1, v, sizeof v, &n), HXQ_NOT_FOUND); /* deleted */
+    HXCHECK_EQ_INT(hxq_snap_get(sn, "k", 1, v, sizeof v, &n), HXQ_OK); /* as it was */
+    HXCHECK(n == 1 && v[0] == 'v');
+    HXCHECK_EQ_INT(hxq_snap_close(sn), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+static uint64_t auto_now;
+static uint64_t auto_clock(void *ctx)
+{
+    (void)ctx;
+    return auto_now;
+}
+
+/* purge_step_bytes: the writes purge as they go. */
+HXTEST(automatic_purging)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_stats st;
+    int i;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.clock = auto_clock;
+    o.purge_step_bytes = 256;
+    auto_now = 10;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    for (i = 0; i < 2000; i++) { /* keys that live 50 ticks, one tick a write */
+        char k[16];
+        int kl = sprintf(k, "s%d", i);
+        auto_now++;
+        HXREQUIRE_EQ_INT(hxq_put_expiring(db, k, (uint32_t)kl, "x", 1, auto_now + 50), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    hxtests_note("%llu purged as writes went, %llu keys left (50 live)",
+                 (unsigned long long)st.purged, (unsigned long long)hxq_count(db));
+    HXCHECK(st.purged > 1500 && hxq_count(db) < 400 && hxq_count(db) >= 50);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+HXTEST(purge_rules)
+{
+    hxq_db *db = NULL, *plain = NULL;
+    hxq_iter *it = NULL;
+    uint64_t n = 7;
+    int done = 0;
+    now = 100;
+    HXREQUIRE_EQ_INT(open_db(0, 0, NULL, &plain), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_purge_step(plain, 100, &n, &done), HXQ_E_INVALID); /* no clock */
+    HXCHECK(n == 0 && !done);
+    HXCHECK_EQ_INT(hxq_close(plain), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_db(0, 1, NULL, &db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_purge_step(NULL, 100, &n, &done), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_purge_step(db, 0, &n, &done), HXQ_E_INVALID);
+    HXREQUIRE_EQ_INT(hxq_put_expiring(db, "a", 1, "1", 1, 50), HXQ_OK); /* expired already */
+    HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_purge_step(db, 100, &n, &done), HXQ_E_BUSY);
+    HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_iter_open(db, &it), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_purge_step(db, 100, &n, &done), HXQ_E_BUSY);
+    hxq_iter_close(it);
+    HXCHECK_EQ_INT(hxq_purge_step(db, 100, NULL, NULL), HXQ_OK); /* (outputs optional) */
+    HXCHECK_EQ_UINT(hxq_count(db), 0);
+    /* a rollback that cuts below where a purge is: it goes on from there */
+    HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put_expiring(db, "b", 1, "1", 1, 50), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put_expiring(db, "c", 1, "1", 1, 60), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_commit(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_purge_step(db, 30, &n, &done), HXQ_OK); /* part way */
+    HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put_expiring(db, "d", 1, "1234567890", 10, 70), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put_expiring(db, "e", 1, "1234567890", 10, 70), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put_expiring(db, "f", 1, "12345678901234567890", 20, 80), HXQ_OK);
+    do
+        HXREQUIRE_EQ_INT(hxq_purge_step(db, 25, &n, &done), HXQ_OK);
+    while (!done);
+    do /* (a pass can begin past a record the last one deleted) */
+        HXREQUIRE_EQ_INT(hxq_purge_step(db, 25, &n, &done), HXQ_OK);
+    while (!done);
+    HXCHECK_EQ_UINT(hxq_count(db), 0);
+    /* a step keeps to its budget: one record at a time (a new database:
+     * its first records are these) */
+    {
+        hxq_db *b = NULL;
+        int i;
+        HXREQUIRE_EQ_INT(open_db(0, 1, NULL, &b), HXQ_OK);
+        for (i = 0; i < 5; i++) {
+            char k[16];
+            int kl = sprintf(k, "g%d", i);
+            HXREQUIRE_EQ_INT(hxq_put_expiring(b, k, (uint32_t)kl, "1", 1, 90), HXQ_OK);
+        }
+        for (i = 0; i < 5; i++) {
+            HXREQUIRE_EQ_INT(hxq_purge_step(b, 1, &n, &done), HXQ_OK);
+            HXCHECK_EQ_UINT(n, 1);
+            HXCHECK_EQ_UINT(hxq_count(b), (uint64_t)(4 - i));
+        }
+        HXCHECK_EQ_INT(hxq_close(b), HXQ_OK);
+    }
+    /* a walk left part way when a compaction moves the log: the next step
+     * starts at the copy's start, never inside a record of it */
+    {
+        int i, round;
+        for (round = 0; round < 20; round++) {
+            for (i = 0; i < 30; i++) {
+                char k[32];
+                int kl = sprintf(k, "h%d-%d", round, i);
+                HXREQUIRE_EQ_INT(hxq_put_expiring(db, k, (uint32_t)kl, "abc", 3,
+                                                  i % 2 ? 90 : 5000),
+                                 HXQ_OK);
+            }
+            done = 0;
+            HXREQUIRE_EQ_INT(hxq_purge_step(db, 1 + rnd() % 600, &n, &done), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
+            for (i = 0; i < 40; i++) { /* the copy grows past where the walk was */
+                char k[32];
+                int kl = sprintf(k, "j%d-%d", round, i);
+                HXREQUIRE_EQ_INT(hxq_put(db, k, (uint32_t)kl, "abcdefgh", 8), HXQ_OK);
+            }
+            do
+                HXREQUIRE_EQ_INT(hxq_purge_step(db, 1 + rnd() % 300, &n, &done), HXQ_OK);
+            while (!done);
+        }
+    }
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+/* Every allocation failing in purge steps (a snapshot open: each delete
+ * records its preimage): a failed step stops at its record and goes on;
+ * nothing visible changes, and a pass ends with exactly the visible keys. */
+HXTEST(purge_allocation_failures, .timeout_ms = 120000)
+{
+    int once;
+    for (once = 0; once <= 1; once++) {
+        long k;
+        int nomems = 0;
+        for (k = 0;; k++) {
+            counting c;
+            hxq_allocator a;
+            hxq_db *db = NULL;
+            hxq_snap *sn = NULL;
+            int done = 0, tries = 0;
+            memset(&c, 0, sizeof c);
+            c.fail_after = -1;
+            a = counting_allocator(&c, -1);
+            memset(&now_m, 0, sizeof now_m);
+            now = 1000;
+            rng = 37;
+            HXREQUIRE_EQ_INT(open_db(0, 1, &a, &db), HXQ_OK);
+            churn(db, &now_m, 40);
+            now += 30;
+            HXREQUIRE_EQ_INT(hxq_snapshot(db, &sn), HXQ_OK);
+            c.calls = 0;
+            c.fail_after = k;
+            c.fail_once = once;
+            while (!done) {
+                hxq_status s = hxq_purge_step(db, 300, NULL, &done);
+                if (s == HXQ_E_NOMEM) {
+                    nomems++;
+                    if (++tries > 4)
+                        c.fail_after = -1;
+                    continue;
+                }
+                HXREQUIRE_EQ_INT(s, HXQ_OK);
+            }
+            c.paused = 1;
+            {
+                int kk;
+                for (kk = 0; kk < NK; kk++)
+                    if (!visible(&now_m, kk))
+                        now_m.live[kk] = 0;
+            }
+            matches(db, &now_m);
+            HXREQUIRE_EQ_INT(hxq_snap_close(sn), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+            HXREQUIRE_EQ_INT(c.live, 0);
+            HXREQUIRE_EQ_UINT(c.bytes, 0);
+            if (c.failures == 0)
+                break;
+        }
+        hxtests_note("%s: %ld allocation points, %d failures met", once ? "once" : "from each",
+                     k, nomems);
+        HXCHECK(k >= 2 && nomems >= 2); /* (its key buffer, a snapshot's preimages) */
+    }
+}
+
 HXTESTS_MAIN()

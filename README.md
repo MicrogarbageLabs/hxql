@@ -6,8 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** fourteen phases are done, and the fifteenth (key expiry) has
-begun.
+**Status:** fifteen phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -56,6 +55,10 @@ begun.
 14. **Document snapshots**: the same for documents: collections, gets,
     scans and queries (on the indexes built now) as they were, and copies
     whose checkpoint carries the collections.
+15. **Key expiry** (format 6.0): keys put with the time they expire, by a
+    clock the caller gives, hidden from every read from then on, and
+    purged (deleted for real, so replicas and feeds see it) a step at a
+    time or as writes go.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -140,8 +143,10 @@ one.
   units) and `hxq_put_expiring` stores a key with the time it expires
   (format 6.0). From then on every read hides it, by the clock: gets,
   iterators, snapshots, copies, replicas (the feed carries the expiry).
-  It still takes a record, and `hxq_count` counts it, until a compaction
-  leaves it out. A clock set back brings it back until then.
+  It still takes a record, and `hxq_count` counts it, until a purge
+  (`hxq_purge_step`, or `purge_step_bytes` with every write) deletes it
+  for real, or a compaction leaves it out. A clock set back brings it
+  back until then.
 * **Compact when it pays.** Overwrites and deletes add records, so the log
   grows. `hxq_get_stats` gives the log's size and what the live records
   need; `hxq_compact` rewrites the log with only those (a temp file renamed
@@ -273,6 +278,7 @@ hxql my.db backup copy.db            # a compacted copy (a replica: prints its p
 hxql my.db compact 65536             # compact in steps of 64 KiB, showing progress
 hxql --compress 64 my.db compact     # convert to compressed values (5.0); info shows the saving
 hxql --ttl 3600 my.db put session x  # expires in an hour (6.0: --clock compact converts one)
+hxql my.db purge                     # delete what has expired (replicas see the deletes)
 hxql --shared my.db keys             # beside a running writer
 hxql my.db feed [POS]                # committed, synced changes, as JSON lines
 hxql replica.db apply < changes      # ... applied to a replica

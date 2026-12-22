@@ -553,6 +553,38 @@ HXTEST(keys_that_expire)
     HXCHECK_EQ_INT(run(NULL, "--now", "1500", DB("ex.db"), "compact", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, "--now", "1500", DB("ex.db"), "info", NULL), 0);
     HXCHECK(strstr(out_buf, "keys 2\n") != NULL && strstr(out_buf, "expiring keys 1\n") != NULL);
+    /* purge: the expired keys deleted (a feed shows the deletes) */
+    HXCHECK_EQ_INT(run(NULL, "--now", "1500", "--ttl", "5", DB("ex.db"), "put", "t", "1", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1500", DB("ex.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "keys 3\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1503", DB("ex.db"), "purge", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "purged 0 keys\n");
+    HXCHECK_EQ_INT(run(NULL, "--now", "2001", DB("ex.db"), "purge", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "purged 2 keys\n"); /* c (2000) and t (1505) */
+    HXCHECK_EQ_INT(run(NULL, "--now", "2001", DB("ex.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "keys 1\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "feed", NULL), 0);
+    HXCHECK(strstr(out_buf, "{\"op\": \"del\", \"k\": \"t\"}") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "purge", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ex2.db"), "purge", NULL), 0); /* (by the real clock) */
+    HXCHECK_EQ_STR(out_buf, "purged 2 keys\n"); /* a and c; b never expires */
+    { /* a pass of many steps */
+        static char lines[1 << 16];
+        size_t at = 0;
+        int i;
+        fresh("ex6.db");
+        for (i = 0; i < 400; i++)
+            at += (size_t)sprintf(lines + at, "{\"k\": \"key%03d\", \"v\": \"value\", "
+                                              "\"expires\": %d}\n",
+                                  i, i % 4 ? 1100 : 9000);
+        HXCHECK_EQ_INT(run(lines, "--now", "1000", DB("ex6.db"), "load", NULL), 0);
+        HXCHECK_EQ_INT(run(NULL, "--now", "2000", DB("ex6.db"), "purge", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "purged 300 keys\n");
+    }
+    fresh("ex5.db");
+    HXCHECK_EQ_INT(run(NULL, DB("ex5.db"), "put", "a", "1", NULL), 0); /* 4.1: nothing expires */
+    HXCHECK_EQ_INT(run(NULL, DB("ex5.db"), "purge", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "purged 0 keys\n");
     /* the options */
     HXCHECK_EQ_INT(run(NULL, "--ttl", "5", "--expires", "9", DB("ex.db"), "put", "z", "1", NULL), 2);
     HXCHECK_EQ_INT(run(NULL, "--ttl", "x", DB("ex.db"), "put", "z", "1", NULL), 2);

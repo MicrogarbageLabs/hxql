@@ -94,6 +94,8 @@ its milestones in order, one commit each.
   prefix and reverse iterators, snapshots, copies, a replica through the
   feed) hides exactly the expired keys, plain and compressed, through
   transactions and compactions (whole and in steps, writes between).
+  Purge steps must delete only expired keys, as plain DELETEs (a replica
+  follows), and a whole pass leaves `hxq_count` exactly the visible keys.
   `tests/format.c` pins a 6.0 record; `tests/crash.c` and `tests/nomem.c`
   (its `ON_RAM_COMPRESSED` runs, which have a clock) cover it too.
 - `tests/lz.c` covers the value codec (format 5.0): round trips, pinned

@@ -1463,6 +1463,92 @@ static void x_trial(uint32_t seed, int *behind)
     hxq_close(db);
 }
 
+/*
+ * A purge cut by a power cut: synced writes, the clock moved on, purge
+ * steps with syncs between, and the power goes. The database comes back
+ * with exactly what was visible (a purge deletes only what was hidden),
+ * some of the expired keys deleted and some not; a pass then deletes the
+ * rest.
+ */
+static void purge_trial(uint32_t seed, int *partial)
+{
+    hxq_db *db = NULL;
+    hxq_storage st;
+    hxq_options o;
+    xstate x;
+    int w, k, done = 0, visible = 0, records = 0;
+    rng = seed ? seed : 1;
+    x_now = 100;
+    x_m.size = x_m.durable = 0;
+    x_m.marker_at = -1;
+    st = storage_of(&x_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.clock = x_clock;
+    o.checkpoint_bytes = 512;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    memset(&x, 0, sizeof x);
+    for (w = 0; w < 30; w++) {
+        char key[16];
+        uint8_t v = (uint8_t)rnd();
+        uint64_t e = rnd() % 3 ? x_now + 1 + rnd() % 100 : 0;
+        k = (int)(rnd() % XK);
+        sprintf(key, "x%d", k);
+        HXREQUIRE_EQ_INT(hxq_put_expiring(db, key, (uint32_t)strlen(key), &v, 1, e), HXQ_OK);
+        x.live[k] = 1;
+        x.exp[k] = e;
+        x.v[k] = v;
+    }
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    x_now += 1 + rnd() % 100; /* some expire */
+    while (!done && rnd() % 8) {
+        HXREQUIRE_EQ_INT(hxq_purge_step(db, 1 + rnd() % 200, NULL, &done), HXQ_OK);
+        if (rnd() % 3 == 0)
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    }
+    crash(&x_m, &x_crashed);
+    hxq_close(db);
+    st = storage_of(&x_crashed);
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    for (k = 0; k < XK; k++) { /* what is visible: exactly */
+        char key[16];
+        uint8_t v[4];
+        uint32_t n = 0;
+        int vis = x.live[k] && (x.exp[k] == 0 || x_now < x.exp[k]);
+        sprintf(key, "x%d", k);
+        visible += vis;
+        records += x.live[k];
+        HXREQUIRE_EQ_INT(hxq_get(db, key, (uint32_t)strlen(key), v, sizeof v, &n),
+                         vis ? HXQ_OK : HXQ_NOT_FOUND);
+        HXREQUIRE(!vis || (n == 1 && v[0] == x.v[k]));
+    }
+    HXREQUIRE(hxq_count(db) >= (uint64_t)visible && hxq_count(db) <= (uint64_t)records);
+    if (hxq_count(db) > (uint64_t)visible && hxq_count(db) < (uint64_t)records)
+        (*partial)++;
+    for (w = 0; w < 2; w++) { /* the rest goes */
+        done = 0;
+        while (!done)
+            HXREQUIRE_EQ_INT(hxq_purge_step(db, 64, NULL, &done), HXQ_OK);
+    }
+    HXREQUIRE_EQ_UINT(hxq_count(db), (uint64_t)visible);
+    hxq_close(db);
+}
+
+HXTEST(purges_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    int partial = 0;
+    x_m.data = (uint8_t *)malloc(CAP);
+    x_crashed.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(x_m.data && x_crashed.data);
+    for (seed = 1; seed <= 2000; seed++)
+        purge_trial(seed * 2246822519u, &partial);
+    hxtests_note("%d of 2000 came back with a purge part done", partial);
+    HXCHECK(partial > 100);
+    free(x_m.data);
+    free(x_crashed.data);
+}
+
 HXTEST(expiring_keys_through_power_cuts, .timeout_ms = 120000)
 {
     uint32_t seed;

@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is planned. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1380,5 +1380,22 @@ Decided (2026-12-22): Phase 15 is **key expiry**: puts that carry an expiry time
 
     Mutation checks: all 23 planted bugs caught, one only after a test was added for it: hiding an expired record without checking its CRC (`damage_is_not_hidden` damages one's value after a checkpoint, and both a live and an expired read must say corrupt).
 40. **Purging**: `hxq_purge_step`, automatic purging, `purged` in the stats, the tool's `purge`. Tests: purges in steps between random writes, against the model (count exact after a whole pass); the deletes in the feed and on a replica; snapshots taken before a purge still seeing the purged keys as they were (live or expired, by the clock); `tests/crash.c` cuts the power in the middle of a pass.
+
+    Done. Purging is in `src/hxq_db.c`, beside the automatic compaction steps. Changes and findings:
+    * **A step deletes a key only at its own record**: the key's index entry must point at the expiring PUT the walk is on. A key written again, or deleted, since is left alone; the walk meets its newer record later.
+    * **The walk's position survives what moves the log**: a rollback that cuts below it pulls it back to the cut (a record's start); a compaction (a new epoch) starts the walk at the copy's start. A pass that finishes may have begun part way: a pass begun at the start has seen every record (the tests run two to be sure).
+    * **The purge's deletes run no automatic steps of their own**: no purge inside a purge, and no compaction finishing (and moving the log) under it.
+    * **A failure stops at the record** (a delete that cannot record a snapshot's preimage, say): the next step tries it again.
+    * **The tool's `purge`** runs one pass; on a database before 6.0 it purges nothing.
+
+    Tests:
+    * `tests/expire.c` (now 11): purge steps of random budgets between random writes, the model following each step (the records left, read with an iterator that shows expired keys: only expired ones may go), a whole pass every fourth round (then `hxq_count` is exactly the visible keys), compactions between passes, and a replica following the feed, deletes and all; a snapshot that keeps a purged key; automatic purging over 2,000 short-lived keys; the rules (no clock, a transaction, an iterator, a rollback below the walk, the budget kept, a walk across compactions); every allocation failing in steps with a snapshot open.
+    * `tests/crash.c`: 2,000 purges cut by a power cut: the visible keys exactly, the count between them and the records, and a pass after finishing the job.
+    * `tests/tool.c`: `purge` by a given clock and by the real one, a pass of many steps, its deletes in the feed, and a 4.1 database.
+
+    Mutation checks: 10 of 13 planted bugs caught, three of them only after tests were added for them (a walk left part way across a compaction, a step that ignores its budget, the tool's pass stopping after one step: its steps are 4 KiB now, and a test purges 300 keys). The three that survive cannot change a result:
+    * not pulling the walk back at a rollback: no purge runs in a transaction, so no rollback cuts below the walk (it stays, as a guard);
+    * a SYNC record's size taken from its header instead of the handle's marker size: in a 6.0 log they are the same;
+    * automatic purging inside a transaction: the purge refuses it (`HXQ_E_BUSY`) itself.
 
 Not in this phase: expiry for documents (a document's own TTL), relative expiry stored in the record, and a purge that finds expired keys without walking the log (an index of expiry times).

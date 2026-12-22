@@ -71,6 +71,7 @@
     "  load                  JSON lines from standard input, in one transaction\n"    \
     "  compact [STEP]        compact (in steps of STEP bytes, showing progress)\n"     \
     "  checkpoint | sync\n"                                                          \
+    "  purge                 delete every key that has expired (a pass of the log)\n"  \
     "  backup FILE           a compacted copy into a new file (a replica)\n"        \
     "  feed [POS]            committed, synced changes since POS (EPOCH:OFFSET)\n"     \
     "  apply                 a feed from standard input, into this replica\n"         \
@@ -1093,6 +1094,22 @@ static int cmd_load(cli *c)
     return 0;
 }
 
+/* A whole pass of purging; without a clock (not 6.0) nothing can expire. */
+static int cmd_purge(cli *c)
+{
+    uint64_t total = 0;
+    int done = 0;
+    while (c->clock && !done) {
+        uint64_t n = 0;
+        hxq_status s = hxq_purge_step(c->db, 4096, &n, &done);
+        total += n;
+        if (s != HXQ_OK)
+            return fail(c, "purge", s);
+    }
+    fprintf(c->out, "purged %llu keys\n", (unsigned long long)total);
+    return 0;
+}
+
 /* A synced snapshot copied into a new file, while the handle stays on the
  * database; the copy is a replica at the position printed. */
 static int cmd_backup(cli *c, const char *file)
@@ -1882,7 +1899,7 @@ static const command commands[] = {
     { "put", 2, 2, 2, 0 },         { "delete", 1, 1, 1, 0 },    { "keys", 0, 1, 0, 0 },
     { "range", 2, 2, 0, 0 },
     { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 1, 1, 1 },
-    { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
+    { "checkpoint", 0, 0, 1, 1 },  { "purge", 0, 0, 1, 0 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
     { "feed", 0, 1, 0, 0 },        { "apply", 0, 0, 2, 0 },     { "replica-pos", 0, 0, 0, 0 },
 #ifdef HXQ_ENABLE_DOCS
     { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },
@@ -1932,6 +1949,8 @@ static int run_command(cli *c, char **args, int nargs)
         return cmd_replica_pos(c);
     if (is(c, "backup"))
         return cmd_backup(c, args[0]);
+    if (is(c, "purge"))
+        return cmd_purge(c);
 #ifdef HXQ_ENABLE_DOCS
     if (is(c, "collections"))
         return list_collections(c, "");

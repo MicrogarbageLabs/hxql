@@ -214,7 +214,8 @@ a key as expired. A record that has expired is still a record: the key
 index holds it, and a checkpoint names it, as any PUT. A compaction (below)
 leaves out the PUTs that have expired by its own clock when it copies them,
 as it leaves out deleted keys; one that has already copied an older value
-of the key writes a DELETE for it in the copy.
+of the key writes a DELETE for it in the copy. Purging an expired key is
+an ordinary DELETE record: nothing in the stream says why it was written.
 
 For example, `PUT "key" = "abc"` expiring at `0x0102030405060708`, after
 the 6.0 header (as 4.1's, with `06 00` at offset 8, minor `00`, and the
