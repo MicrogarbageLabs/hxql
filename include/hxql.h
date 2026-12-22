@@ -538,6 +538,13 @@ hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
 
 /* ---- snapshots ----------------------------------------------------------------- */
 
+/* A position in a database's change feed: the log's epoch and an offset
+ * in it (the change feed, below). */
+typedef struct hxq_pos
+{
+    uint64_t epoch, off;
+} hxq_pos;
+
 /*
  * A consistent read view of the database as it was when the snapshot was
  * taken, kept while writes go on. The log is append-only and nothing is
@@ -568,9 +575,51 @@ uint64_t hxq_snap_count(const hxq_snap *s);
 /* An iterator over the snapshot's keys, as hxq_iter_open's (then
  * hxq_iter_next, hxq_iter_value, hxq_iter_close). */
 hxq_status hxq_snap_iter_open(hxq_snap *s, hxq_iter **out);
-/* HXQ_E_BUSY (nothing done) while one of its iterators is open. NULL is
- * HXQ_OK. */
+/*
+ * The snapshot's keys in key order, as hxq_iter_open_range and
+ * hxq_iter_open_prefix give the database's (HXQ_ITER_REVERSE too; no
+ * hxq_iter_seek). Built on the database's ordered index (built if it is
+ * not) and the snapshot's preimages in key order (built by the first, and
+ * kept up to date by the writes after it: about 40 bytes more a changed
+ * key). Each step seeks both again from the last key given, so writes
+ * between steps are fine.
+ */
+hxq_status hxq_snap_iter_open_range(hxq_snap *s, const void *lo, uint32_t lolen, const void *hi,
+                                    uint32_t hilen, uint32_t flags, hxq_iter **out);
+hxq_status hxq_snap_iter_open_prefix(hxq_snap *s, const void *prefix, uint32_t plen,
+                                     uint32_t flags, hxq_iter **out);
+
+/* HXQ_E_BUSY (nothing done) while one of its iterators is open; a copy of
+ * it in progress is dropped. NULL is HXQ_OK. */
 hxq_status hxq_snap_close(hxq_snap *s);
+
+/*
+ * The position in the change feed (hxql.h, below) that the snapshot is the
+ * database at: its end, if the log was synced to there when it was taken
+ * (hxq_sync, then hxq_snapshot). HXQ_NOT_FOUND if it was not.
+ */
+hxq_status hxq_snap_pos(const hxq_snap *s, hxq_pos *pos);
+
+/*
+ * A copy of the snapshot: a compacted database of its keys into dst (an
+ * empty storage), while writes go on. The copy ends with a checkpoint and
+ * a sync; it is the caller's (the database never uses it). If the snapshot
+ * has a position (hxq_snap_pos), the copy is a replica at it: hxq_replicate
+ * from the database goes on from there. The documents layer's checkpoint
+ * section is left out (it describes the database now): a docs handle on
+ * the copy learns its collections by reading it.
+ *
+ * In steps, as hxq_compact_step: begin, then steps of at most `budget`
+ * bytes of the log read until *done. HXQ_E_NOMEM in a step stops it where
+ * it is; another failure ends the copy, dst cut back to empty. abort (and
+ * hxq_snap_close) drop a copy in progress the same way. hxq_snap_copy_to
+ * is begin and one step to the end. HXQ_E_BUSY for a second copy of the
+ * same snapshot at once; HXQ_E_INVALID for a dst that is not empty.
+ */
+hxq_status hxq_snap_copy_to(hxq_snap *s, const hxq_storage *dst);
+hxq_status hxq_snap_copy_begin(hxq_snap *s, const hxq_storage *dst);
+hxq_status hxq_snap_copy_step(hxq_snap *s, uint64_t budget, int *done);
+hxq_status hxq_snap_copy_abort(hxq_snap *s);
 
 /* ---- the change feed ------------------------------------------------------------ */
 
@@ -591,10 +640,7 @@ hxq_status hxq_snap_close(hxq_snap *s);
  * and a refresh onto a file a writer compacted are HXQ_E_BUSY. A file of
  * format 1 (no markers) is HXQ_E_FORMAT.
  */
-typedef struct hxq_pos
-{
-    uint64_t epoch, off;
-} hxq_pos;
+/* (hxq_pos: above, with the snapshots) */
 
 typedef struct hxq_feed hxq_feed;
 

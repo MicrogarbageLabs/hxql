@@ -265,6 +265,13 @@ uint64_t hxq__ord_off(const hxq_ordered *o, uint32_t c)
     return n.off;
 }
 
+uint32_t hxq__ord_klen(const hxq_ordered *o, uint32_t c)
+{
+    onode n;
+    hxds_tree_get(&o->t, c, &n);
+    return n.klen;
+}
+
 size_t hxq__ord_count(const hxq_ordered *o)
 {
     return hxds_tree_count(&o->t);

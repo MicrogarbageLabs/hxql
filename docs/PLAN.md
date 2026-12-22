@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is planned. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1178,5 +1178,29 @@ hxq_status hxq_snap_close(hxq_snap *s);                       /* HXQ_E_BUSY whil
       * a copy equal to its snapshot under writes;
       * a replica started from a copy and its position equal to the primary;
       * the copy cut by a power cut (`tests/crash.c`).
+
+    Done. The copies and the ordered iterators are in `src/hxq_db.c`, beside the compaction engine whose record copying they share. Changes and findings:
+    * **No `HXQ_SNAP_SYNCED` flag**: a snapshot records whether the log was synced to its end when it was taken, and `hxq_snap_pos` gives the position only then (`HXQ_NOT_FOUND` otherwise). So the caller syncs, then snapshots; the tool's `backup` does exactly that.
+    * **A copy is the snapshot's live records, copied as they are**: a record is copied when the snapshot's view of its key points at it, so a compressed record stays compressed and the copy's major is the database's (5 or 4). It ends with the position key (a synced snapshot), a checkpoint, a marker and a sync, and checks that it wrote as many keys as the snapshot has.
+    * **A replica's own position is left out**: a copy of a replica's snapshot has the snapshot's position (in the replica's log) or none, never the replica's, which would describe another database's feed.
+    * **The checkpoint has no documents section**: the documents layer's section describes the database now, not the snapshot. A docs handle on a copy learns its collections by reading it.
+    * **A step that cannot grow the copy's index stops before it appends** and goes on at the next step; a bug that went on to index a record it never wrote was found by the new allocation-failure test (a fail-once allocation in a step lost a key).
+    * **Ordered iteration merges two walks**, each sought again from the last key given at every step, so writes between steps are safe: the database's ordered index, skipping keys with a preimage; and the snapshot's preimages in key order (an `hxq_ordered` over the arena, built by the first ordered iterator and kept up to date by each write's preimage after it, with its room reserved before the write). Seeks are `HXQ_E_INVALID` on them.
+    * **The tool's `backup`** syncs, snapshots and copies into the new file, and prints the copy's position; it no longer compacts, so the handle stays on the database and attaches no docs handle.
+
+    Tests:
+    * `tests/snapshot.c` (now 13):
+      * copies in steps of random budgets with writes between, on plain and compressed databases, through compactions: each opens as its snapshot's model, and, from a synced snapshot, stores the snapshot's position and replicates on to the database;
+      * a copy of a replica's snapshot, which replicates from that replica;
+      * the copy rules (arguments, a storage not empty, a second copy, a step with no budget, abort and close cutting the copy back to empty);
+      * ordered ranges, prefixes and reverses against the sorted model, with writes after every step, across 60 snapshots and compactions;
+      * every allocation failing in a copy (the copy's index made to grow) and an ordered iterator;
+      * a copy opens from its checkpoint (reading 5 KB of an 82 KB copy);
+      * prefixes that end in 0xFF bytes.
+    * `tests/crash.c`: 1,500 copies with the power cut after a random step (both media crashed): the database is its last sync; a finished copy is its snapshot (and catches up as a replica); one cut short holds only the snapshot's values and no position.
+    * `tests/tool.c`: `backup` prints a position that is the copy's `replica-pos`, and the source's feed from there, applied to the copy, makes it the source.
+    * `tests/nomem.c`: the script's snapshot is iterated in key order and copied.
+
+    Mutation checks: 21 of 22 planted bugs caught; two of them only after tests were added for them (a copy's marker not pointing at its checkpoint, which opens fine by reading everything; prefixes that end in 0xFF). The one that survives cannot change a result: not reserving room in the sorted preimages before a write. A failed insert then drops them, and the next step of an iterator builds them again.
 
 Not in this phase: the documents layer's view of a snapshot, snapshots on a shared reader across refreshes, and snapshots kept across a close.

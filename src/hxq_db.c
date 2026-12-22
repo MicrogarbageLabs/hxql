@@ -132,6 +132,10 @@ struct hxq_iter
 {
     hxq_db *db;
     hxq_snap *snap; /* a snapshot's iterator: its view, up to its end */
+    int snap_ord;   /* ... in key order (hxq_snap_iter_open_range) */
+    uint8_t *last;  /* snap_ord: the last key given (max_key_len bytes) */
+    uint32_t lastlen;
+    int started;
     size_t size;   /* its allocation */
     int ordered;   /* from hxq_iter_open_range / _prefix */
     int reverse;
@@ -506,7 +510,7 @@ static void ckpt_entry(const hxq_ientry *e, void *ctx)
  */
 static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
                              uint64_t last_txn, ckpt_put_fn put, void *ctx,
-                             uint64_t *size)
+                             uint64_t *size, int with_section)
 {
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE], fixed[HXQ_CKPT_FIXED];
     uint64_t count = hxq__index_count(ix);
@@ -519,7 +523,7 @@ static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
         return HXQ_E_TOO_LARGE;
     /* The documents layer's section, if one docs handle is attached (two
      * could disagree), and it fits: else none, and a docs open reads all. */
-    if (db->section && db->docs == 1) {
+    if (with_section && db->section && db->docs == 1) {
         hxq_status s = db->section(db->section_ctx, &sec, &seclen);
         if (s == HXQ_E_NOMEM)
             return s; /* reported: the caller decides */
@@ -1203,7 +1207,7 @@ static hxq_status db_put(void *ctx, const void *buf, size_t n)
 static hxq_status ckpt_now(hxq_db *db)
 {
     uint64_t at = db->end, size, prev = db->ckpt;
-    hxq_status s = ckpt_write(db, db->ix, at, db->last_txn, db_put, db, &size);
+    hxq_status s = ckpt_write(db, db->ix, at, db->last_txn, db_put, db, &size, 1);
     if (s != HXQ_OK) {
         roll_back(db, at);
         return s;
@@ -2175,6 +2179,7 @@ hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen)
 }
 
 static uint64_t snap_end(const hxq_snap *sn);
+static hxq_status snap_ord_step(hxq_iter *it);
 static hxq_status snap_find(hxq_snap *sn, const void *key, uint32_t klen, uint64_t *off);
 static void snap_iter_done(hxq_snap *sn);
 
@@ -2218,6 +2223,8 @@ static hxq_status iter_step(hxq_iter *it)
 {
     hxq_db *db = it->db;
     uint64_t end = it->snap ? snap_end(it->snap) : db->end;
+    if (it->snap_ord)
+        return snap_ord_step(it);
     if (it->ordered)
         return ord_step(it);
     while (it->pos < end) {
@@ -2325,7 +2332,23 @@ struct hxq_snap
     uint8_t *arena;
     size_t used, cap;
     uint32_t iters;   /* its open iterators */
+    hxq_ordered *opre; /* its preimages in key order: built by its first
+                          ordered iterator, then kept up to date */
+    int synced;       /* taken with the log synced to its end: a feed position */
+    uint64_t epoch;   /* the log's epoch then */
+    struct            /* a copy of it in progress (hxq_snap_copy_begin) */
+    {
+        int on;
+        hxq_storage dst;  /* the caller's */
+        hxq_index *nix;   /* the copy's key index */
+        uint64_t at;      /* the copy's size */
+        uint64_t pos;     /* the next record of the log to read */
+        uint64_t keys;    /* the keys it must end with */
+        uint16_t major;
+    } copy;
 };
+
+static void snap_copy_drop(hxq_snap *sn);
 
 static uint64_t snap_end(const hxq_snap *sn)
 {
@@ -2399,6 +2422,8 @@ static hxq_status snaps_before_write(hxq_db *db, const void *key, uint32_t klen)
             sn->cap = nc;
         }
         s = hxq__index_reserve(&sn->pre, hxq__index_count(&sn->pre) + 1);
+        if (s == HXQ_OK && sn->opre)
+            s = hxq__ord_reserve(sn->opre, hxq__ord_count(sn->opre) + 1);
         if (s != HXQ_OK)
             return s;
         at = sn->used;
@@ -2408,6 +2433,10 @@ static hxq_status snaps_before_write(hxq_db *db, const void *key, uint32_t klen)
         if (s != HXQ_OK)
             return s; /* (never: room was made, and the key is new to it) */
         sn->used += need;
+        if (sn->opre && hxq__ord_put(sn->opre, key, klen, at) != HXQ_OK) {
+            hxq__ord_free(sn->opre); /* (never: room was made, reads are memory) */
+            sn->opre = NULL;
+        }
     }
     return HXQ_OK;
 }
@@ -2417,7 +2446,7 @@ static uint64_t snaps_bytes(const hxq_db *db)
     const hxq_snap *sn;
     uint64_t n = 0;
     for (sn = db->snaps; sn; sn = sn->next)
-        n += sizeof *sn + sn->cap + hxq__index_bytes(&sn->pre);
+        n += sizeof *sn + sn->cap + hxq__index_bytes(&sn->pre) + hxq__ord_bytes(sn->opre);
     return n;
 }
 
@@ -2446,6 +2475,8 @@ hxq_status hxq_snapshot(hxq_db *db, hxq_snap **out)
     sn->db = db;
     sn->end = db->end;
     sn->count = hxq__index_count(db->ix);
+    sn->epoch = db->epoch;
+    sn->synced = db->major >= 2 && db->synced == db->end;
     sn->next = db->snaps;
     db->snaps = sn;
     db->nsnaps++;
@@ -2461,7 +2492,9 @@ hxq_status hxq_snap_close(hxq_snap *sn)
         return HXQ_OK;
     if (sn->iters)
         return HXQ_E_BUSY;
+    snap_copy_drop(sn); /* a copy in progress goes */
     db = sn->db;
+    hxq__ord_free(sn->opre);
     for (p = &db->snaps; *p != sn; p = &(*p)->next)
         ;
     *p = sn->next;
@@ -2551,9 +2584,249 @@ hxq_status hxq_snap_exists(hxq_snap *sn, const void *key, uint32_t klen)
     return s == HXQ_OK ? snap_find(sn, key, klen, &off) : s;
 }
 
+hxq_status hxq_snap_pos(const hxq_snap *sn, hxq_pos *pos)
+{
+    if (!sn || !pos)
+        return HXQ_E_INVALID;
+    if (!sn->synced)
+        return HXQ_NOT_FOUND; /* taken with writes not yet synced */
+    pos->epoch = sn->epoch;
+    pos->off = sn->end;
+    return HXQ_OK;
+}
+
 uint64_t hxq_snap_count(const hxq_snap *sn)
 {
     return sn ? sn->count : 0;
+}
+
+/* ---- a snapshot in key order ----------------------------------------------- */
+
+typedef struct opre_build
+{
+    hxq_snap *sn;
+    hxq_status s;
+} opre_build;
+
+static void opre_visit(const hxq_ientry *e, void *ctx)
+{
+    opre_build *b = (opre_build *)ctx;
+    if (b->s == HXQ_OK)
+        b->s = hxq__ord_add(b->sn->opre, b->sn->arena + (size_t)e->off + PRE_HEAD, e->klen,
+                            e->off);
+}
+
+/* The snapshot's preimages in key order, if not yet built. */
+static hxq_status opre_build_now(hxq_snap *sn)
+{
+    opre_build b;
+    hxq_status s;
+    if (sn->opre)
+        return HXQ_OK;
+    s = hxq__ord_new(&sn->db->mem, hxq__index_count(&sn->pre), arena_read, sn, &sn->opre);
+    if (s != HXQ_OK)
+        return s;
+    b.sn = sn;
+    b.s = HXQ_OK;
+    hxq__index_each(&sn->pre, opre_visit, &b);
+    if (b.s != HXQ_OK) {
+        hxq__ord_free(sn->opre);
+        sn->opre = NULL;
+    }
+    return b.s;
+}
+
+/* In the iterator's direction: is key past its range's end? */
+static int past_end(const hxq_iter *it, const uint8_t *k, uint32_t kl)
+{
+    return !it->reverse ? it->hi && key_cmp(k, kl, it->hi, it->hilen) >= 0
+                        : it->lo && key_cmp(k, kl, it->lo, it->lolen) < 0;
+}
+
+/* Where a walk of o starts, or goes on after the last key given. */
+static uint32_t walk_from(const hxq_iter *it, hxq_ordered *o, hxq_status *s)
+{
+    uint32_t c;
+    *s = HXQ_OK;
+    if (!it->started) {
+        if (!it->reverse)
+            return it->lo ? hxq__ord_seek(o, it->lo, it->lolen, 0, s) : hxq__ord_first(o);
+        if (!it->hi)
+            return hxq__ord_last(o);
+        c = hxq__ord_seek(o, it->hi, it->hilen, 0, s);
+        return c == HXDS_TREE_NIL ? hxq__ord_last(o) : hxq__ord_prev(o, c);
+    }
+    if (!it->reverse)
+        return hxq__ord_seek(o, it->last, it->lastlen, 1, s);
+    c = hxq__ord_seek(o, it->last, it->lastlen, 0, s);
+    return c == HXDS_TREE_NIL ? hxq__ord_last(o) : hxq__ord_prev(o, c);
+}
+
+/*
+ * The next entry of a snapshot in key order, from two walks, each sought
+ * again from the last key given (writes between steps may reshape both):
+ * the database's ordered index, for keys unchanged since the snapshot (no
+ * preimage); and the snapshot's preimages in order, for the keys changed
+ * since that it had. Whichever comes first in the iterator's direction.
+ */
+static hxq_status snap_ord_step(hxq_iter *it)
+{
+    hxq_db *db = it->db;
+    hxq_snap *sn = it->snap;
+    uint8_t *akey = it->key; /* (the A walk's candidate key: read into it) */
+    uint64_t aoff = 0, boff = 0, pre;
+    uint32_t c, aklen = 0, bklen = 0;
+    int ahave = 0, bhave = 0;
+    const uint8_t *bkey = NULL;
+    hxq_status s = ord_build(db); /* (dropped by a failed write's read: again) */
+    if (s == HXQ_OK)
+        s = opre_build_now(sn); /* (never dropped while room is made first) */
+    if (s != HXQ_OK)
+        return s;
+    /* A: the database's keys with no preimage */
+    for (c = walk_from(it, db->ord, &s); s == HXQ_OK && c != HXDS_TREE_NIL;
+         c = it->reverse ? hxq__ord_prev(db->ord, c) : hxq__ord_next(db->ord, c)) {
+        uint64_t at;
+        aoff = hxq__ord_off(db->ord, c);
+        aklen = hxq__ord_klen(db->ord, c);
+        s = key_read(db, aoff, 0, akey, aklen);
+        if (s != HXQ_OK)
+            break;
+        if (past_end(it, akey, aklen))
+            break;
+        s = hxq__index_find(&sn->pre, akey, aklen, &at);
+        if (s == HXQ_NOT_FOUND) {
+            s = HXQ_OK;
+            ahave = 1;
+            break;
+        }
+    }
+    if (s != HXQ_OK)
+        return s;
+    /* B: the preimages of keys the snapshot had */
+    for (c = walk_from(it, sn->opre, &s); s == HXQ_OK && c != HXDS_TREE_NIL;
+         c = it->reverse ? hxq__ord_prev(sn->opre, c) : hxq__ord_next(sn->opre, c)) {
+        uint64_t at = hxq__ord_off(sn->opre, c);
+        bkey = sn->arena + (size_t)at + PRE_HEAD;
+        bklen = hxq__ord_klen(sn->opre, c);
+        if (past_end(it, bkey, bklen))
+            break;
+        pre = hxq__get_u64(sn->arena + (size_t)at);
+        if (pre != PRE_NONE) {
+            boff = pre;
+            bhave = 1;
+            break;
+        }
+    }
+    if (s != HXQ_OK)
+        return s;
+    if (!ahave && !bhave) {
+        it->started = 1;
+        return HXQ_NOT_FOUND;
+    }
+    if (ahave && bhave) { /* (never the same key: A's have no preimage) */
+        int cmp = key_cmp(akey, aklen, bkey, bklen);
+        if (it->reverse ? cmp < 0 : cmp > 0)
+            ahave = 0;
+    }
+    {
+        uint64_t off = ahave ? aoff : boff, kat = off + HXQ_RECORD_HEADER_SIZE;
+        uint32_t crc;
+        s = read_header(db, off, it->hdr, &it->r);
+        if (s == HXQ_OK && it->r.op != HXQ_OP_PUT)
+            s = HXQ_E_CORRUPT;
+        if (s != HXQ_OK)
+            return s;
+        crc = hxq__crc32c(0, it->hdr, 16);
+        s = crc_span(db, kat, it->r.klen, it->key, &crc);
+        if (s == HXQ_OK)
+            s = crc_span(db, kat + it->r.klen, it->r.vlen, NULL, &crc);
+        if (s != HXQ_OK)
+            return s;
+        if (crc != it->r.crc)
+            return HXQ_E_CORRUPT;
+        it->cur = off;
+        memcpy(it->last, it->key, it->r.klen);
+        it->lastlen = it->r.klen;
+        it->started = 1;
+    }
+    return HXQ_OK;
+}
+
+hxq_status hxq_snap_iter_open_range(hxq_snap *sn, const void *lo, uint32_t lolen,
+                                    const void *hi, uint32_t hilen, uint32_t flags,
+                                    hxq_iter **out)
+{
+    hxq_db *db;
+    hxq_iter *it;
+    hxq_status s;
+    uint8_t *at;
+    if (!out)
+        return HXQ_E_INVALID;
+    *out = NULL;
+    if (!sn || (flags & ~HXQ_ITER_REVERSE) || (lolen && !lo) || (hilen && !hi))
+        return HXQ_E_INVALID;
+    if (sn->iters == (uint32_t)-1)
+        return HXQ_E_BUSY;
+    db = sn->db;
+    s = iter_new(db, (size_t)db->opt.max_key_len + (lo ? lolen : 0) + (hi ? hilen : 0), &it);
+    if (s != HXQ_OK)
+        return s;
+    s = ord_build(db);
+    if (s == HXQ_OK)
+        s = opre_build_now(sn);
+    if (s != HXQ_OK) {
+        hxq__free(&db->mem, it, it->size);
+        return s;
+    }
+    it->snap = sn;
+    it->snap_ord = 1;
+    it->reverse = (flags & HXQ_ITER_REVERSE) != 0;
+    it->last = it->key + db->opt.max_key_len;
+    at = it->last + db->opt.max_key_len;
+    if (lo) {
+        memcpy(at, lo, lolen);
+        it->lo = at;
+        it->lolen = lolen;
+        at += lolen;
+    }
+    if (hi) {
+        memcpy(at, hi, hilen);
+        it->hi = at;
+        it->hilen = hilen;
+    }
+    sn->iters++;
+    *out = it;
+    return HXQ_OK;
+}
+
+hxq_status hxq_snap_iter_open_prefix(hxq_snap *sn, const void *prefix, uint32_t plen,
+                                     uint32_t flags, hxq_iter **out)
+{
+    uint8_t end[64], *hi = end;
+    uint32_t n = plen;
+    hxq_status s;
+    if (out)
+        *out = NULL;
+    if (!sn || (plen && !prefix))
+        return HXQ_E_INVALID;
+    if (plen == 0)
+        return hxq_snap_iter_open_range(sn, NULL, 0, NULL, 0, flags, out);
+    while (n > 0 && ((const uint8_t *)prefix)[n - 1] == 0xFF)
+        n--;
+    if (n == 0)
+        return hxq_snap_iter_open_range(sn, prefix, plen, NULL, 0, flags, out);
+    if (n > sizeof end) {
+        hi = (uint8_t *)hxq__alloc(&sn->db->mem, n);
+        if (!hi)
+            return HXQ_E_NOMEM;
+    }
+    memcpy(hi, prefix, n);
+    hi[n - 1]++;
+    s = hxq_snap_iter_open_range(sn, prefix, plen, hi, n, flags, out);
+    if (hi != end)
+        hxq__free(&sn->db->mem, hi, n);
+    return s;
 }
 
 hxq_status hxq_snap_iter_open(hxq_snap *sn, hxq_iter **out)
@@ -2943,7 +3216,7 @@ static hxq_status cp_finish(hxq_db *db)
         uint64_t at = c->at;
         sink.dst = &c->dst;
         sink.at = &c->at;
-        s = ckpt_write(db, c->nix, at, db->last_txn, dst_put, &sink, &cksize);
+        s = ckpt_write(db, c->nix, at, db->last_txn, dst_put, &sink, &cksize, 1);
         if (s == HXQ_OK) {
             ck = at;
         } else if (s == HXQ_E_TOO_LARGE) { /* nothing written: opens scan */
@@ -3159,6 +3432,228 @@ hxq_status hxq_compact_step(hxq_db *db, uint64_t budget, int *done)
 hxq_status hxq_compact_abort(hxq_db *db)
 {
     return hxq__compact_abort_raw(db);
+}
+
+/* ---- copies of a snapshot ----------------------------------------------------- */
+
+static const uint8_t SNAP_POSKEY[2] = { 0, 'r' }; /* a replica's position (hxq_feed.c) */
+
+static void snap_copy_drop(hxq_snap *sn)
+{
+    if (!sn->copy.on)
+        return;
+    drop_index(sn->db, sn->copy.nix);
+    sn->copy.dst.truncate(sn->copy.dst.ctx, 0); /* best effort: given back empty */
+    memset(&sn->copy, 0, sizeof sn->copy);
+}
+
+static int is_poskey(const uint8_t *k, uint32_t kl)
+{
+    return kl == sizeof SNAP_POSKEY && memcmp(k, SNAP_POSKEY, sizeof SNAP_POSKEY) == 0;
+}
+
+hxq_status hxq_snap_copy_begin(hxq_snap *sn, const hxq_storage *dst)
+{
+    hxq_db *db;
+    uint8_t hdr[HXQ_HEADER_SIZE];
+    uint64_t size = 1, here = 0;
+    hxq_status s;
+    if (!sn || !dst || !dst->read || !dst->append || !dst->size || !dst->sync ||
+        !dst->truncate || !dst->close)
+        return HXQ_E_INVALID;
+    if (sn->copy.on)
+        return HXQ_E_BUSY;
+    db = sn->db;
+    if (db->failed)
+        return HXQ_E_IO;
+    s = st_status(dst->size(dst->ctx, &size));
+    if (s != HXQ_OK)
+        return s;
+    if (size != 0)
+        return HXQ_E_INVALID;
+    sn->copy.dst = *dst;
+    s = new_index(db, &sn->copy.dst, &sn->copy.nix);
+    if (s != HXQ_OK) {
+        memset(&sn->copy, 0, sizeof sn->copy);
+        return s;
+    }
+    /* the records as they are: a compressing database's copy is 5.0 */
+    sn->copy.major = db->major >= HXQ_FORMAT_COMPRESSED ? HXQ_FORMAT_COMPRESSED : HXQ_FORMAT_MAJOR;
+    hxq__header_encode(hdr, sn->copy.major);
+    s = dst_append(&sn->copy.dst, hdr, sizeof hdr, &here);
+    if (s != HXQ_OK) {
+        drop_index(db, sn->copy.nix);
+        sn->copy.dst.truncate(sn->copy.dst.ctx, 0);
+        memset(&sn->copy, 0, sizeof sn->copy);
+        return s;
+    }
+    sn->copy.on = 1;
+    sn->copy.at = here;
+    sn->copy.pos = HXQ_HEADER_SIZE;
+    sn->copy.keys = sn->count;
+    return HXQ_OK;
+}
+
+/* A record of the snapshot's view onto the copy, if live in it. With a
+ * position (a synced snapshot), the copy is a replica at it: an old
+ * position key is left out, the new one written at the end. */
+static hxq_status snap_copy_record(hxq_snap *sn, uint64_t *size)
+{
+    hxq_db *db = sn->db;
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    uint64_t off = sn->copy.pos, live, rec = sn->copy.at;
+    hxq_status s = read_header(db, off, hdr, &r);
+    if (s != HXQ_OK)
+        return s;
+    if (r.op == HXQ_OP_SYNC) {
+        *size = msize(db);
+        return HXQ_OK;
+    }
+    *size = HXQ_RECORD_HEADER_SIZE + (uint64_t)r.klen + r.vlen;
+    if (r.op != HXQ_OP_PUT)
+        return HXQ_OK;
+    s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, db->keybuf, r.klen);
+    if (s == HXQ_OK)
+        s = snap_find(sn, db->keybuf, r.klen, &live);
+    if (s == HXQ_NOT_FOUND || (s == HXQ_OK && live != off))
+        return HXQ_OK; /* not the snapshot's */
+    if (s != HXQ_OK)
+        return s;
+    if (sn->synced && is_poskey(db->keybuf, r.klen)) {
+        sn->copy.keys--; /* replaced by the snapshot's own position */
+        return HXQ_OK;
+    }
+    s = hxq__index_reserve(sn->copy.nix, hxq__index_count(sn->copy.nix) + 1);
+    if (s != HXQ_OK)
+        return s; /* nothing appended */
+    s = copy_record(db, off, hdr, &r, &sn->copy.dst, &sn->copy.at);
+    if (s != HXQ_OK) {
+        if (s == HXQ_E_NOMEM && sn->copy.at != rec) { /* cut back: retried next step */
+            if (sn->copy.dst.truncate(sn->copy.dst.ctx, rec) != 0)
+                return HXQ_E_IO;
+            sn->copy.at = rec;
+        }
+        return s;
+    }
+    return hxq__index_put(sn->copy.nix, db->keybuf, r.klen, rec, r.vlen);
+}
+
+/* The end: the position key (a synced snapshot), a checkpoint, a marker,
+ * a sync. NOMEM before anything is appended leaves the copy where it was. */
+static hxq_status snap_copy_finish(hxq_snap *sn)
+{
+    hxq_db *db = sn->db;
+    uint8_t buf[HXQ_SYNC_MAX_SIZE > HXQ_RECORD_HEADER_SIZE + 16 ? HXQ_SYNC_MAX_SIZE
+                                                                 : HXQ_RECORD_HEADER_SIZE + 16];
+    uint64_t at0 = sn->copy.at, ck = 0, cksize = 0;
+    hxq_status s = HXQ_OK;
+    dst_sink sink;
+    if (sn->synced) { /* the copy is a replica at the snapshot's position */
+        uint8_t val[16];
+        uint64_t rec = sn->copy.at;
+        hxq__put_u64(val, sn->epoch);
+        hxq__put_u64(val + 8, sn->end);
+        s = hxq__index_reserve(sn->copy.nix, hxq__index_count(sn->copy.nix) + 1);
+        if (s == HXQ_OK)
+            s = hxq__record_encode(buf, HXQ_OP_PUT, SNAP_POSKEY, sizeof SNAP_POSKEY, val, 16);
+        if (s == HXQ_OK)
+            s = dst_append(&sn->copy.dst, buf, HXQ_RECORD_HEADER_SIZE, &sn->copy.at);
+        if (s == HXQ_OK)
+            s = dst_append(&sn->copy.dst, SNAP_POSKEY, sizeof SNAP_POSKEY, &sn->copy.at);
+        if (s == HXQ_OK)
+            s = dst_append(&sn->copy.dst, val, 16, &sn->copy.at);
+        if (s == HXQ_OK)
+            s = hxq__index_put(sn->copy.nix, SNAP_POSKEY, sizeof SNAP_POSKEY, rec, 16);
+        if (s == HXQ_OK)
+            sn->copy.keys++;
+    }
+    if (s == HXQ_OK) {
+        sink.dst = &sn->copy.dst;
+        sink.at = &sn->copy.at;
+        ck = sn->copy.at;
+        /* no documents section: the docs handle describes now, not the snapshot */
+        s = ckpt_write(db, sn->copy.nix, ck, db->last_txn, dst_put, &sink, &cksize, 0);
+        if (s == HXQ_E_TOO_LARGE) { /* nothing written: opens scan */
+            s = HXQ_OK;
+            ck = 0;
+        }
+    }
+    if (s == HXQ_OK) {
+        hxq__sync_encode_m(buf, sn->copy.major, sn->copy.at, ck);
+        s = dst_append(&sn->copy.dst, buf, hxq__sync_size(sn->copy.major), &sn->copy.at);
+    }
+    if (s == HXQ_OK)
+        s = st_status(sn->copy.dst.sync(sn->copy.dst.ctx));
+    if (s == HXQ_OK && hxq__index_count(sn->copy.nix) != sn->copy.keys)
+        s = HXQ_E_CORRUPT; /* a live key's record was not where the view said */
+    if (s == HXQ_E_NOMEM) {
+        if (sn->copy.dst.truncate(sn->copy.dst.ctx, at0) == 0) {
+            sn->copy.at = at0;
+            if (sn->synced && hxq__index_find(sn->copy.nix, SNAP_POSKEY, 2, NULL) == HXQ_OK) {
+                hxq__index_delete(sn->copy.nix, SNAP_POSKEY, 2);
+                sn->copy.keys--;
+            }
+            return s; /* the next step finishes it */
+        }
+        s = HXQ_E_IO;
+    }
+    if (s != HXQ_OK) {
+        snap_copy_drop(sn);
+        return s;
+    }
+    drop_index(db, sn->copy.nix); /* done: the copy is the caller's, whole and synced */
+    memset(&sn->copy, 0, sizeof sn->copy);
+    return HXQ_OK;
+}
+
+hxq_status hxq_snap_copy_step(hxq_snap *sn, uint64_t budget, int *done)
+{
+    uint64_t used = 0;
+    hxq_status s = HXQ_OK;
+    if (done)
+        *done = 0;
+    if (!sn || budget == 0 || !sn->copy.on)
+        return HXQ_E_INVALID;
+    if (sn->db->failed)
+        return HXQ_E_IO;
+    while (sn->copy.pos < sn->end && used < budget) {
+        uint64_t size = 0;
+        s = snap_copy_record(sn, &size);
+        if (s != HXQ_OK)
+            break;
+        sn->copy.pos += size;
+        used += size;
+    }
+    if (s == HXQ_OK && sn->copy.pos >= sn->end) {
+        s = snap_copy_finish(sn);
+        if (s == HXQ_OK && done)
+            *done = 1;
+        return s;
+    }
+    if (s != HXQ_OK && s != HXQ_E_NOMEM)
+        snap_copy_drop(sn);
+    return s;
+}
+
+hxq_status hxq_snap_copy_abort(hxq_snap *sn)
+{
+    if (!sn || !sn->copy.on)
+        return HXQ_E_INVALID;
+    snap_copy_drop(sn);
+    return HXQ_OK;
+}
+
+hxq_status hxq_snap_copy_to(hxq_snap *sn, const hxq_storage *dst)
+{
+    int done = 0;
+    hxq_status s = hxq_snap_copy_begin(sn, dst);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq_snap_copy_step(sn, UINT64_MAX, &done);
+    if (sn->copy.on) /* (HXQ_E_NOMEM: still in progress) */
+        snap_copy_drop(sn);
+    return s;
 }
 
 /* ---- for the documents layer (hxq_internal.h) ------------------------------------ */

@@ -383,7 +383,7 @@ static void compact_in_steps(run *r, hxq_db *db)
 
 /* A snapshot (taking it may fail), writes after it (each may fail to
  * record its preimage, writing nothing), and the snapshot still the
- * database as it was. */
+ * database as it was: by get, in key order, and as a copy. */
 static void snapshot_through_writes(run *r, hxq_db *db)
 {
     static int present[NK];
@@ -419,6 +419,60 @@ static void snapshot_through_writes(run *r, hxq_db *db)
         }
     }
     r->c.paused = 0;
+    { /* its keys in order (the preimages sorted), each may fail */
+        hxq_iter *it = NULL;
+        const void *key;
+        uint32_t kl, vl;
+        s = hxq_snap_iter_open_range(sn, NULL, 0, NULL, 0, HXQ_ITER_REVERSE, &it);
+        if (ok_or_nomem(r, s, HXQ_OK)) {
+            while ((s = hxq_iter_next(it, &key, &kl, &vl)) == HXQ_OK)
+                ;
+            ok_or_nomem(r, s, HXQ_NOT_FOUND);
+            hxq_iter_close(it);
+        }
+    }
+    { /* a copy (its index may not grow: the step stops, and goes on) */
+        hxq_storage dst;
+        hxq_options o;
+        hxq_db *cp = NULL;
+        int done = 0, tries = 0;
+        HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &dst), HXQ_OK);
+        s = hxq_snap_copy_begin(sn, &dst);
+        while (!ok_or_nomem(r, s, HXQ_OK) && ++tries <= 3)
+            s = hxq_snap_copy_begin(sn, &dst);
+        if (s != HXQ_OK) {
+            dst.close(dst.ctx);
+        } else {
+            while (!done && tries <= 6) {
+                s = hxq_snap_copy_step(sn, 64, &done);
+                if (!ok_or_nomem(r, s, HXQ_OK))
+                    tries++;
+            }
+            if (!done) {
+                HXREQUIRE_EQ_INT(hxq_snap_copy_abort(sn), HXQ_OK);
+                dst.close(dst.ctx);
+            } else {
+                r->c.paused = 1;
+                hxq_options_init(&o);
+                o.storage = &dst;
+                HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &cp), HXQ_OK);
+                for (i = 0; i < NK; i++) {
+                    char k[400];
+                    uint32_t kl = key_of(i, k), n = 0;
+                    char got[64];
+                    s = hxq_get(cp, k, kl, got, sizeof got, &n);
+                    if (present[i]) {
+                        HXREQUIRE_EQ_INT(s, HXQ_OK);
+                        HXREQUIRE(n == strlen(val[i]) && memcmp(got, val[i], n) == 0);
+                    } else {
+                        HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+                    }
+                }
+                hxq_close(cp);
+                r->c.paused = 0;
+            }
+        }
+    }
     HXREQUIRE_EQ_INT(hxq_snap_close(sn), HXQ_OK);
 }
 

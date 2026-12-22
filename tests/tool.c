@@ -455,6 +455,17 @@ HXTEST(backup)
     n0 = fread(img0, 1, sizeof img0, f);
     fclose(f);
     HXCHECK_EQ_INT(run(NULL, DB("src.db"), "backup", DB("copy.db"), NULL), 0);
+    HXCHECK(strstr(out_buf, "backed up to ") != NULL && strstr(out_buf, " at 0:") != NULL);
+    {
+        char pos[64];
+        const char *at = strstr(out_buf, " at ");
+        size_t n = strcspn(at + 4, "\n");
+        memcpy(pos, at + 4, n);
+        pos[n] = 0;
+        /* the copy is a replica at the position printed */
+        HXCHECK_EQ_INT(run(NULL, DB("copy.db"), "replica-pos", NULL), 0);
+        HXCHECK(strncmp(out_buf, pos, n) == 0 && out_buf[n] == '\n');
+    }
     HXCHECK_EQ_INT(run(NULL, DB("copy.db"), "dump", NULL), 0);
     HXCHECK_EQ_STR(out_buf, before);
     HXCHECK_EQ_INT(run(NULL, DB("copy.db"), "info", NULL), 0);
@@ -465,6 +476,23 @@ HXTEST(backup)
     HXCHECK(n0 == n1 && memcmp(img0, img1, n0) == 0);
     HXCHECK_EQ_INT(run(NULL, DB("src.db"), "backup", DB("copy.db"), NULL), 1); /* not empty */
     HXCHECK(strstr(err_buf, "not empty") != NULL);
+    { /* the source goes on; the copy follows its feed from the position */
+        static char feed[1 << 12];
+        HXREQUIRE_EQ_INT(run(NULL, DB("src.db"), "put", "c", "4", NULL), 0);
+        HXREQUIRE_EQ_INT(run(NULL, DB("copy.db"), "replica-pos", NULL), 0);
+        out_buf[strcspn(out_buf, "\n")] = 0;
+        {
+            char pos[64];
+            strcpy(pos, out_buf);
+            HXREQUIRE_EQ_INT(run(NULL, DB("src.db"), "feed", pos, NULL), 0);
+        }
+        strcpy(feed, out_buf);
+        HXREQUIRE_EQ_INT(run(feed, DB("copy.db"), "apply", NULL), 0);
+        HXREQUIRE_EQ_INT(run(NULL, DB("src.db"), "dump", NULL), 0);
+        strcpy(before, out_buf);
+        HXCHECK_EQ_INT(run(NULL, DB("copy.db"), "dump", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, before);
+    }
 }
 
 /* ---- key order ------------------------------------------------------------------------ */

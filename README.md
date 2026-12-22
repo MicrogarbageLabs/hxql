@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** twelve phases are done, and the thirteenth (snapshots) has begun.
+**Status:** thirteen phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -49,6 +49,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     when that saves space, and every read gives them back as they were; a
     compaction converts a database either way
     ([examples/kv_compressed.c](examples/kv_compressed.c)).
+13. **Snapshots**: consistent read views kept while writes go on (gets,
+    iteration, key order), and copies of them in steps: a backup that,
+    taken after a sync, is a replica at the snapshot's feed position.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -114,6 +117,11 @@ one.
   syncs go on, and its iterators never make writes busy. It costs memory
   only for the keys written since it was taken (`snapshot_bytes` in the
   stats). While one is open, compaction and `hxq_close` wait for it.
+  `hxq_snap_iter_open_range` / `_prefix` give its keys in key order, and
+  `hxq_snap_copy_to` (or `_begin` / `_step`) copies it, compacted, into
+  another storage while writes go on: a backup. Taken right after a sync,
+  the copy is a replica at the snapshot's feed position (`hxq_snap_pos`),
+  so `hxq_replicate` carries it on from there.
 * **Ordered iteration costs memory.** `hxq_iter_open` walks the log in no
   order. A range or prefix iterator goes in key order (bytewise; write
   numbers big-endian), on an ordered index the first one builds and every
@@ -248,7 +256,7 @@ hxql my.db info                      # format, keys, sizes, checkpoint
 hxql my.db check                     # read and check every record
 hxql my.db dump > keys.jsonl         # JSON lines; base64 for non-UTF-8 bytes
 hxql other.db load < keys.jsonl      # in one transaction
-hxql my.db backup copy.db            # a compacted copy
+hxql my.db backup copy.db            # a compacted copy (a replica: prints its position)
 hxql my.db compact 65536             # compact in steps of 64 KiB, showing progress
 hxql --compress 64 my.db compact     # convert to compressed values (5.0); info shows the saving
 hxql --shared my.db keys             # beside a running writer

@@ -1045,4 +1045,144 @@ HXTEST(replicas_through_power_cuts, .timeout_ms = 120000)
     free(rep_crashed.data);
 }
 
+/* ---- snapshot copies through power cuts ------------------------------------------ */
+
+/*
+ * A database on one medium, a snapshot of it copied in steps onto
+ * another, with writes (synced) on the database between the steps, and
+ * the power cut after a random step: both media are crashed. The
+ * database is its last sync. A copy that finished is the snapshot whole
+ * (and, from a synced snapshot, a replica that catches up with the
+ * database); one cut short holds no key the snapshot did not, and no
+ * position.
+ */
+static medium src_m, src_crashed, cp_m, cp_crashed;
+
+static void put_slot(hxq_db *db, slot *s)
+{
+    char k[256];
+    int i = (int)(rnd() % NK);
+    uint32_t kl = key_of(i, k), j;
+    if (rnd() % 4 == 0) {
+        hxq_status ds = hxq_delete(db, k, kl);
+        HXREQUIRE(ds == HXQ_OK || ds == HXQ_NOT_FOUND);
+        s[i].present = 0;
+        s[i].len = 0;
+        return;
+    }
+    s[i].len = rnd() % 60;
+    for (j = 0; j < s[i].len; j++)
+        s[i].v[j] = (uint8_t)(rnd() % 3 ? 'a' + j % 4 : rnd());
+    HXREQUIRE_EQ_INT(hxq_put(db, k, kl, s[i].v, s[i].len), HXQ_OK);
+    s[i].present = 1;
+}
+
+static void copy_trial(uint32_t seed, int *finished, int *cut_short, int *opened_short)
+{
+    hxq_db *db = NULL, *cp = NULL;
+    hxq_snap *sn = NULL;
+    hxq_storage st, dst;
+    hxq_options o;
+    hxq_pos at, rp;
+    static slot now[NK], snap[NK], got[NK];
+    int i, steps, done = 0, synced, cut;
+    rng = seed ? seed : 1;
+    memset(now, 0, sizeof now);
+    src_m.size = src_m.durable = 0;
+    src_m.marker_at = -1;
+    cp_m.size = cp_m.durable = 0;
+    cp_m.marker_at = -1;
+    st = storage_of(&src_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.checkpoint_bytes = 2048;
+    o.compress_min = rnd() % 2 ? 32 : 0;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    for (i = 0; i < 40; i++)
+        put_slot(db, now);
+    synced = rnd() % 2;
+    if (synced)
+        HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_snapshot(db, &sn), HXQ_OK);
+    memcpy(snap, now, sizeof snap);
+    HXREQUIRE_EQ_INT(hxq_snap_pos(sn, &at), synced ? HXQ_OK : HXQ_NOT_FOUND);
+    dst = storage_of(&cp_m);
+    HXREQUIRE_EQ_INT(hxq_snap_copy_begin(sn, &dst), HXQ_OK);
+    cut = (int)(rnd() % 12);
+    for (steps = 0; steps < cut && !done; steps++) {
+        HXREQUIRE_EQ_INT(hxq_snap_copy_step(sn, 1 + rnd() % 1500, &done), HXQ_OK);
+        for (i = (int)(rnd() % 4); i > 0; i--)
+            put_slot(db, now);
+        HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    crash(&src_m, &src_crashed);
+    crash(&cp_m, &cp_crashed);
+    hxq_snap_close(sn);
+    hxq_close(db);
+
+    st = storage_of(&src_crashed); /* the database: as at its last sync */
+    hxq_options_init(&o);
+    o.storage = &st;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE(db_matches(db, now));
+
+    dst = storage_of(&cp_crashed);
+    hxq_options_init(&o);
+    o.storage = &dst;
+    if (done) {
+        (*finished)++;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &cp), HXQ_OK);
+        slots_of(cp, got);
+        HXREQUIRE(slots_equal(got, snap));
+        if (synced) {
+            HXREQUIRE_EQ_INT(hxq_replica_pos(cp, &rp), HXQ_OK);
+            HXREQUIRE(rp.epoch == at.epoch && rp.off == at.off);
+            HXREQUIRE_EQ_INT(hxq_replicate(db, cp, 0, NULL), HXQ_OK);
+            slots_of(cp, got);
+            HXREQUIRE(slots_equal(got, now));
+        } else {
+            HXREQUIRE_EQ_INT(hxq_replica_pos(cp, &rp), HXQ_NOT_FOUND);
+            HXREQUIRE(db_matches(cp, snap));
+        }
+        hxq_close(cp);
+    } else {
+        hxq_status os;
+        (*cut_short)++;
+        os = hxq_open(NULL, &o, &cp);
+        HXREQUIRE(os == HXQ_OK || os == HXQ_E_CORRUPT); /* (its header lost) */
+        if (os == HXQ_OK) {
+            (*opened_short)++;
+            slots_of(cp, got);
+            for (i = 0; i < NK; i++) /* a part of the snapshot */
+                HXREQUIRE(!got[i].present ||
+                          (snap[i].present && got[i].len == snap[i].len &&
+                           memcmp(got[i].v, snap[i].v, got[i].len) == 0));
+            HXREQUIRE_EQ_INT(hxq_replica_pos(cp, &rp), HXQ_NOT_FOUND);
+            hxq_close(cp);
+        }
+    }
+    hxq_close(db);
+}
+
+HXTEST(snapshot_copies_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    int finished = 0, cut_short = 0, opened_short = 0;
+    src_m.data = (uint8_t *)malloc(CAP);
+    src_crashed.data = (uint8_t *)malloc(CAP);
+    cp_m.data = (uint8_t *)malloc(CAP);
+    cp_crashed.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(src_m.data && src_crashed.data && cp_m.data && cp_crashed.data);
+    for (seed = 1; seed <= 1500; seed++)
+        copy_trial(seed * 2654435761u, &finished, &cut_short, &opened_short);
+    hxtests_note("%d copies finished; %d cut short, %d of them still opened", finished,
+                 cut_short, opened_short);
+    HXCHECK(finished > 300 && cut_short > 300 && opened_short > 100);
+    free(src_m.data);
+    free(src_crashed.data);
+    free(cp_m.data);
+    free(cp_crashed.data);
+}
+
 HXTESTS_MAIN()

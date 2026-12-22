@@ -97,7 +97,11 @@ its milestones in order, one commit each.
   different moments of random writes and transactions (rolled back too),
   each equal to a model of its moment by get and iteration, all along.
   A write records each open snapshot's preimage of its key before it
-  writes; `tests/nomem.c` takes one in its script.
+  writes; `tests/nomem.c` takes one in its script. Copies of a snapshot
+  (in steps, under writes) must open as exactly the snapshot, and, from
+  a synced one, replicate on to the database; its ordered iterators are
+  checked against the sorted model with writes between steps.
+  `tests/crash.c` cuts the power in the middle of a copy.
 - `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
   simulated NOR flash that counts any program over a byte that is not
   erased (there must be none) and cuts the power mid-program or erase;

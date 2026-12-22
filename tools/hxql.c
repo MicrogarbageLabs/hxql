@@ -70,7 +70,7 @@
     "  load                  JSON lines from standard input, in one transaction\n"    \
     "  compact [STEP]        compact (in steps of STEP bytes, showing progress)\n"     \
     "  checkpoint | sync\n"                                                          \
-    "  backup FILE           a compacted copy into a new file\n"                      \
+    "  backup FILE           a compacted copy into a new file (a replica)\n"        \
     "  feed [POS]            committed, synced changes since POS (EPOCH:OFFSET)\n"     \
     "  apply                 a feed from standard input, into this replica\n"         \
     "  replica-pos           where this replica's feed resumes\n"                     \
@@ -994,9 +994,13 @@ static int cmd_load(cli *c)
     return 0;
 }
 
+/* A synced snapshot copied into a new file, while the handle stays on the
+ * database; the copy is a replica at the position printed. */
 static int cmd_backup(cli *c, const char *file)
 {
     hxq_storage dst;
+    hxq_snap *sn = NULL;
+    hxq_pos p;
     uint64_t size = 1;
     hxq_status s = hxq_storage_file(file, HXQ_OPEN_CREATE, NULL, &dst);
     if (s != HXQ_OK)
@@ -1006,12 +1010,19 @@ static int cmd_backup(cli *c, const char *file)
         fprintf(c->err, "hxql: backup: %s is not empty\n", file);
         return 1;
     }
-    s = compact_to(c, &dst); /* the handle now uses the copy */
-    if (s != HXQ_OK) {
-        dst.close(dst.ctx);
+    s = hxq_sync(c->db);
+    if (s == HXQ_OK)
+        s = hxq_snapshot(c->db, &sn);
+    if (s == HXQ_OK)
+        s = hxq_snap_copy_to(sn, &dst);
+    if (s == HXQ_OK)
+        s = hxq_snap_pos(sn, &p);
+    hxq_snap_close(sn);
+    dst.close(dst.ctx);
+    if (s != HXQ_OK)
         return fail(c, "backup", s);
-    }
-    fprintf(c->out, "backed up to %s\n", file);
+    fprintf(c->out, "backed up to %s at %llu:%llu\n", file, (unsigned long long)p.epoch,
+            (unsigned long long)p.off);
     return 0;
 }
 
@@ -1741,7 +1752,7 @@ static const command commands[] = {
     { "put", 2, 2, 2, 0 },         { "delete", 1, 1, 1, 0 },    { "keys", 0, 1, 0, 0 },
     { "range", 2, 2, 0, 0 },
     { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 1, 1, 1 },
-    { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
+    { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 0 },
     { "feed", 0, 1, 0, 0 },        { "apply", 0, 0, 2, 0 },     { "replica-pos", 0, 0, 0, 0 },
 #ifdef HXQ_ENABLE_DOCS
     { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },

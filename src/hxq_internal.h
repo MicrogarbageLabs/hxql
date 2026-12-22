@@ -342,6 +342,7 @@ uint32_t hxq__ord_last(const hxq_ordered *o);
 uint32_t hxq__ord_next(const hxq_ordered *o, uint32_t c);
 uint32_t hxq__ord_prev(const hxq_ordered *o, uint32_t c);
 uint64_t hxq__ord_off(const hxq_ordered *o, uint32_t c); /* the node's record */
+uint32_t hxq__ord_klen(const hxq_ordered *o, uint32_t c); /* its key's length */
 size_t hxq__ord_count(const hxq_ordered *o);
 size_t hxq__ord_bytes(const hxq_ordered *o); /* its memory; 0 for NULL */
 
