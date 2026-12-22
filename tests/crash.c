@@ -1358,4 +1358,124 @@ HXTEST(document_copies_through_power_cuts, .timeout_ms = 120000)
 }
 #endif /* HXQ_ENABLE_DOCS */
 
+/* ---- expiring keys through power cuts ---------------------------------------------- */
+
+/*
+ * Puts with and without expiries (some already past), deletes and syncs
+ * on the medium, by a clock that stands still; then the power goes. The
+ * recovered database is one of the states from the last sync on (writes
+ * after it may or may not survive, in order), expiries included.
+ */
+#define XK 10
+#define XW 50
+typedef struct xstate
+{
+    int live[XK];
+    uint64_t exp[XK];
+    uint8_t v[XK];
+} xstate;
+
+static xstate xs[XW + 1];
+static medium x_m, x_crashed;
+static uint64_t x_now = 100;
+
+static uint64_t x_clock(void *ctx)
+{
+    (void)ctx;
+    return x_now;
+}
+
+/* The database is state x (by every key's get and expiry). */
+static int x_is(hxq_db *db, const xstate *x)
+{
+    int k;
+    uint64_t live = 0;
+    for (k = 0; k < XK; k++) {
+        char key[16];
+        uint8_t v[4];
+        uint32_t n = 0;
+        uint64_t at = 0;
+        hxq_status s;
+        int visible = x->live[k] && (x->exp[k] == 0 || x_now < x->exp[k]);
+        sprintf(key, "x%d", k);
+        live += x->live[k];
+        s = hxq_get(db, key, (uint32_t)strlen(key), v, sizeof v, &n);
+        if (visible != (s == HXQ_OK))
+            return 0;
+        if (s == HXQ_OK && (n != 1 || v[0] != x->v[k] ||
+                            hxq_expires(db, key, (uint32_t)strlen(key), &at) != HXQ_OK ||
+                            at != x->exp[k]))
+            return 0;
+    }
+    return hxq_count(db) == live;
+}
+
+static void x_trial(uint32_t seed, int *behind)
+{
+    hxq_db *db = NULL;
+    hxq_storage st;
+    hxq_options o;
+    int w, last_sync = 0, n, found = -1;
+    rng = seed ? seed : 1;
+    x_m.size = x_m.durable = 0;
+    x_m.marker_at = -1;
+    st = storage_of(&x_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.clock = x_clock;
+    o.checkpoint_bytes = 512;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    memset(&xs[0], 0, sizeof xs[0]);
+    n = 1 + (int)(rnd() % XW);
+    for (w = 1; w <= n; w++) {
+        int k = (int)(rnd() % XK);
+        char key[16];
+        uint32_t r = rnd() % 10;
+        xs[w] = xs[w - 1];
+        sprintf(key, "x%d", k);
+        if (r < 2) {
+            hxq_status s = hxq_delete(db, key, (uint32_t)strlen(key));
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+            xs[w].live[k] = 0;
+        } else {
+            uint8_t v = (uint8_t)rnd();
+            uint64_t e = r < 5 ? 0 : r < 7 ? x_now - rnd() % 50 : x_now + 1 + rnd() % 1000;
+            HXREQUIRE_EQ_INT(hxq_put_expiring(db, key, (uint32_t)strlen(key), &v, 1, e), HXQ_OK);
+            xs[w].live[k] = 1;
+            xs[w].exp[k] = e;
+            xs[w].v[k] = v;
+        }
+        if (rnd() % 6 == 0) {
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            last_sync = w;
+        }
+    }
+    crash(&x_m, &x_crashed);
+    hxq_close(db);
+    st = storage_of(&x_crashed);
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    for (w = n; w >= last_sync && found < 0; w--)
+        if (x_is(db, &xs[w]))
+            found = w;
+    HXREQUIRE(found >= 0);
+    if (found < n)
+        (*behind)++;
+    hxq_close(db);
+}
+
+HXTEST(expiring_keys_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    int behind = 0;
+    x_m.data = (uint8_t *)malloc(CAP);
+    x_crashed.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(x_m.data && x_crashed.data);
+    for (seed = 1; seed <= 2000; seed++)
+        x_trial(seed * 2654435761u, &behind);
+    hxtests_note("%d of 2000 came back before their last write", behind);
+    HXCHECK(behind > 300);
+    free(x_m.data);
+    free(x_crashed.data);
+}
+
 HXTESTS_MAIN()

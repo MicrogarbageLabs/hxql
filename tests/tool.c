@@ -497,6 +497,71 @@ HXTEST(backup)
 
 /* ---- key order ------------------------------------------------------------------------ */
 
+/* ---- keys that expire ------------------------------------------------------------------- */
+
+HXTEST(keys_that_expire)
+{
+    static char feed[1 << 12], dumped[1 << 12];
+    fresh("ex.db");
+    fresh("ex2.db");
+    fresh("ex3.db");
+    fresh("ex4.db");
+    /* a put with --ttl makes a 6.0 database, by the clock it is given */
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", "--ttl", "10", DB("ex.db"), "put", "a", "1", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("ex.db"), "put", "b", "2", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", "--expires", "2000", DB("ex.db"), "put", "c", "3",
+                       NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("ex.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "format 6\n") != NULL);
+    HXCHECK(strstr(out_buf, "expiring keys 2\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1009", DB("ex.db"), "get", "a", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "1\n");
+    HXCHECK_EQ_INT(run(NULL, "--now", "1010", DB("ex.db"), "get", "a", NULL), 1);
+    HXCHECK(strstr(err_buf, "not found") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "get", "a", NULL), 1); /* (by the real clock: long gone) */
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "b\n");
+    /* dump writes the expiries, load keeps them */
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("ex.db"), "dump", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"k\": \"a\", \"v\": \"1\", \"expires\": 1010}\n"
+                            "{\"k\": \"b\", \"v\": \"2\"}\n"
+                            "{\"k\": \"c\", \"v\": \"3\", \"expires\": 2000}\n");
+    strcpy(dumped, out_buf);
+    HXCHECK_EQ_INT(run(dumped, DB("ex2.db"), "load", NULL), 1); /* (no clock: a 4.1 database) */
+    HXCHECK(strstr(err_buf, "--clock") != NULL);
+    fresh("ex2.db");
+    HXCHECK_EQ_INT(run(dumped, "--clock", DB("ex2.db"), "load", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("ex2.db"), "dump", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, dumped);
+    /* the feed carries them, and apply keeps them */
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("ex.db"), "feed", NULL), 0);
+    HXCHECK(strstr(out_buf, "\"expires\": 1010}") != NULL);
+    strcpy(feed, out_buf);
+    HXCHECK_EQ_INT(run(feed, "--clock", DB("ex3.db"), "apply", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("ex3.db"), "dump", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, dumped);
+    /* an older database: no expiring puts until a compaction with a clock */
+    HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "put", "p", "1", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ttl", "5", DB("ex4.db"), "put", "q", "1", NULL), 1);
+    HXCHECK(strstr(err_buf, "compact it with --clock") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--clock", DB("ex4.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "format 6\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--ttl", "500", DB("ex4.db"), "put", "q", "1", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "get", "q", NULL), 0);
+    /* a compaction leaves out what has expired */
+    HXCHECK_EQ_INT(run(NULL, "--now", "1500", DB("ex.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1500", DB("ex.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "keys 2\n") != NULL && strstr(out_buf, "expiring keys 1\n") != NULL);
+    /* the options */
+    HXCHECK_EQ_INT(run(NULL, "--ttl", "5", "--expires", "9", DB("ex.db"), "put", "z", "1", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--ttl", "x", DB("ex.db"), "put", "z", "1", NULL), 2);
+    HXCHECK_EQ_INT(run("{\"k\": \"z\", \"v\": \"1\", \"expires\": 0}\n", "--clock", DB("ex2.db"),
+                       "load", NULL), 1);
+    HXCHECK_EQ_INT(run("{\"k\": \"z\", \"v\": \"1\", \"expires\": \"9\"}\n", "--clock",
+                       DB("ex2.db"), "load", NULL), 1);
+}
+
 HXTEST(keys_in_order_ranges_and_reverse)
 {
     static const char *const keys[] = { "b", "a", "ab", "c", "x:ff", "x:01", "aa", "b\\" };

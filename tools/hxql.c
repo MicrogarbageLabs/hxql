@@ -38,6 +38,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef HXQ_ENABLE_DOCS
 #  define USAGE_DOCS                                                                   \
@@ -57,7 +58,7 @@
 
 #define USAGE                                                                          \
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
-    "            DATABASE COMMAND [ARGS]\n"                                               \
+    "            [--clock] [--now T] [--expires T | --ttl N] DATABASE COMMAND [ARGS]\n"    \
     "commands:\n"                                                                      \
     "  info                  format, keys, sizes, checkpoint\n"                       \
     "  check                 read and check every record and value\n"                 \
@@ -79,7 +80,12 @@
     "--flash BLOCK: DATABASE is a raw flash image of BLOCK-byte erase blocks\n"   \
     "--reverse: keys, range and dump go backwards\n"                                 \
     "--compress MIN: store values from MIN bytes on compressed (format 5.0: a new\n"   \
-    "  database is created so, and compact converts one, or back without it)\n"
+    "  database is created so, and compact converts one, or back without it)\n"      \
+    "--clock: keys may expire, by the time in seconds since 1970 (format 6.0: a new\n" \
+    "  database is created so, and compact converts one; a 6.0 one has it anyway)\n" \
+    "--now T: the clock says T (implies --clock)\n"                                   \
+    "--expires T, --ttl N: put's key expires at T, or N seconds from now (implies\n"  \
+    "  --clock); dump writes each key's expiry, and load keeps it\n"
 
 typedef struct image
 {
@@ -93,6 +99,11 @@ typedef struct cli
     const char *path, *cmd;
     int readonly, shared, reverse;
     uint32_t compress_min; /* --compress MIN */
+    int clock;             /* --clock (or implied): the handle has a clock */
+    int fixed;             /* --now: the clock says `now` */
+    uint64_t now;
+    int expiry;            /* --expires (1) or --ttl (2): put's expiry */
+    uint64_t exp_arg;
     hxq_db *db;
     image img;      /* --flash: the image (img.block 0: none) */
     hxq_storage st; /* --flash: a copy of the flash storage the handle uses */
@@ -463,10 +474,31 @@ static int unbase64(bytes *b)
 }
 
 /* {"k": ..., "v": ...} (or k64, v64, in either order). 0, or -1. */
-static int parse_kv(const char *line, size_t n, bytes *k, bytes *v)
+/* A JSON number, a whole one from 1 up to 2^64-1. 0, or -1. */
+static int json_u64(jp *p, uint64_t *out)
+{
+    uint64_t v = 0;
+    size_t start;
+    ws(p);
+    start = p->i;
+    while (p->i < p->n && p->s[p->i] >= '0' && p->s[p->i] <= '9') {
+        unsigned d = (unsigned)(p->s[p->i] - '0');
+        if (v > (UINT64_MAX - d) / 10)
+            return -1;
+        v = v * 10 + d;
+        p->i++;
+    }
+    if (p->i == start || v == 0 || (p->s[start] == '0' && p->i - start > 1))
+        return -1;
+    *out = v;
+    return 0;
+}
+
+static int parse_kv(const char *line, size_t n, bytes *k, bytes *v, uint64_t *exp)
 {
     jp p;
-    int have_k = 0, have_v = 0;
+    int have_k = 0, have_v = 0, have_e = 0;
+    *exp = 0;
     p.s = line;
     p.n = n;
     p.i = 0;
@@ -482,6 +514,13 @@ static int parse_kv(const char *line, size_t n, bytes *k, bytes *v)
         if (json_string(&p, &name) != 0) {
             free(name.p);
             return -1;
+        }
+        if (name.n == 7 && memcmp(name.p, "expires", 7) == 0) { /* an expiry */
+            free(name.p);
+            if (have_e || !lit(&p, ':') || json_u64(&p, exp) != 0)
+                return -1;
+            have_e = 1;
+            continue;
         }
         which = name.n >= 1 && name.n <= 3 && (name.p[0] == 'k' || name.p[0] == 'v') &&
                         (name.n == 1 || (name.n == 3 && name.p[1] == '6' && name.p[2] == '4'))
@@ -599,7 +638,19 @@ static int open_image(cli *c, int readonly)
 
 /* ---- commands ------------------------------------------------------------------- */
 
-/* Open the database. 0, or the exit status. */
+/* The handle's clock: seconds since 1970, or --now. */
+static uint64_t tool_clock(void *ctx)
+{
+    const cli *c = (const cli *)ctx;
+    time_t t;
+    if (c->fixed)
+        return c->now;
+    t = time(NULL);
+    return t < 0 ? 0 : (uint64_t)t;
+}
+
+/* Open the database. 0, or the exit status. A 6.0 database (keys may
+ * expire) is opened again with the clock, which hides expired keys. */
 static int open_db(cli *c, uint32_t flags)
 {
     hxq_options o;
@@ -607,6 +658,10 @@ static int open_db(cli *c, uint32_t flags)
     int r;
     hxq_options_init(&o);
     o.flags = flags;
+    if (c->clock) {
+        o.clock = tool_clock;
+        o.clock_ctx = c;
+    }
     if (c->shared)
         o.flags = HXQ_OPEN_SHARED;
     else if (c->readonly)
@@ -623,6 +678,18 @@ static int open_db(cli *c, uint32_t flags)
         if (s != HXQ_OK) { /* the storage is still ours */
             c->st.close(c->st.ctx);
             fclose(c->img.f);
+        }
+    }
+    if (s == HXQ_OK && !c->clock) {
+        hxq_stats st;
+        if (hxq_get_stats(c->db, &st) == HXQ_OK && st.format_major >= 6) {
+            hxq_close(c->db);
+            c->db = NULL;
+            if (c->img.f)
+                fclose(c->img.f);
+            c->img.f = NULL;
+            c->clock = 1;
+            return open_db(c, flags & ~(uint32_t)HXQ_OPEN_CREATE);
         }
     }
     return s == HXQ_OK ? 0 : fail(c, c->path, s);
@@ -749,6 +816,23 @@ static int cmd_info(cli *c)
         fprintf(c->out, "values %llu bytes, stored in %llu\n", as_put,
                 (unsigned long long)(st.live_bytes - 32 - keys_and_headers));
     }
+    if (st.format_major >= 6) { /* keys that will expire (and have not) */
+        hxq_iter *it = NULL;
+        const void *k;
+        uint32_t kl, vl;
+        unsigned long long n = 0;
+        s = hxq_iter_open(c->db, &it);
+        if (s != HXQ_OK)
+            return fail(c, "info", s);
+        while ((s = hxq_iter_next(it, &k, &kl, &vl)) == HXQ_OK) {
+            uint64_t at = 0;
+            n += hxq_expires(c->db, k, kl, &at) == HXQ_OK && at;
+        }
+        hxq_iter_close(it);
+        if (s != HXQ_NOT_FOUND)
+            return fail(c, "info", s);
+        fprintf(c->out, "expiring keys %llu\n", n);
+    }
     if (c->img.block) {
         uint32_t bank, gen;
         s = hxq_storage_flash_bank(&c->st, &bank, &gen);
@@ -831,10 +915,13 @@ static int dump_line(cli *c, const unsigned char *k, uint32_t kl, hxq_iter *it,
     int r = iter_value(c, it, vl, &v);
     if (r)
         return r;
+    uint64_t at = 0;
     fputc('{', c->out);
     put_field(c->out, "k", k, kl);
     fputs(", ", c->out);
     put_field(c->out, "v", v, vl);
+    if (hxq_expires(c->db, k, kl, &at) == HXQ_OK && at)
+        fprintf(c->out, ", \"expires\": %llu", (unsigned long long)at);
     fputs("}\n", c->out);
     free(v);
     return 0;
@@ -901,9 +988,17 @@ static int cmd_put(cli *c, const char *key, const char *val)
         free(k.p);
         return usage(c, "bad value");
     }
-    s = hxq_put(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n);
+    if (c->expiry) {
+        uint64_t at = c->expiry == 1 ? c->exp_arg : tool_clock(c) + c->exp_arg;
+        s = hxq_put_expiring(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, at ? at : 1);
+    } else {
+        s = hxq_put(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n);
+    }
     free(k.p);
     free(v.p);
+    if (s == HXQ_E_FORMAT)
+        fprintf(c->err, "hxql: put: keys expire only in a 6.0 database: compact it with "
+                        "--clock first\n");
     return s == HXQ_OK ? 0 : fail(c, "put", s);
 }
 
@@ -961,7 +1056,8 @@ static int cmd_load(cli *c)
         lineno++;
         if (len == 0)
             continue;
-        if (parse_kv(line, len, &k, &v) != 0) {
+        uint64_t exp = 0;
+        if (parse_kv(line, len, &k, &v, &exp) != 0) {
             free(k.p);
             free(v.p);
             fprintf(c->err, "hxql: load: line %ld: not {\"k\": ..., \"v\": ...}\n", lineno);
@@ -969,11 +1065,14 @@ static int cmd_load(cli *c)
             free(line);
             return 1;
         }
-        s = hxq_put(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n);
+        s = exp ? hxq_put_expiring(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, exp)
+                : hxq_put(c->db, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n);
         free(k.p);
         free(v.p);
         if (s != HXQ_OK) {
-            fprintf(c->err, "hxql: load: line %ld: %s\n", lineno, hxq_status_str(s));
+            fprintf(c->err, "hxql: load: line %ld: %s%s\n", lineno, hxq_status_str(s),
+                    s == HXQ_E_FORMAT || s == HXQ_E_INVALID ? " (an expiry: --clock, 6.0)"
+                                                            : "");
             hxq_rollback(c->db);
             free(line);
             return 1;
@@ -1553,6 +1652,8 @@ static int cmd_feed(cli *c, const char *posarg)
             fputs(", ", c->out);
             put_field(c->out, "v", v, vl);
             free(v);
+            if (ch.expires)
+                fprintf(c->out, ", \"expires\": %llu", (unsigned long long)ch.expires);
         }
         fputs("}\n", c->out);
         if (ch.last) {
@@ -1567,10 +1668,11 @@ static int cmd_feed(cli *c, const char *posarg)
 /* A line of a feed: which kind (0 a change, 1 start, 2 end), and its
  * parts (k and v malloc'd). 0, or -1. */
 static int parse_feed_line(const char *line, size_t n, int *kind, int *op, bytes *k,
-                           bytes *v, hxq_pos *pos)
+                           bytes *v, hxq_pos *pos, uint64_t *exp)
 {
     jp p;
-    int have_op = 0, have_k = 0, have_v = 0;
+    int have_op = 0, have_k = 0, have_v = 0, have_e = 0;
+    *exp = 0;
     p.s = line;
     p.n = n;
     p.i = 0;
@@ -1586,6 +1688,13 @@ static int parse_feed_line(const char *line, size_t n, int *kind, int *op, bytes
         if (json_string(&p, &name) != 0) {
             free(name.p);
             return -1;
+        }
+        if (name.n == 7 && memcmp(name.p, "expires", 7) == 0 && !have_e && *kind < 0) {
+            free(name.p); /* a put's expiry: a number */
+            if (!lit(&p, ':') || json_u64(&p, exp) != 0)
+                return -1;
+            have_e = 1;
+            continue;
         }
         if (!lit(&p, ':') || json_string(&p, &val) != 0) {
             free(name.p);
@@ -1631,9 +1740,10 @@ static int parse_feed_line(const char *line, size_t n, int *kind, int *op, bytes
     if (p.i != p.n)
         return -1;
     if (*kind > 0)
-        return have_op || have_k || have_v ? -1 : 0;
+        return have_op || have_k || have_v || have_e ? -1 : 0;
     *kind = 0;
-    if (!have_op || !*op || !have_k || (*op == HXQ_CHANGE_PUT) != have_v)
+    if (!have_op || !*op || !have_k || (*op == HXQ_CHANGE_PUT) != have_v ||
+        (have_e && *op != HXQ_CHANGE_PUT))
         return -1;
     return 0;
 }
@@ -1670,10 +1780,11 @@ static int cmd_apply(cli *c)
     while (!bad && (r = read_line(c->in, &line, &cap, &len)) == 1) {
         bytes k, v;
         hxq_pos pos;
+        uint64_t exp = 0;
         lineno++;
         if (len == 0)
             continue;
-        if (parse_feed_line(line, len, &kind, &op, &k, &v, &pos) != 0) {
+        if (parse_feed_line(line, len, &kind, &op, &k, &v, &pos, &exp) != 0) {
             free(k.p);
             free(v.p);
             fprintf(c->err, "hxql: apply: line %ld: not a line of a feed\n", lineno);
@@ -1722,6 +1833,7 @@ static int cmd_apply(cli *c)
             u.ch[u.n].klen = (uint32_t)k.n;
             u.ch[u.n].val = v.p;
             u.ch[u.n].vlen = (uint32_t)v.n;
+            u.ch[u.n].expires = exp;
             u.n++;
         }
     }
@@ -1871,6 +1983,25 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
                 n > 0xFFFFFFFFu)
                 return usage(&c, "--compress takes the length from which values are compressed");
             c.compress_min = (uint32_t)n;
+            i++;
+        }
+        else if (strcmp(argv[i], "--clock") == 0)
+            c.clock = 1;
+        else if (strcmp(argv[i], "--now") == 0 || strcmp(argv[i], "--expires") == 0 ||
+                 strcmp(argv[i], "--ttl") == 0) {
+            uint64_t n;
+            if (i + 1 >= argc || parse_number(argv[i + 1], &n) != 0)
+                return usage(&c, "--now, --expires and --ttl take a number of seconds");
+            if (argv[i][2] == 'n') {
+                c.fixed = 1;
+                c.now = n;
+            } else {
+                if (c.expiry)
+                    return usage(&c, "--expires or --ttl, not both");
+                c.expiry = argv[i][2] == 'e' ? 1 : 2;
+                c.exp_arg = n;
+            }
+            c.clock = 1;
             i++;
         }
         else if (strcmp(argv[i], "--shared") == 0)

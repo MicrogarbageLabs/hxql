@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1309,3 +1309,76 @@ Cursors are the existing `hxq_cursor` (`hxq_cursor_next`, `hxq_cursor_close`); d
     * `hxq_dsnap_copy_to` leaving a failed copy in progress: the allocation-failure runs now check that dst is empty and no copy is going.
 
 Not in this phase: writes through a snapshot, a snapshot that builds indexes of its own, and snapshots kept across a close.
+
+## 21. Phase 15: key expiry
+
+Decided (2026-12-22): Phase 15 is **key expiry**: puts that carry an expiry time, after which the key reads as absent everywhere, until a purge turns it into a real delete (which the feed, replicas and snapshots then see) or a compaction leaves it out. For caches, sessions and readings that are worthless after a while, on devices that cannot afford a sweep of their own. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### Time
+
+* **The library has no clock** (no OS headers outside the adapters). The caller gives one: `hxq_options.clock`, a function `uint64_t (*)(void *ctx)` with `clock_ctx`, returning the time now in units of the caller's choosing (milliseconds since an epoch, seconds since boot: hxql only compares). An expiry is an absolute time in the same units.
+* **Expired means `clock() >= expires`**, evaluated when a read looks at the key *(default)*. A handle without a clock never treats anything as expired, and refuses expiring puts (`HXQ_E_INVALID`).
+* **Time can go backwards** (a clock reset): a key that read as expired reads as live again until it is purged. hxql never writes anything because of an expiry except in a purge or a compaction.
+
+### The format: 6.0, only for databases that expire
+
+* **Why a major**: the mark is a record flag, and every reader before 6.0 refuses an unknown flag bit (5.0 accepts only bit 0). So **6.0**, made as 5.0 was:
+  * a new database opened with a clock is created as 6.0;
+  * an existing older database refuses expiring puts (`HXQ_E_FORMAT`) until a compaction with a clock rewrites it as 6.0;
+  * hxql reads 1.0 to 6.0. A 6.0 database without expiring records is otherwise the 5.0 layout (compression keeps its bit).
+* **The record**: flags bit 1 on a PUT means the stored value starts with the expiry, a u64 little-endian, then the value as it would be stored without it (compressed, bit 0, or not). `vlen` and the CRC cover all of it, as ever. Bit 1 on a record that is not a PUT, or a PUT too short for the 8 bytes, is corrupt.
+
+### Reading
+
+* **Every read path hides an expired key**: `hxq_get`, `hxq_get_alloc`, `hxq_exists`, plain, range and prefix iterators, snapshots (their gets, iterators and copies), the documents layer through them, and the tool. A length reported is the value's own, without the 8 bytes.
+* **`hxq_count` counts keys an expired put still holds**, until a purge or a compaction removes them *(default)*: counting exactly would mean reading every expiring record at every count. `hxq_stats` gains `expiring` (live keys with an expiry, expired or not), kept by every write from what the index knows.
+* **The expiry of a key**: `hxq_expires(db, key, klen, &at)` gives it (`HXQ_NOT_FOUND` with none, or an absent or expired key).
+
+### Writing
+
+* `hxq_put_expiring(db, key, klen, val, vlen, expires)`: a put with an expiry (in a transaction too). A plain `hxq_put` of the same key replaces it with one that never expires.
+* **Compaction leaves expired records out**, as it does deleted ones: the copy has fewer keys, and its feed starts afresh (a new epoch) as always.
+* **The change feed carries the expiry**: `hxq_change` gains `expires` (0: none). `hxq_apply` stores it (a replica must be 6.0, or the change is `HXQ_E_FORMAT`), so a replica hides what its primary hides, by its own clock.
+
+### Purging (milestone 40)
+
+* **`hxq_purge_step(db, budget, &purged, &done)`** walks the log from where the last step stopped, `budget` bytes at a time, as an incremental compaction does, and writes a DELETE for each expired key whose live record it meets. So the feed, replicas, snapshots and `hxq_count` see expiry as ordinary deletes. A pass ends at the log's end (`*done`); the next begins at its start.
+* **Automatic purging** *(default)*: `hxq_options.purge_step_bytes`, a step of that budget after every put and delete, as `compact_step_bytes` does.
+* `hxq_stats` gains `purged` (keys this handle deleted by purging).
+
+### The tool
+
+* `put --expires T` (an absolute time) and `--ttl N` (now plus N), with the tool's clock in seconds since 1970 *(default)*; `purge`; `info` shows the format and the expiring keys; `dump` writes each key's expiry and `load` keeps it.
+
+### Milestones (each a separate commit)
+
+39. **Expiring keys**: format 6.0, the clock, `hxq_put_expiring`, `hxq_expires`, every read path hiding expired keys, `expiring` in the stats, compaction dropping expired records (and converting to 6.0), the feed and `hxq_apply` carrying expiry; the tool's `--expires`, `--ttl`, `dump` and `load`. Tests (`tests/expire.c`):
+    * a model with a test clock moved forwards and backwards, random puts with and without expiry, deletes, transactions (some rolled back): every read path against the model after every step, plain and compressed;
+    * compaction (in steps) drops exactly the expired keys of its moment;
+    * a replica hides what its primary hides;
+    * the rules (no clock, an old format, arguments);
+    * `tests/format.c`: 6.0 pinned bytes, and older readers' refusal; `tests/crash.c` and `tests/nomem.c` with expiring puts.
+
+    Done. Changes and findings:
+    * **No `expiring` stat** (the plan had one): counting exactly means knowing, at every overwrite and delete, whether the record it replaces expires. That is a read of the old header per write, or a bit in every index entry and checkpoint entry, and an open from a checkpoint reads no headers. The tool's `info` counts the keys that expire by walking them instead.
+    * **`hxq_expires` gives 0 for a key that never expires**, and `HXQ_NOT_FOUND` only for one that is absent or has expired (the plan had `HXQ_NOT_FOUND` for both).
+    * **Every value read goes through two functions** (`value_len`, `read_value`), so the 8-byte prefix needed handling only there, in the compaction's rewrite, and in the encoder, which now takes a prefix (`hxq__record_encode_pre`) so the value is never copied to put its expiry in front.
+    * **Hiding checks the CRC first**: a key whose expiry bytes say it has expired is hidden only after its record's CRC holds, so damage never just makes a key vanish.
+    * **Two bugs that the model test found:**
+      * an incremental compaction that had copied a key's older value, then met a newer PUT of it that had already expired, left the older value in the copy: it came back to life. The compaction now writes a DELETE for it in the copy;
+      * a replica's reset (a full copy after the primary compacted) found the keys to delete with an iterator, which hides expired keys: they stayed, and came back when the clock went back. The reset now walks every record (`hxq__iter_open_all`).
+    * **The compaction's final check** (the copy holds every live key) allows for the keys it left out as expired: copied keys ≤ live keys ≤ copied + left out.
+    * **The tool** has no clock unless asked (`--clock`, or `--now`, `--expires`, `--ttl`), so it keeps making 4.1 databases; it reopens a 6.0 one with its clock, so expired keys are hidden there.
+    * **A replica of a primary whose keys expire needs a clock** (`HXQ_E_INVALID` from the change otherwise), and so does the database a dump with expiries is loaded into.
+
+    Tests:
+    * `tests/expire.c` (6): two runs of 80 rounds (plain and compressed) of random puts, a third of them expiring (some already past), deletes, transactions (a third rolled back), the clock moved forwards and back, a snapshot open now and then, a replica caught up after every round, and 16 compactions (half in steps with writes between): get, get_alloc, exists, expires, count, and plain, range, reverse and prefix iteration against the model after every round, the snapshot against its own, and the replica's expiries against the primary's; a snapshot's copy; the rules; damage under an expiry reported, not hidden; every allocation failing (48 points) in expiring puts and a converting compaction.
+    * `tests/format.c`: the 6.0 header and an expiring record pinned (`a_database_with_a_clock_writes_it` writes exactly them), and the refusals: 5.0 and older readers, short values, unknown flags, a flag on a DELETE.
+    * `tests/crash.c`: 2,000 runs of expiring puts and deletes with the power cut: the database comes back as one of the states from the last sync on, expiries included.
+    * `tests/nomem.c`: its compressed runs have a clock now, and put odd keys with an expiry.
+    * `tests/tool.c`: `--ttl`, `--expires`, `--now`, `--clock`, `info`, `dump` and `load`, `feed` and `apply`, a conversion by compaction, a compaction leaving the expired out.
+
+    Mutation checks: all 23 planted bugs caught, one only after a test was added for it: hiding an expired record without checking its CRC (`damage_is_not_hidden` damages one's value after a checkpoint, and both a live and an expired read must say corrupt).
+40. **Purging**: `hxq_purge_step`, automatic purging, `purged` in the stats, the tool's `purge`. Tests: purges in steps between random writes, against the model (count exact after a whole pass); the deletes in the feed and on a replica; snapshots taken before a purge still seeing the purged keys as they were (live or expired, by the clock); `tests/crash.c` cuts the power in the middle of a pass.
+
+Not in this phase: expiry for documents (a document's own TTL), relative expiry stored in the record, and a purge that finds expired keys without walking the log (an index of expiry times).

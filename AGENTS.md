@@ -89,6 +89,13 @@ its milestones in order, one commit each.
   steps of random budgets, on RAM, a file and a custom storage, against a
   model; `hxq_compact` is the same engine in one step, so every compaction
   test runs it. `tests/crash.c` cuts the power in the middle of one.
+- `tests/expire.c` covers key expiry (format 6.0) against a model with a
+  test clock moved both ways: every read path (gets, exists, plain, range,
+  prefix and reverse iterators, snapshots, copies, a replica through the
+  feed) hides exactly the expired keys, plain and compressed, through
+  transactions and compactions (whole and in steps, writes between).
+  `tests/format.c` pins a 6.0 record; `tests/crash.c` and `tests/nomem.c`
+  (its `ON_RAM_COMPRESSED` runs, which have a clock) cover it too.
 - `tests/lz.c` covers the value codec (format 5.0): round trips, pinned
   streams, and a decoder that stays in bounds on any input (fuzzed, under
   the sanitizers). `tests/compress.c` runs a model with compression on

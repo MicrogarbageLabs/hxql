@@ -51,11 +51,16 @@ uint64_t hxq__get_u64(const uint8_t *p);
  * the concatenation. */
 uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 
-#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 5 are read */
+#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 6 are read */
 #define HXQ_FORMAT_COMPRESSED 5 /* 5.0: a database that compresses values */
-#define HXQ_FORMAT_MAJOR_MAX 5
+#define HXQ_FORMAT_EXPIRY 6     /* 6.0: a database with a clock: keys may expire */
+#define HXQ_FORMAT_MAJOR_MAX 6
 #define HXQ_REC_COMPRESSED 0x01 /* record flags (5.0): a PUT's value is compressed:
                                    u32 its length, then the stream (hxq_lz.c) */
+#define HXQ_REC_EXPIRES 0x02    /* (6.0): a PUT's stored value starts with its
+                                   expiry (u64), then the value as it would be
+                                   stored without (compressed or not) */
+#define HXQ_EXPIRY_SIZE 8
 #define HXQ_FORMAT_MINOR 1 /* 4.1: the log's epoch in the header (bytes 16..23) */
 #define HXQ_HEADER_SIZE 32
 #define HXQ_RECORD_HEADER_SIZE 20
@@ -124,6 +129,14 @@ hxq_status hxq__record_encode_txn(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t o
 hxq_status hxq__record_encode_flags(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
                                     uint8_t flags, uint64_t txn, const void *key,
                                     uint32_t klen, const void *val, uint32_t vlen);
+/* ... whose stored value is pre[0..prelen) then val[0..vlen) (6.0: the
+ * expiry first). */
+hxq_status hxq__record_encode_pre(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
+                                  uint8_t flags, uint64_t txn, const void *key, uint32_t klen,
+                                  const void *pre, uint32_t prelen, const void *val,
+                                  uint32_t vlen);
+/* The bytes a PUT with these flags must store at least (its prefixes). */
+uint32_t hxq__flags_min_vlen(uint8_t flags);
 
 /*
  * Parse and check a record header of a file of format `major` before
@@ -389,6 +402,10 @@ typedef hxq_status (*hxq__section_fn)(void *ctx, const uint8_t **bytes, size_t *
 
 /* hxq_put / hxq_delete without the reserved-key check: keys starting with
  * byte 00 are the documents layer's. */
+hxq_status hxq__put_raw_exp(hxq_db *db, const void *key, uint32_t klen, const void *val,
+                            uint32_t vlen, uint64_t expires);
+/* A PUT's expiry at off (0: none). */
+hxq_status hxq__db_expiry(hxq_db *db, uint64_t off, const hxq_record *r, uint64_t *at);
 hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
                         const void *val, uint32_t vlen);
 hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen);
@@ -417,6 +434,9 @@ void hxq__db_set_section(hxq_db *db, hxq__section_fn fn, void *ctx);
  * snapshot had them (those it had), in key order. A copy whose checkpoint
  * carries fn's section. */
 int hxq__snap_changed(hxq_snap *sn, const void *key, uint32_t klen);
+/* A plain iterator that gives expired keys too (a replica's reset deletes
+ * every record). */
+hxq_status hxq__iter_open_all(hxq_db *db, hxq_iter **out);
 hxq_status hxq__snap_iter_changed(hxq_snap *sn, const void *prefix, uint32_t plen,
                                   hxq_iter **out);
 hxq_status hxq__snap_copy_begin_sec(hxq_snap *sn, const hxq_storage *dst, hxq__section_fn fn,

@@ -85,6 +85,12 @@ typedef struct hxq_options
                                      progress (hxq_compact_begin), every put
                                      and delete also does a step of this
                                      budget; 0 (the default) = none */
+    uint64_t (*clock)(void *ctx); /* the time now, in units of your choosing
+                                     (expiry times are in the same): keys may
+                                     expire (hxq_put_expiring), and a new
+                                     database is format 6.0; NULL (the
+                                     default) = nothing expires */
+    void *clock_ctx;
 } hxq_options;
 
 #define HXQ_CHECKPOINT_NEVER 0xFFFFFFFFu
@@ -226,6 +232,22 @@ hxq_status hxq_close(hxq_db *db);
  * HXQ_OPEN_SYNC_WRITES, each write syncs before it returns; if that sync
  * fails the handle turns failed, and whether the write survives is unknown.
  */
+/*
+ * Key expiry (format 6.0; the handle needs a clock, hxq_options.clock):
+ * a put whose key reads as absent once clock() >= expires, by every read
+ * (gets, exists, iterators, snapshots, copies), until a purge or a
+ * compaction removes it; hxq_count counts it until then. A later put or
+ * delete of the key replaces it as usual; expires 0 is a plain put.
+ * HXQ_E_INVALID without a clock; HXQ_E_FORMAT on a database older than
+ * 6.0 (a compaction with a clock converts it).
+ */
+hxq_status hxq_put_expiring(hxq_db *db, const void *key, uint32_t klen, const void *val,
+                            uint32_t vlen, uint64_t expires);
+
+/* The key's expiry in *at (0: none). HXQ_NOT_FOUND if it is absent or
+ * has expired. */
+hxq_status hxq_expires(hxq_db *db, const void *key, uint32_t klen, uint64_t *at);
+
 hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
                    const void *val, uint32_t vlen);
 /* HXQ_NOT_FOUND if the key is absent (and nothing is written). */
@@ -655,6 +677,8 @@ typedef struct hxq_change
     uint32_t vlen;   /* a put's value length: hxq_feed_value reads it */
     const void *val; /* for hxq_apply: a put's value (the feed sets NULL) */
     int last;        /* the last change of its unit */
+    uint64_t expires; /* a put's expiry (hxq_put_expiring), 0: none; a
+                         replica keeps it (it must have a clock) */
 } hxq_change;
 
 /*

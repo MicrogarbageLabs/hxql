@@ -6,7 +6,8 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** fourteen phases are done.
+**Status:** fourteen phases are done, and the fifteenth (key expiry) has
+begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -135,6 +136,12 @@ one.
   40 to 80 bytes a key (`ordered_bytes` in the stats), and reads the rest
   of a key back only when two keys share those 16 bytes.
   `HXQ_OPEN_ORDERED` builds it at open. It is never written to the file.
+* **Keys can expire.** Give the handle a clock (`hxq_options.clock`, in any
+  units) and `hxq_put_expiring` stores a key with the time it expires
+  (format 6.0). From then on every read hides it, by the clock: gets,
+  iterators, snapshots, copies, replicas (the feed carries the expiry).
+  It still takes a record, and `hxq_count` counts it, until a compaction
+  leaves it out. A clock set back brings it back until then.
 * **Compact when it pays.** Overwrites and deletes add records, so the log
   grows. `hxq_get_stats` gives the log's size and what the live records
   need; `hxq_compact` rewrites the log with only those (a temp file renamed
@@ -265,6 +272,7 @@ hxql other.db load < keys.jsonl      # in one transaction
 hxql my.db backup copy.db            # a compacted copy (a replica: prints its position)
 hxql my.db compact 65536             # compact in steps of 64 KiB, showing progress
 hxql --compress 64 my.db compact     # convert to compressed values (5.0); info shows the saving
+hxql --ttl 3600 my.db put session x  # expires in an hour (6.0: --clock compact converts one)
 hxql --shared my.db keys             # beside a running writer
 hxql my.db feed [POS]                # committed, synced changes, as JSON lines
 hxql replica.db apply < changes      # ... applied to a replica

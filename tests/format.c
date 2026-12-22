@@ -219,7 +219,11 @@ HXTEST(header_versions)
     reseal(b);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
 
-    hxq__put_u16(b + 8, 6); /* a newer major is refused */
+    hxq__put_u16(b + 8, 6); /* and 6 (keys that expire) */
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+
+    hxq__put_u16(b + 8, 7); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -750,6 +754,112 @@ HXTEST(a_database_writes_it)
     HXCHECK_EQ_MEM(img + HXQ_HEADER_SIZE, golden_compressed, sizeof golden_compressed);
     HXREQUIRE_EQ_INT(hxq_get(db, "key", 3, v, sizeof v, &n), HXQ_OK);
     HXCHECK(n == 35 && memcmp(v, value, 35) == 0);
+    hxq_close(db);
+}
+
+/* ---- 6.0: keys that expire ---------------------------------------------------- */
+
+static const uint8_t golden_header6[HXQ_HEADER_SIZE] = {
+    0x48, 0x58, 0x51, 0x4C, 0x44, 0x42, 0x00, 0x01, /* HXQLDB 00 01 */
+    0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* major 6, minor 0, flags 0 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* epoch 0 */
+    0x00, 0x00, 0x00, 0x00, 0xDE, 0xEA, 0xEE, 0x4A, /* reserved, CRC */
+};
+
+/* PUT "key" = "abc", expiring at 0x0102030405060708: flags 2, vlen 11. */
+static const uint8_t golden_expiring[HXQ_RECORD_HEADER_SIZE + 3 + 11] = {
+    0x01, 0x02, 0x03, 0x00, 0x0B, 0x00, 0x00, 0x00, /* op 1, flags 2, klen 3, vlen 11 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* txn 0 */
+    0x45, 0x82, 0xA8, 0xBB,                         /* CRC */
+    'k', 'e', 'y',
+    0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, /* the expiry, LE */
+    'a', 'b', 'c',
+};
+
+static uint64_t clock_at;
+static uint64_t fixed_clock(void *ctx)
+{
+    (void)ctx;
+    return clock_at;
+}
+
+HXTEST(expiring_record_golden)
+{
+    uint8_t b[HXQ_HEADER_SIZE], rec[HXQ_RECORD_HEADER_SIZE];
+    const uint8_t *pre = golden_expiring + HXQ_RECORD_HEADER_SIZE + 3;
+    hxq_header h;
+    hxq_record r;
+    hxq__header_encode(b, 6);
+    HXCHECK_EQ_MEM(b, golden_header6, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK(h.major == 6 && h.minor == 0 && h.epoch == 0);
+    HXREQUIRE_EQ_INT(hxq__record_encode_pre(rec, HXQ_OP_PUT, HXQ_REC_EXPIRES, 0, "key", 3, pre,
+                                            8, "abc", 3),
+                     HXQ_OK);
+    HXCHECK_EQ_MEM(rec, golden_expiring, HXQ_RECORD_HEADER_SIZE);
+    /* the same as one stored value */
+    HXREQUIRE_EQ_INT(hxq__record_encode_flags(rec, HXQ_OP_PUT, HXQ_REC_EXPIRES, 0, "key", 3, pre,
+                                              11),
+                     HXQ_OK);
+    HXCHECK_EQ_MEM(rec, golden_expiring, HXQ_RECORD_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__record_decode(rec, 6, 1024, 1 << 20, sizeof golden_expiring, &r),
+                     HXQ_OK);
+    HXCHECK(r.flags == HXQ_REC_EXPIRES && r.vlen == 11);
+    /* 5.0 and older refuse it */
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 5, 1024, 1 << 20, sizeof golden_expiring, &r),
+                   HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 4, 1024, 1 << 20, sizeof golden_expiring, &r),
+                   HXQ_E_CORRUPT);
+    /* both flags: at least 12 bytes; an unknown one; not on a delete */
+    rec[1] = HXQ_REC_EXPIRES | HXQ_REC_COMPRESSED;
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 6, 1024, 1 << 20, sizeof golden_expiring, &r),
+                   HXQ_E_CORRUPT);
+    hxq__put_u32(rec + 4, 12);
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 6, 1024, 1 << 20, 64, &r), HXQ_OK);
+    rec[1] = 0x04;
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 6, 1024, 1 << 20, 64, &r), HXQ_E_CORRUPT);
+    HXREQUIRE_EQ_INT(hxq__record_encode(rec, HXQ_OP_DELETE, "key", 3, NULL, 0), HXQ_OK);
+    rec[1] = HXQ_REC_EXPIRES;
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 6, 1024, 1 << 20, 64, &r), HXQ_E_CORRUPT);
+    HXREQUIRE_EQ_INT(hxq__record_encode(rec, HXQ_OP_PUT, "key", 3, "abcdefg", 7), HXQ_OK);
+    rec[1] = HXQ_REC_EXPIRES; /* too short for its expiry */
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 6, 1024, 1 << 20, 64, &r), HXQ_E_CORRUPT);
+    /* the encoder refuses what a reader would */
+    HXCHECK_EQ_INT(hxq__record_encode_flags(rec, HXQ_OP_PUT, HXQ_REC_EXPIRES, 0, "k", 1,
+                                            "abcdefg", 7),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode_flags(rec, HXQ_OP_PUT, 0x03, 0, "k", 1, "abcdefghijk", 11),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode_flags(rec, HXQ_OP_PUT, 0x04, 0, "k", 1, "abcdefghijkl", 12),
+                   HXQ_E_INVALID);
+}
+
+/* What a database with a clock writes: the 6.0 header, then exactly the
+ * golden record; it reads back until its time, and then not. */
+HXTEST(a_database_with_a_clock_writes_it)
+{
+    hxq_storage st;
+    hxq_options o;
+    hxq_db *db = NULL;
+    uint8_t img[256], v[16];
+    uint64_t size = 0;
+    uint32_t n = 0;
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &st), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.clock = fixed_clock;
+    clock_at = 5;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put_expiring(db, "key", 3, "abc", 3, 0x0102030405060708ull), HXQ_OK);
+    HXREQUIRE_EQ_INT(st.size(st.ctx, &size), 0);
+    HXREQUIRE(size >= HXQ_HEADER_SIZE + sizeof golden_expiring);
+    HXREQUIRE_EQ_INT(st.read(st.ctx, 0, img, HXQ_HEADER_SIZE + sizeof golden_expiring), 0);
+    HXCHECK_EQ_MEM(img, golden_header6, HXQ_HEADER_SIZE);
+    HXCHECK_EQ_MEM(img + HXQ_HEADER_SIZE, golden_expiring, sizeof golden_expiring);
+    HXREQUIRE_EQ_INT(hxq_get(db, "key", 3, v, sizeof v, &n), HXQ_OK);
+    HXCHECK(n == 3 && memcmp(v, "abc", 3) == 0);
+    clock_at = 0x0102030405060708ull;
+    HXCHECK_EQ_INT(hxq_get(db, "key", 3, v, sizeof v, &n), HXQ_NOT_FOUND);
     hxq_close(db);
 }
 

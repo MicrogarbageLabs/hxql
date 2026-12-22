@@ -229,9 +229,12 @@ hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch)
         s = HXQ_E_STALE;
     if (s == HXQ_OK)
         s = step(f, synced, &last);
+    ch->expires = 0;
     if (s == HXQ_OK)
         s = f->r.op == HXQ_OP_PUT ? hxq__db_value_len(f->db, f->cur, &f->r, &f->len)
                                   : (f->len = 0, HXQ_OK);
+    if (s == HXQ_OK && f->r.op == HXQ_OP_PUT)
+        s = hxq__db_expiry(f->db, f->cur, &f->r, &ch->expires);
     if (s == HXQ_NOT_FOUND)
         return s; /* until more is synced */
     if (s != HXQ_OK) {
@@ -326,7 +329,7 @@ static hxq_status clear_keys(hxq_db *db)
         uint32_t kl;
         size_t used = 0, at;
         more = 0;
-        s = hxq_iter_open(db, &it);
+        s = hxq__iter_open_all(db, &it); /* expired keys too: every record goes */
         if (s != HXQ_OK)
             break;
         while ((s = hxq_iter_next(it, &k, &kl, NULL)) == HXQ_OK) {
@@ -389,7 +392,8 @@ hxq_status hxq_apply(hxq_db *replica, const hxq_change *ch, size_t n, const hxq_
         s = clear_keys(replica);
     for (i = 0; s == HXQ_OK && i < n; i++) {
         if (ch[i].op == HXQ_CHANGE_PUT)
-            s = hxq__put_raw(replica, ch[i].key, ch[i].klen, ch[i].val, ch[i].vlen);
+            s = hxq__put_raw_exp(replica, ch[i].key, ch[i].klen, ch[i].val, ch[i].vlen,
+                                 ch[i].expires);
         else if ((s = hxq__delete_raw(replica, ch[i].key, ch[i].klen)) == HXQ_NOT_FOUND)
             s = HXQ_OK; /* gone already: the same end */
     }

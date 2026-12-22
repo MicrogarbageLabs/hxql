@@ -32,8 +32,14 @@
 #define NK 40 /* keys */
 
 typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED, ON_FLASH, ON_RAM_COMPRESSED } where;
-/* ON_RAM_COMPRESSED: compress_min 16 (format 5.0): the encoder's table at
- * open, and each put's buffer for its compressed value. */
+/* ON_RAM_COMPRESSED: compress_min 16 and a clock (format 6.0): the
+ * encoder's table at open, each put's buffer for its compressed value,
+ * and odd keys put with an expiry (one the clock never reaches). */
+static uint64_t never_clock(void *ctx)
+{
+    (void)ctx;
+    return 1;
+}
 
 /* ON_FLASH: a simulated flash, erased at the start of each run. */
 static flash_sim nomem_flash;
@@ -125,6 +131,8 @@ static hxq_status open_db(run *r, uint32_t flags, hxq_db **db)
         o.flags = HXQ_OPEN_RAM |
                   (r->w == ON_RAM_SYNCED ? HXQ_OPEN_SYNC_WRITES : 0u);
         o.compress_min = r->w == ON_RAM_COMPRESSED ? 16 : 0;
+        if (r->w == ON_RAM_COMPRESSED)
+            o.clock = never_clock;
         return hxq_open(NULL, &o, db);
     }
     if (r->w == ON_FILE) {
@@ -176,7 +184,9 @@ static void put(run *r, hxq_db *db, int i, const char *v)
 {
     char k[400];
     uint32_t kl = key_of(i, k);
-    hxq_status s = hxq_put(db, k, kl, v, (uint32_t)strlen(v));
+    hxq_status s = r->w == ON_RAM_COMPRESSED && i % 2
+                       ? hxq_put_expiring(db, k, kl, v, (uint32_t)strlen(v), 1000000)
+                       : hxq_put(db, k, kl, v, (uint32_t)strlen(v));
     if (ok_or_nomem(r, s, HXQ_OK)) {
         r->present[i] = 1;
         strcpy(r->val[i], v);
@@ -312,6 +322,8 @@ static void replicate_all(run *r, hxq_db *db)
     hxq_options_init(&o);
     o.alloc = &r->a;
     o.flags = HXQ_OPEN_RAM;
+    if (r->w == ON_RAM_COMPRESSED)
+        o.clock = never_clock; /* (its changes carry expiries) */
     s = hxq_open(NULL, &o, &rep);
     if (!ok_or_nomem(r, s, HXQ_OK))
         return;

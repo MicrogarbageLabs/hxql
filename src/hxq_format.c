@@ -171,21 +171,39 @@ hxq_status hxq__record_encode_txn(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t o
     return hxq__record_encode_flags(out, op, 0, txn, key, klen, val, vlen);
 }
 
+uint32_t hxq__flags_min_vlen(uint8_t flags)
+{
+    return ((flags & HXQ_REC_COMPRESSED) ? 4u : 0u) +
+           ((flags & HXQ_REC_EXPIRES) ? (uint32_t)HXQ_EXPIRY_SIZE : 0u);
+}
+
 hxq_status hxq__record_encode_flags(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
                                     uint8_t flags, uint64_t txn, const void *key,
                                     uint32_t klen, const void *val, uint32_t vlen)
 {
+    return hxq__record_encode_pre(out, op, flags, txn, key, klen, NULL, 0, val, vlen);
+}
+
+hxq_status hxq__record_encode_pre(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
+                                  uint8_t flags, uint64_t txn, const void *key, uint32_t klen,
+                                  const void *pre, uint32_t prelen, const void *val,
+                                  uint32_t vlen)
+{
+    uint64_t total = (uint64_t)prelen + vlen;
+    uint32_t crc;
     if ((op != HXQ_OP_PUT && op != HXQ_OP_DELETE) || klen == 0 ||
-        klen > HXQ_MAX_KEY_CAP || vlen > HXQ_MAX_VALUE_CAP || !key ||
-        (vlen && !val) || (op == HXQ_OP_DELETE && vlen != 0) ||
-        (flags & ~HXQ_REC_COMPRESSED) || (flags && (op != HXQ_OP_PUT || vlen < 4)))
+        klen > HXQ_MAX_KEY_CAP || total > HXQ_MAX_VALUE_CAP || !key ||
+        (vlen && !val) || (prelen && !pre) || (op == HXQ_OP_DELETE && total != 0) ||
+        (flags & ~(HXQ_REC_COMPRESSED | HXQ_REC_EXPIRES)) ||
+        (flags && (op != HXQ_OP_PUT || total < hxq__flags_min_vlen(flags))))
         return HXQ_E_INVALID;
     out[0] = op;
     out[1] = flags;
     hxq__put_u16(out + 2, (uint16_t)klen);
-    hxq__put_u32(out + 4, vlen);
+    hxq__put_u32(out + 4, (uint32_t)total);
     hxq__put_u64(out + 8, txn);
-    hxq__put_u32(out + 16, record_crc(out, key, klen, val, vlen));
+    crc = record_crc(out, key, klen, pre, prelen);
+    hxq__put_u32(out + 16, hxq__crc32c(crc, val, vlen));
     return HXQ_OK;
 }
 
@@ -203,10 +221,16 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
     r->txn = hxq__get_u64(in + 8);
     r->crc = hxq__get_u32(in + 16);
 
-    /* 5.0: one flag, on a PUT, whose value starts with its length */
-    if (r->flags != 0 && !(major >= 5 && r->flags == HXQ_REC_COMPRESSED &&
-                           r->op == HXQ_OP_PUT && r->vlen >= 4))
-        return HXQ_E_CORRUPT;
+    /* 5.0: one flag, on a PUT, whose value starts with its length; 6.0:
+     * another, whose value starts with its expiry (then the rest) */
+    if (r->flags != 0) {
+        uint8_t known = major >= HXQ_FORMAT_EXPIRY      ? HXQ_REC_COMPRESSED | HXQ_REC_EXPIRES
+                        : major >= HXQ_FORMAT_COMPRESSED ? HXQ_REC_COMPRESSED
+                                                         : 0;
+        if ((r->flags & ~known) || r->op != HXQ_OP_PUT ||
+            r->vlen < hxq__flags_min_vlen(r->flags))
+            return HXQ_E_CORRUPT;
+    }
     if (r->op == HXQ_OP_SYNC) {
         if (major < 2 || r->klen != 0 || r->txn != 0 ||
             r->vlen != hxq__sync_size(major) - HXQ_RECORD_HEADER_SIZE ||
