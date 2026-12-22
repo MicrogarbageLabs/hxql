@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is planned. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -971,5 +971,28 @@ Decided (2026-12-21): Phase 11 is **incremental compaction**: a compaction done 
     * a flash compaction in steps, cut at every flash operation (`tests/flash.c`);
     * automatic steps finishing on their own under a steady write load;
     * the tool's progress output.
+
+    Done. Changes and findings:
+    * **Documents**: `hxq_docs_compact_begin`, `_begin_to`, `_step` and `_abort` are thin. They refuse while a cursor is open, and the step that switches drops the built indexes, as `hxq_docs_compact` does. A documents transaction makes a step `HXQ_E_BUSY` through the store's own rule.
+    * **Automatic steps** (`compact_step_bytes`) follow a successful `hxq_put` or `hxq_delete`. They never run:
+      * in a transaction, or with an iterator or a feed open (a step could not run);
+      * on a failed handle;
+      * while a docs handle is attached *(default)*: a step that switches would move records under the docs handle's built indexes without its knowing. With documents, call `hxq_docs_compact_step` after writes.
+      A step that fails ends the compaction as any step does, or, out of memory, is tried again at the next write; the write's own result is returned.
+    * **The tool**: it takes `compact STEP` (an optional argument) rather than an option, as its options come before the database. It prints `step N: R bytes read, L to go` after each step and the new log's size at the end. On a flash image, the steps fill the other bank.
+    * **The example**, `examples/kv_compact_steps.c`: a device loop that writes four readings a pass and, once the log is more than twice the live data, begins a compaction and does a 512-byte step each pass. In 2000 passes it compacts 62 times, each in about 10 passes, and the log stays near a kilobyte.
+
+    Tests:
+    * `tests/docs.c`:
+      * documents written and deleted between steps, against a model (every document, every count, an indexed query); the busy rules; an abort;
+      * its allocation sweep runs a compaction in steps, with a document written between them.
+    * `tests/crash.c`: the documents' trial compacts in steps into the other medium. 174 compactions ran in steps; 342 of 1500 power cuts came in the middle of one, and every reopened database's documents and index order were one the writes allow.
+    * `tests/flash.c`: the cut-at-every-flash-operation test runs again with the compaction in 300-byte steps: 213 and 248 cuts, each mount giving the old bank or the new one whole.
+    * `tests/compact.c`:
+      * automatic steps finishing a compaction under a steady write load, and none in a transaction, with a feed open, or with a docs handle attached;
+      * a failing automatic step that leaves the write standing and the compaction going.
+    * `tests/tool.c`: `compact STEP` on a database with documents and on a flash image (into the other bank, and back).
+
+    Mutation checks: 14 of 16 planted bugs caught, 1 after a test was added. Dropping the documents step's own cursor check survived at first: a cursor reading through a secondary index holds no store iterator, so the store's busy rule did not stop the step, and a switch would free the index under it. The test now holds such a cursor (checked to be using the index) across a step. The two that survive are in the tool: the plain branch of `compact STEP`, which a build with documents never takes, and the tool's copy of the flash storage after the switch, which nothing uses before the command ends.
 
 Not in this phase: compacting in place (without a second copy's space), compaction choosing its own time, and compacting part of the log.

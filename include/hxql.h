@@ -78,6 +78,10 @@ typedef struct hxq_options
                                      grew this much (and twice the last
                                      checkpoint's size) since the last one;
                                      0 = 8 MiB, HXQ_CHECKPOINT_NEVER = never */
+    uint32_t compact_step_bytes;  /* while an incremental compaction is in
+                                     progress (hxq_compact_begin), every put
+                                     and delete also does a step of this
+                                     budget; 0 (the default) = none */
 } hxq_options;
 
 #define HXQ_CHECKPOINT_NEVER 0xFFFFFFFFu
@@ -348,6 +352,18 @@ hxq_status hxq_compact_begin(hxq_db *db);
 hxq_status hxq_compact_begin_to(hxq_db *db, const hxq_storage *dst);
 hxq_status hxq_compact_step(hxq_db *db, uint64_t budget, int *done);
 hxq_status hxq_compact_abort(hxq_db *db);
+
+/*
+ * Automatic steps (hxq_options.compact_step_bytes): while a compaction is
+ * in progress, every hxq_put and hxq_delete that succeeds also does a step
+ * of that budget, so the work spreads over the writes. A write inside a
+ * transaction, or with a feed open, does none (a step could not run), nor
+ * does any write while a docs handle is attached (use
+ * hxq_docs_compact_step, hxq_doc.h). The write's own result is returned:
+ * a step that runs out of memory is tried again at the next write; one
+ * that fails otherwise ends the compaction, as hxq_compact_step does, and
+ * hxq_stats then shows none in progress.
+ */
 
 /* ---- transactions ------------------------------------------------------------ */
 

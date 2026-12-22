@@ -14,6 +14,9 @@
 #include "hxql.h"
 #include "hxq_internal.h"
 #include "test_alloc.h"
+#ifdef HXQ_ENABLE_DOCS
+#  include "hxq_doc.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -750,5 +753,118 @@ HXTEST(a_shared_reader_beside_it)
     hxq_close(w);
 }
 #endif
+
+/* hxq_options.compact_step_bytes: under a steady write load, a compaction
+ * that was only begun finishes on its own; writes in a transaction, or
+ * with a feed or a docs handle open, do no step. */
+HXTEST(automatic_steps)
+{
+    hxq_db *db = NULL;
+    hxq_options o;
+    hxq_feed *f = NULL;
+    model m;
+    int writes = 0;
+    uint64_t copied;
+    memset(&m, 0, sizeof m);
+    rng = 53;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.compact_step_bytes = 256;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    churn(db, &m, 150);
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_compact_begin(db), HXQ_OK);
+    HXCHECK_EQ_UINT(stats(db).compact_copied, 0);
+    /* no step: a transaction, a feed */
+    HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put(db, "k01", 3, "t", 1), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_commit(db), HXQ_OK);
+    m.live[1] = 1;
+    strcpy(m.val[1], "t");
+    HXCHECK_EQ_UINT(stats(db).compact_copied, 0);
+    HXREQUIRE_EQ_INT(hxq_feed_open(db, NULL, &f), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put(db, "k02", 3, "f", 1), HXQ_OK);
+    m.live[2] = 1;
+    strcpy(m.val[2], "f");
+    HXCHECK_EQ_UINT(stats(db).compact_copied, 0);
+    hxq_feed_close(f);
+    /* then each write moves it on, until it is done */
+    while (stats(db).compact_left) {
+        copied = stats(db).compact_copied;
+        churn(db, &m, 1);
+        writes++;
+        HXREQUIRE(stats(db).compact_copied > copied || stats(db).compact_left == 0 ||
+                  stats(db).compact_copied == copied); /* (a sync or checkpoint: no write) */
+        HXREQUIRE(writes < 10000);
+    }
+    HXCHECK(writes > 3);
+    HXCHECK_EQ_UINT(stats(db).epoch, 1);
+    matches(db, &m);
+    feed_matches(db, &m);
+    hxq_close(db);
+#ifdef HXQ_ENABLE_DOCS
+    { /* none while a docs handle is attached */
+        hxq_docs *d = NULL;
+        memset(&m, 0, sizeof m); /* a new database */
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+        churn(db, &m, 50);
+        HXREQUIRE_EQ_INT(hxq_compact_begin(db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_put(db, "k03", 3, "d", 1), HXQ_OK);
+        HXCHECK_EQ_UINT(stats(db).compact_copied, 0);
+        hxq_docs_close(d);
+        HXREQUIRE_EQ_INT(hxq_put(db, "k03", 3, "d", 1), HXQ_OK);
+        HXCHECK(stats(db).compact_copied > 0); /* and now one */
+        hxq_close(db);
+    }
+#endif
+}
+
+/* An automatic step that fails: out of memory, it is tried again at the
+ * next write; otherwise it ends the compaction. The write succeeds. */
+HXTEST(automatic_steps_that_fail)
+{
+    counting c;
+    hxq_allocator a;
+    hxq_options o;
+    hxq_db *db = NULL;
+    model m;
+    int i;
+    memset(&m, 0, sizeof m);
+    memset(&c, 0, sizeof c);
+    c.fail_after = -1;
+    a = counting_allocator(&c, -1);
+    rng = 59;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.alloc = &a;
+    o.compact_step_bytes = 64;
+    o.initial_buckets = 4;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    for (i = 0; i < NKEYS / 2; i++)
+        once_put(db, &m, i);
+    HXREQUIRE_EQ_INT(hxq_compact_begin(db), HXQ_OK);
+    c.calls = 0;
+    c.fail_after = 0; /* the next allocation fails, and every one after it */
+    for (i = NKEYS / 2; i < NKEYS && c.failures == 0; i++) {
+        char key[64];
+        uint32_t kl = kname(i, key);
+        hxq_status s = hxq_put(db, key, kl, "x", 1);
+        if (s == HXQ_OK) { /* the write stands, whatever its step met */
+            m.live[i] = 1;
+            strcpy(m.val[i], "x");
+        } else {
+            HXREQUIRE_EQ_INT(s, HXQ_E_NOMEM);
+        }
+    }
+    HXCHECK(c.failures > 0);
+    c.fail_after = -1;
+    HXCHECK(stats(db).compact_left > 0); /* still in progress */
+    while (stats(db).compact_left)
+        churn(db, &m, 1);
+    matches(db, &m);
+    hxq_close(db);
+    HXCHECK_EQ_INT(c.live, 0);
+}
 
 HXTESTS_MAIN()

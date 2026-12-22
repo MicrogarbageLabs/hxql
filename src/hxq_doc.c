@@ -860,6 +860,50 @@ hxq_status hxq_docs_compact(hxq_docs *docs)
     }
 }
 
+static hxq_status compact_ok(hxq_docs *docs)
+{
+    if (!docs)
+        return HXQ_E_INVALID;
+    if (docs->cursors)
+        return HXQ_E_BUSY;
+    return HXQ_OK;
+}
+
+hxq_status hxq_docs_compact_begin(hxq_docs *docs)
+{
+    hxq_status s = compact_ok(docs);
+    return s == HXQ_OK ? hxq__compact_begin_raw(docs->db, NULL) : s;
+}
+
+hxq_status hxq_docs_compact_begin_to(hxq_docs *docs, const hxq_storage *dst)
+{
+    hxq_status s = compact_ok(docs);
+    if (s == HXQ_OK && !dst)
+        s = HXQ_E_INVALID;
+    return s == HXQ_OK ? hxq__compact_begin_raw(docs->db, dst) : s;
+}
+
+hxq_status hxq_docs_compact_step(hxq_docs *docs, uint64_t budget, int *done)
+{
+    int d = 0;
+    hxq_status s = compact_ok(docs);
+    if (done)
+        *done = 0;
+    if (s != HXQ_OK)
+        return s;
+    s = hxq__compact_step_raw(docs->db, budget, &d);
+    if (s == HXQ_OK && d) /* records moved: indexes are built again when needed */
+        hxq__docs_ix_unbuild(docs);
+    if (done)
+        *done = d;
+    return s;
+}
+
+hxq_status hxq_docs_compact_abort(hxq_docs *docs)
+{
+    return docs ? hxq__compact_abort_raw(docs->db) : HXQ_E_INVALID;
+}
+
 /* ---- collections ------------------------------------------------------------------- */
 
 hxq_status hxq_coll_create(hxq_docs *docs, const char *name)

@@ -1519,6 +1519,18 @@ hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
     return hxq__delete_raw(db, key, klen);
 }
 
+static hxq_status step(hxq_db *db, uint64_t budget, int *done);
+
+/* hxq_options.compact_step_bytes: a step after a write, when one can run. */
+static void auto_step(hxq_db *db)
+{
+    int done;
+    if (!db->cp.on || !db->opt.compact_step_bytes || db->txn || db->iters || db->feeds ||
+        db->docs || db->failed)
+        return;
+    step(db, db->opt.compact_step_bytes, &done); /* (its failures: see hxql.h) */
+}
+
 hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
                         const void *val, uint32_t vlen)
 {
@@ -1557,6 +1569,7 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
     }
     undo_push(db, &u, off);
     ord_follow(db, key, klen, off, 0);
+    auto_step(db);
     return HXQ_OK;
 }
 
@@ -1591,6 +1604,7 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
     }
     undo_push(db, &u, off);
     ord_follow(db, key, klen, off, 1);
+    auto_step(db);
     return HXQ_OK;
 }
 

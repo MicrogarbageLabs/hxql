@@ -637,6 +637,45 @@ HXTEST(feed_and_apply)
     HXCHECK_EQ_INT(run(NULL, DB("fp.db"), "feed", "1:5", NULL), 1); /* inside the header */
 }
 
+/* ---- compaction in steps ----------------------------------------------------------------- */
+
+HXTEST(compact_in_steps)
+{
+    int i;
+    char k[16], v[32];
+    fresh("cs.db");
+    for (i = 0; i < 30; i++) {
+        sprintf(k, "k%02d", i % 10);
+        sprintf(v, "value number %d", i);
+        HXREQUIRE_EQ_INT(run(NULL, DB("cs.db"), "put", k, v, NULL), 0);
+    }
+#ifdef HXQ_ENABLE_DOCS
+    HXREQUIRE_EQ_INT(run(NULL, DB("cs.db"), "doc-put", "c", "d", "{\"n\":1}", NULL), 0);
+#endif
+    HXREQUIRE_EQ_INT(run(NULL, DB("cs.db"), "dump", NULL), 0);
+    {
+        static char before[1 << 12];
+        strcpy(before, out_buf);
+        HXCHECK_EQ_INT(run(NULL, DB("cs.db"), "compact", "200", NULL), 0);
+        HXCHECK(strstr(out_buf, "step 1: ") == out_buf); /* (a record may pass 200) */
+        HXCHECK(strstr(out_buf, "\ncompacted in ") != NULL);
+        HXCHECK(strstr(out_buf, " steps: ") != NULL);
+        HXCHECK_EQ_INT(run(NULL, DB("cs.db"), "dump", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, before);
+#ifdef HXQ_ENABLE_DOCS
+        HXCHECK_EQ_INT(run(NULL, DB("cs.db"), "doc-get", "c", "d", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "{\"n\":1}\n");
+#endif
+        HXCHECK_EQ_INT(run(NULL, DB("cs.db"), "info", NULL), 0);
+        HXCHECK(strstr(out_buf, "checkpoint at ") != NULL); /* the compaction's */
+    }
+    HXCHECK_EQ_INT(run(NULL, DB("cs.db"), "compact", "100000", NULL), 0); /* one step */
+    HXCHECK(strstr(out_buf, "compacted in 1 steps: ") == out_buf);
+    HXCHECK_EQ_INT(run(NULL, DB("cs.db"), "compact", "0", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("cs.db"), "compact", "x", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--readonly", DB("cs.db"), "compact", "100", NULL), 1);
+}
+
 /* ---- flash images -------------------------------------------------------------------- */
 
 static void sim_to_file(const flash_sim *f, const char *p)
@@ -722,12 +761,18 @@ HXTEST(flash_image)
     HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "info", NULL), 0);
     HXCHECK(strstr(out_buf, "flash bank 1 generation 2\n") != NULL);
     HXCHECK(strstr(out_buf, "checkpoint at ") != NULL); /* a compaction's */
+    /* and in steps, back into the first bank */
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "compact", "300", NULL), 0);
+    HXCHECK(strstr(out_buf, "step 1: ") == out_buf);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "flash bank 0 generation 3\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "compact", NULL), 0); /* and over */
 
     file_to_sim(img, &f); /* mounted again: the second bank, everything in it */
     HXREQUIRE_EQ_INT(open_sim(&f, &st, &db), HXQ_OK);
     HXCHECK_EQ_INT(hxq_storage_flash_bank(&st, &bank, &generation), HXQ_OK);
     HXCHECK_EQ_UINT(bank, 1);
-    HXCHECK_EQ_UINT(generation, 2);
+    HXCHECK_EQ_UINT(generation, 4);
     for (i = 0; i < 50; i++) {
         char got[16];
         sprintf(k, "k%u", (unsigned)i);

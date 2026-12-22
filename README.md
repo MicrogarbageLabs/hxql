@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** ten phases are done, and the eleventh (incremental compaction) has begun.
+**Status:** eleven phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -40,6 +40,10 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     has committed and synced, unit by unit (a write, or a whole
     transaction), from a position a consumer stored; and replicas that
     take them, each unit with its position in one transaction (below).
+11. **Incremental compaction**: a compaction in steps of bounded work,
+    with the database in use between them; for documents and flash too,
+    and optionally a step with every write
+    ([examples/kv_compact_steps.c](examples/kv_compact_steps.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -117,7 +121,12 @@ one.
   reads at most `budget` bytes of the log, the database is used as usual
   between steps (writes made meanwhile end up in the copy), and the step
   that reaches the end switches to the copy, as `hxq_compact` does.
-  `hxq_stats` tells the progress (`compact_copied`, `compact_left`).
+  `hxq_stats` tells the progress (`compact_copied`, `compact_left`). With
+  `hxq_options.compact_step_bytes` set, every write also does a step, so
+  a compaction once begun finishes on its own under a steady write load.
+  With documents, `hxq_docs_compact_begin` and `hxq_docs_compact_step`;
+  on flash, `hxq_compact_begin_to` the other bank fills it a little at a
+  time.
 * **One writer, and readers beside it.** A file is locked while open: a
   second writer, or a writer while plain read-only handles have it, gets
   `HXQ_E_LOCKED`, in this process or another (on Linux and Windows;
@@ -218,6 +227,7 @@ hxql my.db check                     # read and check every record
 hxql my.db dump > keys.jsonl         # JSON lines; base64 for non-UTF-8 bytes
 hxql other.db load < keys.jsonl      # in one transaction
 hxql my.db backup copy.db            # a compacted copy
+hxql my.db compact 65536             # compact in steps of 64 KiB, showing progress
 hxql --shared my.db keys             # beside a running writer
 hxql my.db feed [POS]                # committed, synced changes, as JSON lines
 hxql replica.db apply < changes      # ... applied to a replica

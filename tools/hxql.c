@@ -67,7 +67,8 @@
     "  range FROM TO         keys from FROM up to TO (\"\": unbounded)\n"               \
     "  dump                  every key and value as JSON lines, in key order\n"       \
     "  load                  JSON lines from standard input, in one transaction\n"    \
-    "  compact | checkpoint | sync\n"                                                  \
+    "  compact [STEP]        compact (in steps of STEP bytes, showing progress)\n"     \
+    "  checkpoint | sync\n"                                                          \
     "  backup FILE           a compacted copy into a new file\n"                      \
     "  feed [POS]            committed, synced changes since POS (EPOCH:OFFSET)\n"     \
     "  apply                 a feed from standard input, into this replica\n"         \
@@ -632,9 +633,59 @@ static hxq_status compact_to(cli *c, const hxq_storage *dst)
     return hxq_compact_to(c->db, dst);
 }
 
-static int cmd_compact(cli *c)
+/* compact STEP: in steps of STEP bytes, the progress after each. */
+static int compact_steps(cli *c, uint64_t budget)
+{
+    hxq_storage next;
+    hxq_stats st;
+    hxq_status s;
+    int done = 0, own = c->img.block != 0;
+    long steps = 0;
+    if (own) { /* into the flash image's other bank */
+        s = hxq_storage_flash_other(&c->st, &next);
+        if (s != HXQ_OK)
+            return fail(c, "compact", s);
+    }
+#ifdef HXQ_ENABLE_DOCS
+    if (c->docs)
+        s = own ? hxq_docs_compact_begin_to(c->docs, &next) : hxq_docs_compact_begin(c->docs);
+    else
+#endif
+        s = own ? hxq_compact_begin_to(c->db, &next) : hxq_compact_begin(c->db);
+    while (s == HXQ_OK && !done) {
+#ifdef HXQ_ENABLE_DOCS
+        if (c->docs)
+            s = hxq_docs_compact_step(c->docs, budget, &done);
+        else
+#endif
+            s = hxq_compact_step(c->db, budget, &done);
+        steps++;
+        if (s == HXQ_OK && !done && hxq_get_stats(c->db, &st) == HXQ_OK)
+            fprintf(c->out, "step %ld: %llu bytes read, %llu to go\n", steps,
+                    (unsigned long long)st.compact_copied, (unsigned long long)st.compact_left);
+    }
+    if (s != HXQ_OK) {
+        if (own)
+            next.close(next.ctx); /* (given back by a failed step, or never taken) */
+        return fail(c, "compact", s);
+    }
+    if (own)
+        c->st = next;
+    if (hxq_get_stats(c->db, &st) == HXQ_OK)
+        fprintf(c->out, "compacted in %ld steps: %llu bytes\n", steps,
+                (unsigned long long)st.log_bytes);
+    return 0;
+}
+
+static int cmd_compact(cli *c, const char *steparg)
 {
     hxq_status s;
+    if (steparg) {
+        uint64_t budget;
+        if (parse_number(steparg, &budget) != 0 || budget == 0)
+            return usage(c, "compact takes a step size in bytes");
+        return compact_steps(c, budget);
+    }
     if (c->img.block) { /* into the other bank */
         hxq_storage next;
         s = hxq_storage_flash_other(&c->st, &next);
@@ -1666,7 +1717,7 @@ static const command commands[] = {
     { "info", 0, 0, 0, 1 },        { "check", 0, 0, 0, 0 },     { "get", 1, 1, 0, 0 },
     { "put", 2, 2, 2, 0 },         { "delete", 1, 1, 1, 0 },    { "keys", 0, 1, 0, 0 },
     { "range", 2, 2, 0, 0 },
-    { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 0, 1, 1 },
+    { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 1, 1, 1 },
     { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
     { "feed", 0, 1, 0, 0 },        { "apply", 0, 0, 2, 0 },     { "replica-pos", 0, 0, 0, 0 },
 #ifdef HXQ_ENABLE_DOCS
@@ -1704,7 +1755,7 @@ static int run_command(cli *c, char **args, int nargs)
     if (is(c, "load"))
         return cmd_load(c);
     if (is(c, "compact"))
-        return cmd_compact(c);
+        return cmd_compact(c, nargs ? args[0] : NULL);
     if (is(c, "checkpoint"))
         return (s = hxq_checkpoint(c->db)) == HXQ_OK ? 0 : fail(c, "checkpoint", s);
     if (is(c, "sync"))

@@ -576,6 +576,7 @@ typedef struct
 static doc_write dw[DOC_MAXW];
 static char dallowed[DOC_MAXW + 1]; /* prefixes that end outside a transaction */
 static int dtxn_commits, dtxn_rollbacks, dtxn_open, doc_checkpoints, doc_from_ckpt;
+static int doc_compactions, doc_compaction_cut; /* in steps; cut in the middle */
 static const char *const dcoll[2] = { "c", "cc" };
 
 /* The state after the first n writes: json[coll][id], "" if absent. */
@@ -707,6 +708,7 @@ static void doc_trial(uint32_t seed)
     int nw = 0, synced = 0, steps, i, j, found = -1;
     int in_txn = 0, txn_from = 0;
     uint64_t next[2] = { 1, 1 }, next_saved[2] = { 1, 1 };
+    medium *cur = &live_m, *inc = NULL; /* inc: a compaction in steps' copy */
 
     rng = seed;
     live_m.size = live_m.durable = 0;
@@ -753,6 +755,31 @@ static void doc_trial(uint32_t seed)
             dtxn_rollbacks++;
             continue;
         }
+        if (inc && t >= 6) { /* a step of the documents' compaction */
+            int done = 0;
+            hxq_status cs = hxq_docs_compact_step(d, 1 + rnd() % 400, &done);
+            if (in_txn) {
+                HXREQUIRE_EQ_INT(cs, HXQ_E_BUSY);
+                continue;
+            }
+            HXREQUIRE_EQ_INT(cs, HXQ_OK);
+            if (done) {
+                cur = inc;
+                inc = NULL;
+                synced = nw; /* the copy is synced, with every write so far */
+                doc_compactions++;
+            }
+            continue;
+        }
+        if (r == 9 && !in_txn && !inc && rnd() % 3 == 0) {
+            hxq_storage dst;
+            inc = cur == &live_m ? &alt_m : &live_m;
+            inc->size = inc->durable = 0;
+            inc->marker_at = -1;
+            dst = storage_of(inc);
+            HXREQUIRE_EQ_INT(hxq_docs_compact_begin_to(d, &dst), HXQ_OK);
+            continue;
+        }
         if (r < 2 && in_txn) {
             HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_E_BUSY);
             continue;
@@ -796,7 +823,9 @@ static void doc_trial(uint32_t seed)
     }
     if (in_txn && nw > txn_from)
         dtxn_open++;
-    crash(&live_m, &crashed_m);
+    if (inc)
+        doc_compaction_cut++;
+    crash(cur, &crashed_m);
     hxq_docs_close(d);
     hxq_close(db);
 
@@ -839,10 +868,15 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
 {
     uint32_t seed;
     live_m.data = (uint8_t *)malloc(CAP);
+    alt_m.data = (uint8_t *)malloc(CAP);
     crashed_m.data = (uint8_t *)malloc(CAP);
-    HXREQUIRE(live_m.data && crashed_m.data);
+    HXREQUIRE(live_m.data && alt_m.data && crashed_m.data);
     for (seed = 1; seed <= 1500; seed++)
         doc_trial(seed * 2246822519u);
+    hxtests_note("%d documents' compactions in steps, %d cut in the middle",
+                 doc_compactions, doc_compaction_cut);
+    HXCHECK(doc_compactions > 50 && doc_compaction_cut > 50);
+    free(alt_m.data);
     hxtests_note("document transactions: %d committed, %d rolled back, %d open at the crash",
                  dtxn_commits, dtxn_rollbacks, dtxn_open);
     HXCHECK(dtxn_commits > 200 && dtxn_rollbacks > 100 && dtxn_open > 100);

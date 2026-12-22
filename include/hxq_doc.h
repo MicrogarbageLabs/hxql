@@ -58,6 +58,20 @@ hxq_status hxq_docs_compact(hxq_docs *docs);
 hxq_status hxq_docs_compact_to(hxq_docs *docs, const hxq_storage *dst);
 
 /*
+ * hxq_compact_begin, _begin_to, _step and _abort (hxql.h) for a database
+ * with a docs handle attached: document writes go on between steps, and
+ * the step that switches to the copy drops the built indexes (records
+ * moved; they are built again when next wanted), as hxq_docs_compact
+ * does. A step is HXQ_E_BUSY while a cursor or a documents transaction is
+ * open. hxql.h's automatic steps do not run while a docs handle is
+ * attached: call hxq_docs_compact_step after writes instead.
+ */
+hxq_status hxq_docs_compact_begin(hxq_docs *docs);
+hxq_status hxq_docs_compact_begin_to(hxq_docs *docs, const hxq_storage *dst);
+hxq_status hxq_docs_compact_step(hxq_docs *docs, uint64_t budget, int *done);
+hxq_status hxq_docs_compact_abort(hxq_docs *docs);
+
+/*
  * Transactions: everything written through the docs handle between
  * hxq_docs_begin and hxq_docs_commit (documents, collections, index
  * declarations, a whole hxq_coll_drop) takes effect together or not at

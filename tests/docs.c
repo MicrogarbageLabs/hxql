@@ -544,6 +544,118 @@ HXTEST(scans_through_the_ordered_index)
     hxq_close(db);
 }
 
+/* ---- compaction in steps ---------------------------------------------------------- */
+
+/* Documents written and deleted between the steps of a compaction: after
+ * the switch, every document, every collection's count and an indexed
+ * query are the model's. */
+HXTEST(compaction_in_steps)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    static char model[2][60][32];
+    static const char *const coll[2] = { "a", "b" };
+    hxq_cursor *cur = NULL;
+    uint32_t r = 7;
+    int done = 0, i, c, steps = 0;
+    memset(model, 0, sizeof model);
+#define RND() (r ^= r << 13, r ^= r >> 17, r ^= r << 5, r)
+#define WRITE()                                                                          \
+    do {                                                                                 \
+        char id[16];                                                                     \
+        int ci = (int)(RND() % 2), k = (int)(RND() % 60);                                \
+        sprintf(id, "d%02d", k);                                                         \
+        if (RND() % 4 == 0) {                                                            \
+            hxq_status ds = hxq_doc_delete(d, coll[ci], id, 3);                          \
+            HXREQUIRE_EQ_INT(ds, model[ci][k][0] ? HXQ_OK : HXQ_NOT_FOUND);              \
+            model[ci][k][0] = 0;                                                         \
+        } else {                                                                         \
+            sprintf(model[ci][k], "{\"n\":%u}", (unsigned)(RND() % 1000));               \
+            HXREQUIRE_EQ_INT(putj(d, coll[ci], id, model[ci][k]), HXQ_OK);               \
+        }                                                                                \
+    } while (0)
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "b", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_coll_create(d, "a"), HXQ_OK);
+    for (i = 0; i < 200; i++)
+        WRITE();
+    HXCHECK_EQ_INT(hxq_compact_begin(db), HXQ_E_BUSY); /* a docs handle is attached */
+    HXREQUIRE_EQ_INT(hxq_docs_compact_begin(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_compact_begin(d), HXQ_E_BUSY);
+    while (!done) {
+        for (i = (int)(RND() % 3); i > 0; i--)
+            WRITE();
+        if (steps == 3) { /* not with a cursor, or a documents transaction, open */
+            HXREQUIRE_EQ_INT(hxq_doc_scan(d, "a", &cur), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_docs_compact_step(d, 100, &done), HXQ_E_BUSY);
+            hxq_cursor_close(cur);
+            HXREQUIRE_EQ_INT(hxq_docs_begin(d), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_docs_compact_step(d, 100, &done), HXQ_E_BUSY);
+            HXREQUIRE_EQ_INT(hxq_docs_commit(d), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_compact_step(db, 100, &done), HXQ_E_BUSY); /* not this one */
+            { /* a cursor through b's index holds no store iterator, but its
+               * index would go at the switch: busy all the same */
+                hxq_query *q = NULL;
+                HXREQUIRE_EQ_INT(hxq_query_parse(d, "n >= 0", 6, &q, NULL, NULL), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_query_open(d, "b", q, &cur), HXQ_OK);
+                HXCHECK(hxq__cursor_plan(cur, NULL, NULL) != NULL); /* the index */
+                HXCHECK_EQ_INT(hxq_docs_compact_step(d, UINT64_MAX, &done), HXQ_E_BUSY);
+                HXCHECK(!done);
+                hxq_cursor_close(cur);
+                hxq_query_free(q);
+            }
+        }
+        HXREQUIRE_EQ_INT(hxq_docs_compact_step(d, 200, &done), HXQ_OK);
+        HXREQUIRE(++steps < 10000);
+    }
+    HXCHECK(steps > 5);
+    for (c = 0; c < 2; c++) {
+        uint64_t count = 0, want = 0, got = 0;
+        hxq_query *q = NULL;
+        const void *id, *doc;
+        uint32_t idlen;
+        size_t len;
+        for (i = 0; i < 60; i++) {
+            char id_s[16];
+            const char *j;
+            sprintf(id_s, "d%02d", i);
+            j = getj(d, coll[c], id_s);
+            if (model[c][i][0]) {
+                want++;
+                HXREQUIRE(j != NULL);
+                HXCHECK_EQ_STR(j, model[c][i]);
+            } else {
+                HXCHECK(j == NULL);
+            }
+        }
+        HXREQUIRE_EQ_INT(hxq_coll_info(d, coll[c], &count), HXQ_OK);
+        HXCHECK_EQ_UINT(count, want);
+        /* the index on b.n, built again over the copy */
+        HXREQUIRE_EQ_INT(hxq_query_parse(d, "n >= 0 order by n", 17, &q, NULL, NULL), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_open(d, coll[c], q, &cur), HXQ_OK);
+        while (hxq_cursor_next(cur, &id, &idlen, &doc, &len) == HXQ_OK)
+            got++;
+        hxq_cursor_close(cur);
+        hxq_query_free(q);
+        HXCHECK_EQ_UINT(got, want);
+    }
+    HXCHECK_EQ_INT(hxq_docs_compact_abort(d), HXQ_E_INVALID); /* none now */
+    HXCHECK_EQ_INT(hxq_docs_compact_step(NULL, 1, &done), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_docs_compact_begin_to(d, NULL), HXQ_E_INVALID);
+    /* begun, then given up: nothing changes */
+    HXREQUIRE_EQ_INT(hxq_docs_compact_begin(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_compact_step(d, 50, &done), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_compact_abort(d), HXQ_OK);
+    for (i = 0; i < 60; i++) {
+        char id_s[16];
+        sprintf(id_s, "d%02d", i);
+        HXCHECK((getj(d, "a", id_s) != NULL) == (model[0][i][0] != 0));
+    }
+#undef WRITE
+#undef RND
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 HXTEST(read_only_databases)
 {
     const char *p = test_path("ro.db");
@@ -800,6 +912,20 @@ static int script(long fail, int once, uint32_t flags)
         STEP(hxq_doc_delete(d, "odd", "doc-3", 5));
         STEP(hxq_coll_drop(d, "even"));
         STEP(hxq_docs_compact(d));
+        { /* and in steps, with a document written between them */
+            int done = 0, tries = 0;
+            STEP(hxq_docs_compact_begin(d));
+            while (s == HXQ_OK && !done) {
+                STEP(hxq_doc_put_json(d, "odd", "between", 7, "{\"b\":1}", 7, NULL));
+                STEP(hxq_docs_compact_step(d, 64, &done));
+                if (s == HXQ_E_NOMEM && ++tries < 3)
+                    s = HXQ_OK; /* the next step goes on */
+            }
+            if (!done) { /* given up (or begin failed: none in progress) */
+                hxq_status as = hxq_docs_compact_abort(d);
+                HXCHECK(as == HXQ_OK || as == HXQ_E_INVALID);
+            }
+        }
         /* whatever failed, the handle agrees with a fresh one */
         {
             hxq_docs *fresh = NULL;

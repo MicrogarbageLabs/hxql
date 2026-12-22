@@ -644,6 +644,25 @@ static hxq_status compact_flash(hxq_db *db, hxq_storage *cur)
     return s;
 }
 
+/* The same in steps of `budget` bytes (the other bank filled a little at
+ * a time). */
+static hxq_status compact_flash_steps(hxq_db *db, hxq_storage *cur, uint64_t budget)
+{
+    hxq_storage next;
+    int done = 0;
+    hxq_status s = hxq_storage_flash_other(cur, &next);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq_compact_begin_to(db, &next);
+    while (s == HXQ_OK && !done)
+        s = hxq_compact_step(db, budget, &done);
+    if (s == HXQ_OK)
+        *cur = next;
+    else
+        next.close(next.ctx); /* given back (or never taken) */
+    return s;
+}
+
 HXTEST(compaction_into_the_other_bank)
 {
     flash_sim f;
@@ -730,7 +749,7 @@ HXTEST(other_bank_arguments)
  * after it works. Done twice: into a fresh bank, and back into a bank with
  * an older generation in it.
  */
-static int cut_compaction(long k, int second, int *old_bank, int *new_bank)
+static int cut_compaction(long k, int second, int stepped, int *old_bank, int *new_bank)
 {
     flash_sim f;
     hxq_storage st;
@@ -750,7 +769,7 @@ static int cut_compaction(long k, int second, int *old_bank, int *new_bank)
     strcpy(want, dump(db));
     before = stats_log(db);
     f.cut_at = f.ops + k;
-    s = compact_flash(db, &st);
+    s = stepped ? compact_flash_steps(db, &st, 300) : compact_flash(db, &st);
     came = f.dead;
     if (!came)
         HXREQUIRE_EQ_INT(s, HXQ_OK);
@@ -780,16 +799,18 @@ static int cut_compaction(long k, int second, int *old_bank, int *new_bank)
 
 HXTEST(compaction_cut_at_every_operation, .timeout_ms = 300000)
 {
-    int second;
-    for (second = 0; second < 2; second++) {
-        long k;
-        int old_bank = 0, new_bank = 0;
-        for (k = 0; cut_compaction(k, second, &old_bank, &new_bank); k++)
-            HXREQUIRE(k < 100000);
-        hxtests_note("%s compaction: %ld cuts; %d mounts kept the old bank, %d the new",
-                     second ? "a second" : "a first", k, old_bank, new_bank);
-        HXCHECK(old_bank > 10 && new_bank > 0);
-    }
+    int second, stepped;
+    for (stepped = 0; stepped < 2; stepped++) /* whole, and in steps of 300 bytes */
+        for (second = 0; second < 2; second++) {
+            long k;
+            int old_bank = 0, new_bank = 0;
+            for (k = 0; cut_compaction(k, second, stepped, &old_bank, &new_bank); k++)
+                HXREQUIRE(k < 100000);
+            hxtests_note("%s compaction%s: %ld cuts; %d mounts kept the old bank, %d the new",
+                         second ? "a second" : "a first", stepped ? " in steps" : "", k,
+                         old_bank, new_bank);
+            HXCHECK(old_bank > 10 && new_bank > 0);
+        }
 }
 
 /* A cut-back inside logical block 0 of a committed bank copies the block:
