@@ -84,6 +84,10 @@ its milestones in order, one commit each.
   replica is the primary as of its stored position, checked against the
   primary's own feed replayed up to there. `tests/crash.c` cuts the power
   under a replica: it comes back as the snapshot of its stored position.
+- `tests/compact.c` covers incremental compaction: random writes between
+  steps of random budgets, on RAM, a file and a custom storage, against a
+  model; `hxq_compact` is the same engine in one step, so every compaction
+  test runs it. `tests/crash.c` cuts the power in the middle of one.
 - `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
   simulated NOR flash that counts any program over a byte that is not
   erased (there must be none) and cuts the power mid-program or erase;

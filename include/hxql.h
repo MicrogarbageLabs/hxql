@@ -272,6 +272,10 @@ typedef struct hxq_stats
     uint64_t ordered_bytes;   /* the ordered index's memory, 0: not built */
     uint64_t epoch;           /* the log's epoch: one more at each compaction
                                  (format 4.1; 0 for an older file) */
+    uint64_t compact_copied;  /* an incremental compaction in progress: bytes
+                                 of the log read so far */
+    uint64_t compact_left;    /* ... and still to read (writes add to it);
+                                 both 0 with none in progress */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */
@@ -311,6 +315,39 @@ hxq_status hxq_compact(hxq_db *db);
  * bank of a two-bank flash.
  */
 hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
+
+/*
+ * Incremental compaction: the same compaction, in steps of bounded work,
+ * between which the database is used as usual (reads, writes,
+ * transactions, syncs, iterators, feeds).
+ *
+ *   hxq_compact_begin(db);      (or hxq_compact_begin_to(db, &dst))
+ *   do ... hxq_compact_step(db, 64 << 10, &done) ... while (!done);
+ *
+ * begin starts the copy: `<path>.compact` for a file, a new buffer for
+ * RAM, or dst (empty, as hxq_compact_to) for a custom storage, which the
+ * handle takes over only when the compaction finishes. Each step reads on
+ * through the log, at most `budget` bytes of it (at least one record),
+ * copying the live records, and then those written since it began; the
+ * step that reaches the log's end finishes it as hxq_compact does (a
+ * checkpoint, a sync, the switch to the copy, a new epoch), and sets
+ * *done. Writes made between steps are in the copy. hxq_stats'
+ * compact_copied and compact_left tell the progress.
+ *
+ * begin: HXQ_E_BUSY while one is in progress, or while a transaction, an
+ * iterator or a feed is open; otherwise as hxq_compact. step: HXQ_E_BUSY
+ * while a transaction, an iterator or a feed is open; HXQ_E_INVALID with
+ * none in progress or a budget of 0; HXQ_E_NOMEM stops the step where it
+ * is, and the next one goes on from there; any other failure ends the
+ * compaction (the database untouched) and is returned. hxq_compact_abort
+ * drops it (a file's copy is deleted; a dst is cut back to empty and is
+ * the caller's again); hxq_close does too. A crash before the switch
+ * leaves the old database, as with hxq_compact.
+ */
+hxq_status hxq_compact_begin(hxq_db *db);
+hxq_status hxq_compact_begin_to(hxq_db *db, const hxq_storage *dst);
+hxq_status hxq_compact_step(hxq_db *db, uint64_t budget, int *done);
+hxq_status hxq_compact_abort(hxq_db *db);
 
 /* ---- transactions ------------------------------------------------------------ */
 

@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -880,3 +880,96 @@ void hxq_feed_close(hxq_feed *f);
     Mutation checks: 25 of 26 planted bugs caught, 3 of them after tests were added: a clearing that stopped after its first pass, and a full copy of nothing that did not empty the replica (in the library and in the tool). The one that survives drops `hxq_apply`'s own check for an attached docs handle, which `hxq_begin` makes anyway.
 
 Not in this phase: a replica taking writes of its own (it is the primary's copy), a feed of unsynced writes, positions that survive a compaction, and pushing changes to a network peer (the tool's pipe does that).
+
+## 17. Phase 11: incremental compaction
+
+Decided (2026-12-21): Phase 11 is **incremental compaction**: a compaction done in steps of bounded work, between which the database is used as usual (reads, writes, syncs), so that a device with little time per call can spread it out. Today `hxq_compact` copies the whole log in one call. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### How it works
+
+* **Begin**:
+  * `hxq_compact_begin` notes the log's end, **M**;
+  * it opens the copy: `<path>.compact` for a file, a new buffer for RAM, or the caller's storage with `hxq_compact_begin_to` (a flash storage's other bank, say);
+  * it writes the copy's header, with the next epoch;
+  * it makes the copy's key index.
+* **Copy** (steps): each `hxq_compact_step(db, budget, &done)` reads on through the old log below M, at most `budget` bytes of it, and appends each record the key index still points at to the copy, entering it in the copy's index. A record overwritten or deleted before its turn is not live then, and is skipped: the newer write is after M.
+* **Catch up** (steps): then the records written since M, `[M, end)`, are applied to the copy in order. A put is appended and entered; a delete of a key the copy holds is appended as a tombstone and the key removed, and a delete of a key it does not hold is nothing. Markers and checkpoints are skipped. Transactions are copied as their writes *(default: with transaction id 0)*: the copy becomes the database only whole and synced, so its own units do not matter for recovery. That is already true of today's copy, which a feed of the new epoch also reads as single puts.
+* **Switch**: the step that reaches the log's end finishes it in the same call.
+  * It writes a checkpoint, a marker and a sync, as today.
+  * It switches the handle to the copy: a rename for a file, the handle's storage otherwise.
+  * The copy's key index becomes the handle's, and the epoch moves on.
+  * With `HXQ_OPEN_ORDERED`, the ordered index is built over the copy before the switch, as now.
+  * Nothing can be written between the catch-up's last record and the switch, since they are in one call. So the copy holds exactly what the database holds.
+* **One engine** *(default)*: `hxq_compact` and `hxq_compact_to` become begin, then one step with no limit. There is one compaction, and every compaction test runs it.
+
+### Rules
+
+* **While a compaction is in progress**:
+  * reads, writes, transactions, syncs, checkpoints, iterators and feeds all work on the old log, as before;
+  * a step is `HXQ_E_BUSY` while a transaction, an iterator or a feed is open (a rollback could cut back what a step copied, and the switch moves every offset);
+  * a second `hxq_compact_begin` is `HXQ_E_BUSY`;
+  * `hxq_compact_abort` drops the copy (a file: deletes `<path>.compact`), as does `hxq_close`.
+* **Failures**:
+  * `HXQ_E_NOMEM` in a step (the copy's index growing) stops the step where it is, with nothing lost: the next step goes on from there.
+  * An I/O error writing the copy aborts the compaction and returns it; the database is untouched.
+  * A crash anywhere before the switch leaves the old log as the database. The file's leftover `<path>.compact` is deleted at the next writable open, as now, and a flash bank never committed stays unmounted. The switch itself is as atomic as today's.
+* **Progress**: `hxq_stats` gains `compact_copied` (bytes of the old log read so far) and `compact_left` (bytes still to read, the catch-up included, as of now), both 0 with no compaction in progress. Writes during a compaction add to `compact_left`, so a step budget smaller than the write rate never finishes; the caller sees it there.
+
+### Milestones (each a separate commit)
+
+31. **The engine**: `hxq_compact_begin`, `hxq_compact_begin_to`, `hxq_compact_step`, `hxq_compact_abort`, the progress stats, and `hxq_compact` / `hxq_compact_to` on top. Tests (`tests/compact.c`):
+    * random writes, deletes and transactions between steps of random budgets (1 byte to everything), on RAM, a file and a custom storage: after the switch, the database is a model of every write, and so is a reopen;
+    * the new log holds each live key once (plus tombstones for what the catch-up deleted), and its feed from the start gives the live keys;
+    * aborts, and closes in the middle;
+    * BUSY with a transaction, an iterator or a feed open;
+    * every allocation failing in a step (it goes on from there) and at begin;
+    * an I/O error writing the copy;
+    * a shared reader through an incremental compaction.
+    * Elsewhere: `tests/crash.c`: a power cut at any point of an incremental compaction leaves the old database, or after the switch the new one, whole; `tests/nomem.c`: a compaction in steps in its script.
+
+    Done. The engine is in `src/hxq_db.c`: `cp_begin`, `cp_record` (one record of the old log), `cp_finish`, `cp_abort`, and the copying of a record, `copy_record`, taken out of the old `copy_live`. `hxq_compact` and `hxq_compact_to` are begin, then one step with no limit, and every existing compaction test passed on the new engine unchanged. Changes and findings:
+    * **One rule for every record**, wherever it is in the log:
+      * a PUT is copied if the key index points at it now;
+      * a DELETE at or after the mark is copied as a tombstone if the copy holds the key and the database does not.
+      So the copy and the catch-up are the same loop; the mark only decides which DELETEs count.
+    * **A partly copied record is cut back.** Found by the allocation sweep in `tests/compact.c`: the copy of a RAM database is a RAM buffer on the same allocator, so an append can run out of memory part-way through a record (its header written, its key not). The step returned `HXQ_E_NOMEM` as planned, but left the partial record, and the retry appended the record again after it. The key index pointed at the good copy, so reads were right, but a feed of the new epoch met the fragment and said `HXQ_E_CORRUPT`. Now a record whose copy fails part-way is cut back to where it began (`cp_cut`), and so is the finish's checkpoint. Anything else that fails ends the compaction with its own status (`HXQ_E_CORRUPT` stays `HXQ_E_CORRUPT`).
+    * **The finish** builds the ordered index (with `HXQ_OPEN_ORDERED`) before it writes anything, so running out of memory there leaves the compaction where it was. The same holds for a RAM copy growing for its checkpoint.
+    * **Ownership**: a dst given to `hxq_compact_begin_to` stays the caller's until the switch. An abort, or a failure, cuts it back to empty and leaves it to them.
+    * **A step needs a budget of at least 1** (a step reads at least one record). With writes outpacing the budget it never ends, and `compact_left` shows that; two of the new tests first did exactly that.
+
+    Tests:
+    * `tests/compact.c` (11):
+      * random writes, deletes and transactions (committed and rolled back), syncs and checkpoints between steps of random budgets, on RAM, a file and a custom storage, against a model; then a reopen (the file, plain and full-check) and the new epoch's feed replayed, against the model;
+      * with no writes between steps, the copy is byte for byte what `hxq_compact` writes;
+      * aborts and closes in the middle (the file's copy deleted, a dst given back empty);
+      * the busy rules;
+      * an I/O error at each append of the copy in turn, and at its sync;
+      * every allocation failing, with and without `HXQ_OPEN_ORDERED`;
+      * the ordered index after;
+      * a shared reader beside it (POSIX).
+    * `tests/crash.c`: half its compactions now go in steps between the trial's writes; 272 of the 3000 power cuts came in the middle of one.
+    * `tests/nomem.c`: a compaction in steps, with a put between steps, in its script.
+
+    Mutation checks: 21 of 25 planted bugs caught, 3 of them after tests were added:
+    * a compaction into a caller's storage that did not mark the handle's storage as theirs (a later `hxq_compact` must then say to use `hxq_compact_to`);
+    * `compact_left` checked exactly (read plus still to read is the log after its header);
+    * the copy's index not reserved before a record is appended. An allocation failure then left a whole extra record in the copy: harmless to reads, but no longer "nothing lost or doubled". The allocation sweep now also writes each key exactly once, half after the compaction began, so the copy's index must grow, and its feed must give each key once.
+
+    The four that survive cannot change a result:
+    * two let DELETEs from before the mark count (none can match a key the copy holds);
+    * one adds a tombstone the later put overrides;
+    * one drops the count check at the finish, which only a broken index could trip.
+32. **Using it**:
+    * **Documents**: `hxq_docs_compact_begin`, `hxq_docs_compact_step` and `hxq_docs_compact_abort`. Document writes go on between steps, and at the switch the docs handle rebuilds what depends on record offsets, as `hxq_docs_compact` does.
+    * **Flash**: `hxq_compact_begin_to` with `hxq_storage_flash_other`, so a device fills the other bank a little at a time.
+    * **Automatic steps** *(default)*: an option `compact_step_bytes`. While a compaction is in progress, every write also does a step of that budget, so the work spreads over the writes without the caller stepping. It is 0 by default: nothing happens behind the caller's back unless asked for.
+    * **The tool**: `compact --steps N` compacts in steps of N bytes and prints the progress.
+    * **README and an example.**
+
+    Tests:
+    * documents written between steps, equal to a model after the switch (`tests/docs.c`), and through a power cut (`tests/crash.c`);
+    * a flash compaction in steps, cut at every flash operation (`tests/flash.c`);
+    * automatic steps finishing on their own under a steady write load;
+    * the tool's progress output.
+
+Not in this phase: compacting in place (without a second copy's space), compaction choosing its own time, and compacting part of the log.

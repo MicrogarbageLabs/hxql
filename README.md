@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** ten phases are done.
+**Status:** ten phases are done, and the eleventh (incremental compaction) has begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -112,6 +112,12 @@ one.
   over the database, so a crash leaves one or the other), and
   `hxq_compact_to` does it into a storage of yours. Nothing compacts
   behind your back. The index is rebuilt in memory on every open.
+* **Compaction can be spread out.** `hxq_compact_begin`, then
+  `hxq_compact_step(db, budget, &done)` as often as suits you: each step
+  reads at most `budget` bytes of the log, the database is used as usual
+  between steps (writes made meanwhile end up in the copy), and the step
+  that reaches the end switches to the copy, as `hxq_compact` does.
+  `hxq_stats` tells the progress (`compact_copied`, `compact_left`).
 * **One writer, and readers beside it.** A file is locked while open: a
   second writer, or a writer while plain read-only handles have it, gets
   `HXQ_E_LOCKED`, in this process or another (on Linux and Windows;

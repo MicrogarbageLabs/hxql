@@ -357,6 +357,10 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen);
 /* hxq_compact / hxq_compact_to without the attached-docs check. */
 hxq_status hxq__compact_raw(hxq_db *db);
 hxq_status hxq__compact_to_raw(hxq_db *db, const hxq_storage *dst);
+/* The incremental ones (dst NULL: the handle's own kind of copy). */
+hxq_status hxq__compact_begin_raw(hxq_db *db, const hxq_storage *dst);
+hxq_status hxq__compact_step_raw(hxq_db *db, uint64_t budget, int *done);
+hxq_status hxq__compact_abort_raw(hxq_db *db);
 
 /* A docs handle attaches (+1) and detaches (-1): while one is attached,
  * hxq_close and hxq_compact are HXQ_E_BUSY. */

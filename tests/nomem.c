@@ -339,6 +339,45 @@ static void compact(run *r, hxq_db *db)
     agree(r, db);
 }
 
+/* A compaction in steps, with writes between them: begin may fail
+ * (nothing started), a step may fail (the next goes on). A step that keeps
+ * failing (every allocation from here on) is given up: aborted. */
+static void compact_in_steps(run *r, hxq_db *db)
+{
+    hxq_storage dst;
+    hxq_status s;
+    int done = 0, tries = 0, custom = r->w == ON_CUSTOM || r->w == ON_FLASH, i = 0;
+    char v[48];
+    if (custom) {
+        s = hxq_storage_ram(&r->a, &dst);
+        if (!ok_or_nomem(r, s, HXQ_OK))
+            return;
+        s = hxq_compact_begin_to(db, &dst);
+    } else {
+        s = hxq_compact_begin(db);
+    }
+    if (!ok_or_nomem(r, s, HXQ_OK)) {
+        if (custom)
+            dst.close(dst.ctx);
+        agree(r, db);
+        return;
+    }
+    while (!done) {
+        sprintf(v, "between steps %d", i);
+        put(r, db, (i * 7) % NK, v); /* may itself fail: then not written */
+        i++;
+        s = hxq_compact_step(db, 120, &done);
+        if (!ok_or_nomem(r, s, HXQ_OK) && ++tries > 3) {
+            HXREQUIRE_EQ_INT(hxq_compact_abort(db), HXQ_OK);
+            if (custom)
+                dst.close(dst.ctx); /* given back */
+            break;
+        }
+        HXREQUIRE(i < 10000);
+    }
+    agree(r, db);
+}
+
 /* A transaction of more writes than the first undo buffer holds, then a
  * commit (RAM: its record may not fit; the transaction stays open, and a
  * second try may work) or a rollback, which needs no memory. */
@@ -477,6 +516,7 @@ static void script(run *r)
     get_alloc_all(r, db);
     iterate(r, db, 0);
     compact(r, db);
+    compact_in_steps(r, db);
     put(r, db, 4, "after the compaction's checkpoint");
     ok_or_nomem(r, hxq_checkpoint(db), HXQ_OK); /* RAM: it may not fit */
     agree(r, db);

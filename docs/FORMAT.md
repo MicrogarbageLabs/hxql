@@ -495,9 +495,13 @@ The ordered index (range and prefix iteration) lives in memory only, too:
 it is built from the key index, reading each key's first bytes, and kept
 up to date by the writes after that.
 
-Compaction (`hxq_compact`) is not a format operation either: it writes a
-new 4.1 stream, its epoch one higher, with only the live records, in their old order, all with
-transaction id 0, then a checkpoint of them and a sync marker naming it, and replaces the old stream with it. A file database does
+Compaction (`hxq_compact`, or the same in steps, `hxq_compact_step`)
+is not a format operation either: it writes a
+new 4.1 stream, its epoch one higher, with the live records in their old
+order, all with transaction id 0; then, for one done in steps, the writes
+made while it ran (each newest value, and a DELETE for a key the copy holds
+that was deleted meanwhile); then a checkpoint of them and a sync marker
+naming it, and replaces the old stream with it. A file database does
 that by writing `<path>.compact` and renaming it over `<path>`, so a crash
 leaves one stream or the other; a leftover `<path>.compact` is not part of
 the database, and hxql deletes it on a writable open.

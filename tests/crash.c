@@ -264,6 +264,8 @@ static int feed_checks;
 
 static medium live_m, alt_m, crashed_m, hurt_m;
 static int compactions, txn_commits, txn_rollbacks, txn_open_at_crash;
+static int inc_compactions; /* of them, done in steps */
+static int inc_open_at_crash; /* power cuts in the middle of one */
 static int reader_checks, damage_before_checkpoint, checkpoints;
 
 /* A shared reader on medium m. */
@@ -295,7 +297,7 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     int in_txn = 0, txn_from = 0;
     hxq_db *rd;
     hxq_storage rst;
-    medium *cur;
+    medium *cur, *inc_next = NULL; /* inc_next: an incremental compaction's copy */
     int readonly;
 
     rng = seed;
@@ -339,17 +341,42 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
             txn_rollbacks++;
             continue;
         }
+        if (inc_next && t >= 5) { /* a step of the compaction in progress */
+            int done = 0;
+            hxq_status cs = hxq_compact_step(db, 1 + rnd() % 400, &done);
+            if (in_txn) {
+                HXREQUIRE_EQ_INT(cs, HXQ_E_BUSY);
+                continue;
+            }
+            HXREQUIRE_EQ_INT(cs, HXQ_OK);
+            if (done) {
+                cur = inc_next;
+                inc_next = NULL;
+                hxq_close(rd);
+                rd = open_reader(cur, &rst);
+                synced = nw; /* the copy is synced, with every write so far */
+                compactions++;
+                inc_compactions++;
+            }
+            continue;
+        }
         if (r < 2 && in_txn) { /* no syncs or compactions inside one */
             HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_E_BUSY);
             continue;
         }
-        if (r == 0 && rnd() % 4 == 0) {
-            /* compact onto the other medium, which the handle then uses */
+        if (r == 0 && rnd() % 4 == 0 && !inc_next) {
+            /* compact onto the other medium, which the handle then uses:
+             * at once, or in steps between the writes that follow */
             medium *next = cur == &live_m ? &alt_m : &live_m;
             hxq_storage dst;
             next->size = next->durable = 0;
             next->marker_at = -1;
             dst = storage_of(next);
+            if (rnd() % 2) {
+                HXREQUIRE_EQ_INT(hxq_compact_begin_to(db, &dst), HXQ_OK);
+                inc_next = next;
+                continue;
+            }
             HXREQUIRE_EQ_INT(hxq_compact_to(db, &dst), HXQ_OK);
             cur = next;
             hxq_close(rd); /* a custom storage: no path to follow */
@@ -401,6 +428,8 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     hxq_close(rd);
     if (in_txn && nw > txn_from)
         txn_open_at_crash++;
+    if (inc_next)
+        inc_open_at_crash++;
 
     /* The power goes: the image as it stands, then free the handle (its
      * close writes to the live medium, which no longer matters). */
@@ -509,8 +538,12 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     HXCHECK(unsynced_kept);
     HXCHECK(damaged > 1000);
     hxtests_note("%d of 3000 crashes also damaged synced bytes", damaged);
-    hxtests_note("%d compactions along the way", compactions);
+    hxtests_note("%d compactions along the way, %d of them in steps", compactions,
+                 inc_compactions);
     HXCHECK(compactions > 100);
+    HXCHECK(inc_compactions > 30);
+    hxtests_note("%d power cuts in the middle of a compaction in steps", inc_open_at_crash);
+    HXCHECK(inc_open_at_crash > 30);
     hxtests_note("transactions: %d committed, %d rolled back, %d open at the crash",
                  txn_commits, txn_rollbacks, txn_open_at_crash);
     HXCHECK(txn_commits > 300 && txn_rollbacks > 100 && txn_open_at_crash > 100);

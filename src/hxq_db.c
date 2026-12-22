@@ -53,6 +53,19 @@ typedef struct undo_entry
     uint32_t klen;
 } undo_entry;
 
+/* An incremental compaction in progress (docs/PLAN.md section 17). */
+typedef struct compaction
+{
+    int on;
+    int how;          /* ST_RAM, ST_FILE: the handle's; ST_CUSTOM: the caller's */
+    hxq_storage dst;  /* the copy (its index reads it through &dst) */
+    hxq_index *nix;   /* the copy's key index */
+    uint64_t at;      /* the copy's size */
+    uint64_t mark;    /* the old log's end when it began */
+    uint64_t pos;     /* the next record of the old log to read */
+    uint64_t copied;  /* bytes of the old log read so far */
+} compaction;
+
 struct hxq_db
 {
     hxq_mem mem;
@@ -101,6 +114,7 @@ struct hxq_db
     uint64_t synced;  /* the end of the last sync marker known synced: what a
                          change feed reads up to */
     uint32_t feeds;   /* open change feeds: close and compaction are BUSY */
+    compaction cp;    /* an incremental compaction, if cp.on */
 };
 
 /*
@@ -1225,6 +1239,8 @@ static hxq_status sync_now(hxq_db *db)
     return storage_sync(db);
 }
 
+static void cp_abort(hxq_db *db);
+
 hxq_status hxq_close(hxq_db *db)
 {
     hxq_status s = HXQ_OK;
@@ -1234,6 +1250,7 @@ hxq_status hxq_close(hxq_db *db)
         return HXQ_E_BUSY; /* they hold pointers into the handle */
     if (db->txn)
         s = hxq__rollback_raw(db);
+    cp_abort(db); /* a compaction in progress goes */
     if (!db->readonly && !db->failed)
         s = sync_now(db);
     db->st.close(db->st.ctx);
@@ -1706,6 +1723,10 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->checkpoint_at = db->ckpt;
     out->ordered_bytes = hxq__ord_bytes(db->ord);
     out->epoch = db->epoch;
+    if (db->cp.on) {
+        out->compact_copied = db->cp.copied;
+        out->compact_left = db->end - db->cp.pos;
+    }
     return HXQ_OK;
 }
 
@@ -2166,116 +2187,54 @@ typedef struct dst_sink
 static hxq_status dst_put(void *ctx, const void *buf, size_t n);
 
 /*
- * Write a log of the newest format of the live records into the empty
- * dst, in log order, each CRC-checked on the way, then a checkpoint of
- * them (*ckpt, *ckpt_size; 0 if too large) and a marker naming it, and
- * sync it. Index them in nix (sized for them: no growth, no NOMEM). *end:
- * dst's size. Nothing of the handle changes.
+ * Append the PUT or DELETE record at `off` of the old log (header hdr and
+ * r read, key in db->keybuf) to the copy, with transaction id 0: the copy
+ * holds committed data only. The CRC covers the id, so a record of a
+ * transaction is read twice: once for its new CRC (checking the old one),
+ * once to copy. Every byte is checked against the old CRC.
  */
-static hxq_status copy_live(hxq_db *db, hxq_storage *dst, hxq_index *nix,
-                            uint64_t *end, uint64_t *ckpt, uint64_t *ckpt_size)
+static hxq_status copy_record(hxq_db *db, uint64_t off, uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                              hxq_record *r, hxq_storage *dst, uint64_t *at)
 {
-    uint8_t buf[HXQ_SYNC_MAX_SIZE > HXQ_HEADER_SIZE ? HXQ_SYNC_MAX_SIZE : HXQ_HEADER_SIZE];
-    uint64_t off = HXQ_HEADER_SIZE, at = 0;
-    hxq_status s;
-
-    hxq__header_encode_epoch(buf, HXQ_FORMAT_MAJOR, db->epoch + 1); /* a new epoch */
-    s = dst_append(dst, buf, HXQ_HEADER_SIZE, &at);
-    while (s == HXQ_OK && off < db->end) {
-        uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
-        hxq_record r;
-        uint64_t roff = off, kat = off + HXQ_RECORD_HEADER_SIZE, live, rec = at, vat;
-        uint32_t crc, left;
-
-        s = read_header(db, off, hdr, &r);
-        if (s != HXQ_OK)
-            break;
-        if (r.op == HXQ_OP_SYNC) {
-            off += msize(db);
-            continue;
-        }
-        off = kat + r.klen + r.vlen;
-        if (r.op != HXQ_OP_PUT)
-            continue;
-        s = st_read(db, kat, db->keybuf, r.klen);
-        if (s != HXQ_OK)
-            break;
-        s = hxq__index_find(db->ix, db->keybuf, r.klen, &live);
-        if (s == HXQ_NOT_FOUND || (s == HXQ_OK && live != roff)) {
-            s = HXQ_OK;
-            continue; /* deleted, or overwritten later */
-        }
-        if (s != HXQ_OK)
-            break;
-
-        /* Header and key as they are (the CRC does not cover offsets),
-         * but with transaction id 0: the copy holds committed data only.
-         * The CRC covers the id, so a record of a transaction is read
-         * twice: once for its new CRC (checking the old one), once to
-         * copy. */
-        if (r.txn) {
-            uint32_t old = hxq__crc32c(0, hdr, 16);
-            hxq__put_u64(hdr + 8, 0);
-            crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), db->keybuf, r.klen);
-            old = hxq__crc32c(old, db->keybuf, r.klen);
-            for (vat = kat + r.klen, left = r.vlen; s == HXQ_OK && left;) {
-                uint32_t k = left < SCRATCH ? left : SCRATCH;
-                s = st_read(db, vat, db->scratch, k);
-                old = hxq__crc32c(old, db->scratch, k);
-                crc = hxq__crc32c(crc, db->scratch, k);
-                vat += k;
-                left -= k;
-            }
-            if (s == HXQ_OK && old != r.crc)
-                s = HXQ_E_CORRUPT;
-            if (s != HXQ_OK)
-                break;
-            r.crc = crc;
-            hxq__put_u32(hdr + 16, crc);
-        }
-        crc = hxq__crc32c(0, hdr, 16);
-        crc = hxq__crc32c(crc, db->keybuf, r.klen);
-        s = dst_append(dst, hdr, sizeof hdr, &at);
-        if (s == HXQ_OK)
-            s = dst_append(dst, db->keybuf, r.klen, &at);
-        for (vat = kat + r.klen, left = r.vlen; s == HXQ_OK && left;) {
+    uint64_t kat = off + HXQ_RECORD_HEADER_SIZE, vat;
+    uint32_t crc, left;
+    hxq_status s = HXQ_OK;
+    if (r->txn) {
+        uint32_t old = hxq__crc32c(0, hdr, 16);
+        hxq__put_u64(hdr + 8, 0);
+        crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), db->keybuf, r->klen);
+        old = hxq__crc32c(old, db->keybuf, r->klen);
+        for (vat = kat + r->klen, left = r->vlen; s == HXQ_OK && left;) {
             uint32_t k = left < SCRATCH ? left : SCRATCH;
             s = st_read(db, vat, db->scratch, k);
-            if (s == HXQ_OK)
-                s = dst_append(dst, db->scratch, k, &at);
+            old = hxq__crc32c(old, db->scratch, k);
             crc = hxq__crc32c(crc, db->scratch, k);
             vat += k;
             left -= k;
         }
-        if (s == HXQ_OK && crc != r.crc)
+        if (s == HXQ_OK && old != r->crc)
             s = HXQ_E_CORRUPT;
-        if (s == HXQ_OK)
-            s = hxq__index_put(nix, db->keybuf, r.klen, rec, r.vlen);
+        if (s != HXQ_OK)
+            return s;
+        r->crc = crc;
+        hxq__put_u32(hdr + 16, crc);
     }
-    *ckpt = 0;
-    *ckpt_size = 0;
-    if (s == HXQ_OK) { /* a checkpoint of the copy at its end */
-        dst_sink sink;
-        uint64_t c = at;
-        sink.dst = dst;
-        sink.at = &at;
-        s = ckpt_write(db, nix, c, db->last_txn, dst_put, &sink, ckpt_size);
-        if (s == HXQ_OK) {
-            *ckpt = c;
-        } else if (s == HXQ_E_TOO_LARGE) { /* nothing written: opens scan */
-            s = HXQ_OK;
-            *ckpt_size = 0;
-        }
-    }
-    if (s == HXQ_OK) {
-        hxq__sync_encode_m(buf, HXQ_FORMAT_MAJOR, at, *ckpt);
-        s = dst_append(dst, buf, hxq__sync_size(HXQ_FORMAT_MAJOR), &at);
-    }
+    crc = hxq__crc32c(0, hdr, 16);
+    crc = hxq__crc32c(crc, db->keybuf, r->klen);
+    s = dst_append(dst, hdr, HXQ_RECORD_HEADER_SIZE, at);
     if (s == HXQ_OK)
-        s = st_status(dst->sync(dst->ctx));
-    if (s == HXQ_OK && hxq__index_count(nix) != hxq__index_count(db->ix))
-        s = HXQ_E_CORRUPT; /* a live key's record was not where the index said */
-    *end = at;
+        s = dst_append(dst, db->keybuf, r->klen, at);
+    for (vat = kat + r->klen, left = r->vlen; s == HXQ_OK && left;) {
+        uint32_t k = left < SCRATCH ? left : SCRATCH;
+        s = st_read(db, vat, db->scratch, k);
+        if (s == HXQ_OK)
+            s = dst_append(dst, db->scratch, k, at);
+        crc = hxq__crc32c(crc, db->scratch, k);
+        vat += k;
+        left -= k;
+    }
+    if (s == HXQ_OK && crc != r->crc)
+        s = HXQ_E_CORRUPT;
     return s;
 }
 
@@ -2341,7 +2300,7 @@ static void take_index(hxq_db *db, hxq_index *nix, hxq_ordered *nord, uint64_t e
     db->end = end;
     db->major = HXQ_FORMAT_MAJOR;
     db->dirty = 0;
-    db->epoch++;     /* copy_live wrote it */
+    db->epoch++;     /* the copy's header has it */
     db->synced = end; /* the copy ends with its checkpoint's marker, synced */
     ord_drop(db); /* every record moved */
     db->ord = nord;
@@ -2359,55 +2318,311 @@ static hxq_status compact_check(hxq_db *db)
         return HXQ_E_READONLY;
     if (db->iters || db->txn || db->feeds)
         return HXQ_E_BUSY;
+    return HXQ_OK;
+}
+
+/* A copy's append failed part-way: cut it back to `to`, so that the next
+ * step can try again on a whole copy. HXQ_E_IO if it cannot be. */
+static hxq_status cp_cut(hxq_db *db, uint64_t to)
+{
+    compaction *c = &db->cp;
+    if (c->at == to)
+        return HXQ_OK;
+    if (c->dst.truncate(c->dst.ctx, to) != 0)
+        return HXQ_E_IO;
+    c->at = to;
+    return HXQ_OK;
+}
+
+/* Drop the compaction in progress: the copy and its index. A file's copy
+ * is deleted; a storage of the caller's is cut back to empty and left to
+ * it; a RAM copy is freed. */
+static void cp_abort(hxq_db *db)
+{
+    compaction *c = &db->cp;
+    if (!c->on)
+        return;
+    drop_index(db, c->nix);
+    if (c->how == ST_FILE)
+        hxq__file_compact_abort(&db->st, &c->dst);
+    else if (c->how == ST_RAM)
+        c->dst.close(c->dst.ctx);
+    else
+        c->dst.truncate(c->dst.ctx, 0); /* best effort: give it back empty */
+    memset(c, 0, sizeof *c);
+}
+
+/* Start one into dst (how: ST_RAM, ST_FILE: the handle owns it; ST_CUSTOM:
+ * the caller's). On failure nothing is left of it, and dst is still to be
+ * disposed of by the caller (ST_CUSTOM) or here (the others: done). */
+static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
+{
+    compaction *c = &db->cp;
+    uint8_t hdr[HXQ_HEADER_SIZE];
+    hxq_status s;
     if (db->epoch == UINT64_MAX)
         return HXQ_E_TOO_LARGE; /* never in practice */
-    return HXQ_OK;
-}
-
-/* Into dst (empty, already checked); on success the handle uses dst and
- * closes its old storage. On failure dst is cut back to empty. */
-static hxq_status compact_swap(hxq_db *db, const hxq_storage *dst_in)
-{
-    hxq_storage dst = *dst_in, old;
-    hxq_index *nix;
-    hxq_ordered *nord = NULL;
-    uint64_t end = 0, ck = 0, cksize = 0;
-    hxq_status s = new_index(db, &dst, &nix);
-    if (s != HXQ_OK)
-        return s;
-    s = copy_live(db, &dst, nix, &end, &ck, &cksize);
-    if (s == HXQ_OK)
-        s = new_ord(db, nix, &dst, &nord);
+    memset(c, 0, sizeof *c);
+    c->dst = *dst;
+    c->how = how;
+    s = new_index(db, &c->dst, &c->nix);
+    if (s == HXQ_OK) {
+        hxq__header_encode_epoch(hdr, HXQ_FORMAT_MAJOR, db->epoch + 1); /* a new epoch */
+        s = dst_append(&c->dst, hdr, sizeof hdr, &c->at);
+        if (s != HXQ_OK)
+            drop_index(db, c->nix);
+    }
     if (s != HXQ_OK) {
-        drop_index(db, nix);
-        dst.truncate(dst.ctx, 0); /* best effort: give it back empty */
+        memset(c, 0, sizeof *c);
         return s;
     }
-    old = db->st;
-    db->st = dst;
-    take_index(db, nix, nord, end, ck, cksize);
-    old.close(old.ctx);
+    c->on = 1;
+    c->mark = db->end;
+    c->pos = HXQ_HEADER_SIZE;
     return HXQ_OK;
 }
 
-hxq_status hxq__compact_to_raw(hxq_db *db, const hxq_storage *dst)
+/*
+ * The old log's record at c->pos onto the copy, if it belongs there: a
+ * PUT the key index still points at (the key's newest value); a DELETE
+ * at or after the mark of a key the copy holds and the database no longer
+ * does (one written since the compaction began). Room in the copy's index
+ * first, so HXQ_E_NOMEM leaves the record for the next step. *size: the
+ * record's size in the old log.
+ */
+static hxq_status cp_record(hxq_db *db, uint64_t *size)
 {
+    compaction *c = &db->cp;
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    uint64_t off = c->pos, live, rec = c->at;
+    hxq_status s = read_header(db, off, hdr, &r);
+    if (s != HXQ_OK)
+        return s;
+    if (r.op == HXQ_OP_SYNC) {
+        *size = msize(db);
+        return HXQ_OK;
+    }
+    *size = HXQ_RECORD_HEADER_SIZE + (uint64_t)r.klen + r.vlen;
+    if (r.op != HXQ_OP_PUT && !(r.op == HXQ_OP_DELETE && off >= c->mark))
+        return HXQ_OK; /* COMMIT, CHECKPOINT, an old DELETE */
+    s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, db->keybuf, r.klen);
+    if (s == HXQ_OK)
+        s = hxq__index_find(db->ix, db->keybuf, r.klen, &live);
+    if (s != HXQ_OK && s != HXQ_NOT_FOUND)
+        return s;
+    if (r.op == HXQ_OP_PUT) {
+        if (s == HXQ_NOT_FOUND || live != off)
+            return HXQ_OK; /* deleted, or overwritten later */
+        s = hxq__index_reserve(c->nix, hxq__index_count(c->nix) + 1);
+        if (s == HXQ_OK && (s = copy_record(db, off, hdr, &r, &c->dst, &c->at)) != HXQ_OK)
+            return s == HXQ_E_NOMEM && cp_cut(db, rec) != HXQ_OK ? HXQ_E_IO : s;
+        if (s == HXQ_OK)
+            s = hxq__index_put(c->nix, db->keybuf, r.klen, rec, r.vlen);
+        return s;
+    }
+    /* a DELETE written since the compaction began */
+    if (s == HXQ_OK)
+        return HXQ_OK; /* written again after it: that record will come */
+    s = hxq__index_find(c->nix, db->keybuf, r.klen, NULL);
+    if (s == HXQ_NOT_FOUND)
+        return HXQ_OK; /* the copy never had it */
+    if (s == HXQ_OK && (s = copy_record(db, off, hdr, &r, &c->dst, &c->at)) != HXQ_OK)
+        return s == HXQ_E_NOMEM && cp_cut(db, rec) != HXQ_OK ? HXQ_E_IO : s;
+    if (s == HXQ_OK)
+        s = hxq__index_delete(c->nix, db->keybuf, r.klen);
+    return s;
+}
+
+/* The copy has every record: its ordered index (HXQ_OPEN_ORDERED), then a
+ * checkpoint, its marker and a sync, and the switch. HXQ_E_NOMEM before
+ * anything is written leaves the compaction where it was. */
+static hxq_status cp_finish(hxq_db *db)
+{
+    compaction *c = &db->cp;
+    hxq_ordered *nord = NULL;
+    uint8_t buf[HXQ_SYNC_MAX_SIZE];
+    uint64_t ck = 0, cksize = 0, at0 = c->at;
+    int switched = 0;
+    hxq_status s = new_ord(db, c->nix, &c->dst, &nord);
+    if (s == HXQ_E_NOMEM)
+        return s;
+    if (s == HXQ_OK) { /* a checkpoint of the copy at its end */
+        dst_sink sink;
+        uint64_t at = c->at;
+        sink.dst = &c->dst;
+        sink.at = &c->at;
+        s = ckpt_write(db, c->nix, at, db->last_txn, dst_put, &sink, &cksize);
+        if (s == HXQ_OK) {
+            ck = at;
+        } else if (s == HXQ_E_TOO_LARGE) { /* nothing written: opens scan */
+            s = HXQ_OK;
+            cksize = 0;
+        }
+    }
+    if (s == HXQ_OK) {
+        hxq__sync_encode_m(buf, HXQ_FORMAT_MAJOR, c->at, ck);
+        s = dst_append(&c->dst, buf, hxq__sync_size(HXQ_FORMAT_MAJOR), &c->at);
+    }
+    if (s == HXQ_OK)
+        s = st_status(c->dst.sync(c->dst.ctx));
+    if (s == HXQ_OK && hxq__index_count(c->nix) != hxq__index_count(db->ix))
+        s = HXQ_E_CORRUPT; /* a live key's record was not where the index said */
+    if (s == HXQ_E_NOMEM && cp_cut(db, at0) == HXQ_OK) { /* (a RAM copy growing) */
+        hxq__ord_free(nord);
+        return s; /* the next step finishes it */
+    }
+    if (s != HXQ_OK) {
+        hxq__ord_free(nord);
+        cp_abort(db);
+        return s;
+    }
+    if (c->how != ST_FILE) { /* the copy is the handle's storage now */
+        hxq_storage old = db->st;
+        db->st = c->dst;
+        take_index(db, c->nix, nord, c->at, ck, cksize);
+        if (c->how == ST_CUSTOM)
+            db->kind = ST_CUSTOM;
+        memset(c, 0, sizeof *c);
+        old.close(old.ctx);
+        return HXQ_OK;
+    }
+    s = hxq__file_compact_commit(&db->st, &c->dst, &switched);
+    if (switched == 0) { /* the old file is still the database */
+        hxq__ord_free(nord);
+        if (s != HXQ_OK) {
+            cp_abort(db);
+            return s;
+        }
+        drop_index(db, c->nix); /* (never: a commit that did not switch failed) */
+        memset(c, 0, sizeof *c);
+        return s;
+    }
+    if (switched < 0) { /* neither file is usable (Windows) */
+        drop_index(db, c->nix);
+        hxq__ord_free(nord);
+        memset(c, 0, sizeof *c);
+        db->failed = 1;
+        return s;
+    }
+    /* Renamed: the new file is the database, even if its directory sync
+     * failed; then whether the rename survives a crash is unknown. */
+    take_index(db, c->nix, nord, c->at, ck, cksize);
+    memset(c, 0, sizeof *c);
+    if (s != HXQ_OK)
+        db->failed = 1;
+    return s;
+}
+
+static hxq_status step(hxq_db *db, uint64_t budget, int *done)
+{
+    compaction *c = &db->cp;
+    uint64_t used = 0;
+    hxq_status s = HXQ_OK;
+    *done = 0;
+    while (c->pos < db->end && used < budget) {
+        uint64_t size = 0;
+        s = cp_record(db, &size);
+        if (s != HXQ_OK)
+            break;
+        c->pos += size;
+        c->copied += size;
+        used += size;
+    }
+    if (s == HXQ_OK && c->pos >= db->end) {
+        s = cp_finish(db);
+        *done = s == HXQ_OK;
+        return s;
+    }
+    if (s != HXQ_OK && s != HXQ_E_NOMEM)
+        cp_abort(db); /* the copy cannot be trusted now */
+    return s;
+}
+
+hxq_status hxq__compact_begin_raw(hxq_db *db, const hxq_storage *dst)
+{
+    hxq_storage tmp;
     uint64_t size = 1;
     hxq_status s = compact_check(db);
     if (s != HXQ_OK)
         return s;
-    if (!dst || !dst->read || !dst->append || !dst->size || !dst->sync ||
-        !dst->truncate || !dst->close)
+    if (db->cp.on)
+        return HXQ_E_BUSY; /* one at a time */
+    if (dst) {
+        if (!dst->read || !dst->append || !dst->size || !dst->sync || !dst->truncate ||
+            !dst->close)
+            return HXQ_E_INVALID;
+        s = st_status(dst->size(dst->ctx, &size));
+        if (s != HXQ_OK)
+            return s;
+        if (size != 0)
+            return HXQ_E_INVALID;
+        return cp_begin(db, dst, ST_CUSTOM);
+    }
+    if (db->kind == ST_RAM) {
+        s = hxq_storage_ram(&db->mem.a, &tmp);
+        if (s == HXQ_OK && (s = cp_begin(db, &tmp, ST_RAM)) != HXQ_OK)
+            tmp.close(tmp.ctx);
+        return s;
+    }
+    if (db->kind != ST_FILE)
+        return HXQ_E_INVALID; /* a custom storage: hxq_compact_begin_to */
+    s = hxq__file_compact_begin(&db->st, &tmp);
+    if (s == HXQ_OK && (s = cp_begin(db, &tmp, ST_FILE)) != HXQ_OK)
+        hxq__file_compact_abort(&db->st, &tmp);
+    return s;
+}
+
+hxq_status hxq__compact_step_raw(hxq_db *db, uint64_t budget, int *done)
+{
+    int d = 0;
+    hxq_status s;
+    if (done)
+        *done = 0;
+    if (!db || budget == 0)
         return HXQ_E_INVALID;
-    s = st_status(dst->size(dst->ctx, &size));
+    if (!db->cp.on)
+        return HXQ_E_INVALID; /* none in progress */
+    s = compact_check(db);
     if (s != HXQ_OK)
         return s;
-    if (size != 0)
-        return HXQ_E_INVALID;
-    s = compact_swap(db, dst);
-    if (s == HXQ_OK)
-        db->kind = ST_CUSTOM;
+    s = step(db, budget, &d);
+    if (done)
+        *done = d;
     return s;
+}
+
+hxq_status hxq__compact_abort_raw(hxq_db *db)
+{
+    if (!db || !db->cp.on)
+        return HXQ_E_INVALID;
+    cp_abort(db);
+    return HXQ_OK;
+}
+
+/* Begin, then one step to the end; anything short of done is undone. */
+static hxq_status compact_all(hxq_db *db, const hxq_storage *dst)
+{
+    int done = 0;
+    hxq_status s = hxq__compact_begin_raw(db, dst);
+    if (s != HXQ_OK)
+        return s;
+    s = step(db, UINT64_MAX, &done);
+    if (db->cp.on) /* (HXQ_E_NOMEM: still in progress) */
+        cp_abort(db);
+    return s;
+}
+
+hxq_status hxq__compact_to_raw(hxq_db *db, const hxq_storage *dst)
+{
+    if (!dst)
+        return HXQ_E_INVALID;
+    return compact_all(db, dst);
+}
+
+hxq_status hxq__compact_raw(hxq_db *db)
+{
+    return compact_all(db, NULL);
 }
 
 hxq_status hxq_compact(hxq_db *db)
@@ -2424,61 +2639,35 @@ hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst)
     return hxq__compact_to_raw(db, dst);
 }
 
-hxq_status hxq__compact_raw(hxq_db *db)
+hxq_status hxq_compact_begin(hxq_db *db)
 {
-    hxq_storage tmp;
-    hxq_index *nix;
-    hxq_ordered *nord = NULL;
-    uint64_t end = 0, ck = 0, cksize = 0;
-    int switched = 0;
-    hxq_status s = compact_check(db);
-    if (s != HXQ_OK)
-        return s;
+    if (db && db->docs)
+        return HXQ_E_BUSY; /* hxq_docs_compact_begin (milestone 32) */
+    return hxq__compact_begin_raw(db, NULL);
+}
 
-    if (db->kind == ST_RAM) {
-        s = hxq_storage_ram(&db->mem.a, &tmp);
-        if (s != HXQ_OK)
-            return s;
-        s = compact_swap(db, &tmp);
-        if (s != HXQ_OK)
-            tmp.close(tmp.ctx);
-        return s;
-    }
-    if (db->kind != ST_FILE)
-        return HXQ_E_INVALID; /* a custom storage: hxq_compact_to */
+hxq_status hxq_compact_begin_to(hxq_db *db, const hxq_storage *dst)
+{
+    if (!dst)
+        return HXQ_E_INVALID;
+    if (db && db->docs)
+        return HXQ_E_BUSY;
+    return hxq__compact_begin_raw(db, dst);
+}
 
-    s = hxq__file_compact_begin(&db->st, &tmp);
-    if (s != HXQ_OK)
-        return s;
-    s = new_index(db, &tmp, &nix);
-    if (s != HXQ_OK) {
-        hxq__file_compact_abort(&db->st, &tmp);
-        return s;
+hxq_status hxq_compact_step(hxq_db *db, uint64_t budget, int *done)
+{
+    if (db && db->docs) {
+        if (done)
+            *done = 0;
+        return HXQ_E_BUSY;
     }
-    s = copy_live(db, &tmp, nix, &end, &ck, &cksize);
-    if (s == HXQ_OK)
-        s = new_ord(db, nix, &tmp, &nord);
-    if (s == HXQ_OK)
-        s = hxq__file_compact_commit(&db->st, &tmp, &switched);
-    if (switched == 0) { /* the old file is still the database */
-        drop_index(db, nix);
-        hxq__ord_free(nord);
-        if (s != HXQ_OK)
-            hxq__file_compact_abort(&db->st, &tmp);
-        return s;
-    }
-    if (switched < 0) { /* neither file is usable (Windows) */
-        drop_index(db, nix);
-        hxq__ord_free(nord);
-        db->failed = 1;
-        return s;
-    }
-    /* Renamed: the new file is the database, even if its directory sync
-     * failed; then whether the rename survives a crash is unknown. */
-    take_index(db, nix, nord, end, ck, cksize);
-    if (s != HXQ_OK)
-        db->failed = 1;
-    return s;
+    return hxq__compact_step_raw(db, budget, done);
+}
+
+hxq_status hxq_compact_abort(hxq_db *db)
+{
+    return hxq__compact_abort_raw(db);
 }
 
 /* ---- for the documents layer (hxq_internal.h) ------------------------------------ */
