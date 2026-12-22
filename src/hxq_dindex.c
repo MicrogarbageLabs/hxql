@@ -267,6 +267,7 @@ void hxq__docs_ix_unbuild_one(hxq_docs *d, hxq__cindex *x)
 {
     dix_free(d->mem, x->ix);
     x->ix = NULL;
+    x->loaded = 0;
 }
 
 static void unbuild(hxq_docs *d, hxq__collection *c)
@@ -283,31 +284,17 @@ void hxq__docs_ix_unbuild(hxq_docs *d)
         unbuild(d, &d->c[i]);
 }
 
-hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c)
+/* The entries of c's documents into each fresh[i] that is not NULL. */
+static hxq_status fill(hxq_docs *d, hxq__collection *c, hxq__dix **fresh)
 {
-    hxq__dix *fresh[HXQ_MAX_INDEXES];
-    uint32_t i, todo = 0;
+    uint32_t i;
     hxq_iter *it = NULL;
     hxq_buf v;
     const void *kp;
     uint32_t kl, vl;
-    hxq_status s = HXQ_OK;
-
-    memset(fresh, 0, sizeof fresh);
-    for (i = 0; i < c->nix; i++)
-        if (!c->ix[i].ix) {
-            fresh[i] = dix_new(d->mem);
-            if (!fresh[i]) {
-                s = HXQ_E_NOMEM;
-                break;
-            }
-            todo++;
-        }
-    if (s == HXQ_OK && todo == 0)
-        return HXQ_OK;
+    hxq_status s;
     hxq__buf_init(&v, d->mem);
-    if (s == HXQ_OK)
-        s = hxq__docs_iter(d, c->name, c->len, &it);
+    s = hxq__docs_iter(d, c->name, c->len, &it);
     while (s == HXQ_OK && (s = hxq_iter_next(it, &kp, &kl, &vl)) == HXQ_OK) {
         uint64_t off = hxq__iter_offset(it);
         if (!hxq__docs_in_coll((const uint8_t *)kp, kl, c->name, c->len))
@@ -335,11 +322,36 @@ hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c)
         s = HXQ_OK;
     hxq_iter_close(it);
     hxq__buf_free(&v);
+    return s;
+}
+
+hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c)
+{
+    hxq__dix *fresh[HXQ_MAX_INDEXES];
+    uint32_t i, todo = 0;
+    hxq_status s = HXQ_OK;
+
+    memset(fresh, 0, sizeof fresh);
+    for (i = 0; i < c->nix; i++)
+        if (!c->ix[i].ix) {
+            fresh[i] = dix_new(d->mem);
+            if (!fresh[i]) {
+                s = HXQ_E_NOMEM;
+                break;
+            }
+            todo++;
+        }
+    if (s == HXQ_OK && todo == 0)
+        return HXQ_OK;
+    if (s == HXQ_OK)
+        s = fill(d, c, fresh);
     for (i = 0; i < c->nix; i++) {
         if (!fresh[i])
             continue;
-        if (s == HXQ_OK)
+        if (s == HXQ_OK) {
             c->ix[i].ix = fresh[i];
+            c->ix[i].loaded = 0; /* from the documents */
+        }
         else
             dix_free(d->mem, fresh[i]);
     }
@@ -533,6 +545,33 @@ hxq_status hxq__docs_ix_move(hxq_docs *d, hxq__collection *c, uint64_t old_off,
     return HXQ_OK;
 }
 
+hxq_status hxq__docs_ix_check(hxq_docs *d, hxq__collection *c, uint32_t i)
+{
+    static const uint8_t first[HXQ_IKEY] = { 0 };
+    hxq__dix *fresh[HXQ_MAX_INDEXES];
+    hxq__ixpos p, q;
+    uint8_t a[HXQ_IKEY], b[HXQ_IKEY];
+    uint64_t ao, bo;
+    hxq_status s;
+    memset(fresh, 0, sizeof fresh);
+    fresh[i] = dix_new(d->mem);
+    if (!fresh[i])
+        return HXQ_E_NOMEM;
+    s = fill(d, c, fresh);
+    if (s == HXQ_OK && hxq__dix_count(fresh[i]) != hxq__dix_count(c->ix[i].ix))
+        s = HXQ_E_CORRUPT;
+    p = hxq__dix_lower(c->ix[i].ix, first);
+    q = hxq__dix_lower(fresh[i], first);
+    while (s == HXQ_OK && hxq__dix_at(c->ix[i].ix, p, a, &ao)) {
+        if (!hxq__dix_at(fresh[i], q, b, &bo) || memcmp(a, b, HXQ_IKEY) != 0 || ao != bo)
+            s = HXQ_E_CORRUPT;
+        hxq__dix_next(c->ix[i].ix, &p);
+        hxq__dix_next(fresh[i], &q);
+    }
+    dix_free(d->mem, fresh[i]);
+    return s;
+}
+
 /* ---- saved in checkpoints (7.0) ---------------------------------------------------- */
 
 void hxq__docs_ix_save(const hxq__dix *x, hxq_buf *b)
@@ -579,6 +618,7 @@ hxq_status hxq__docs_ix_load(hxq_docs *d, hxq__cindex *x, const uint8_t *e, size
         dix_insert(ix, e + i, off);
     }
     x->ix = ix;
+    x->loaded = 1;
     return HXQ_OK;
 }
 

@@ -103,9 +103,11 @@ hxq_status hxq_docs_rollback(hxq_docs *docs);
  * writer's last sync. hxq_docs_refresh catches it up: hxq_refresh, then
  * the collections (names, counts, ids, index declarations) and the built
  * indexes follow each document and metadata record read, in time
- * proportional to what was written. If that cannot be done (memory, or
- * the writer compacted), the collections are learned again from the
- * whole store and built indexes are built again when next wanted. Use it,
+ * proportional to what was written. If the writer compacted, they are
+ * learned as at an open: from the new file's checkpoint and what follows
+ * it, with the indexes it saved (7.0), the rest built again when next
+ * wanted. If that cannot be done (memory), the collections are learned
+ * again from the whole store. Use it,
  * not hxq_refresh, while a docs handle is attached (hxq_refresh is
  * HXQ_E_BUSY then).
  *
@@ -147,12 +149,13 @@ hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
  * "items[0]") in a collection; it is kept in the collection's metadata,
  * so it stays across reopens (and keeps the collection when its last
  * document goes). An index lives in memory: it is built from the
- * documents when a query first wants it, kept up to date by every write
- * after that, and built again after hxq_docs_compact. Queries use an
- * index on their own (docs/QUERY.md); results never depend on it.
- * Already declared: HXQ_OK. HXQ_E_INVALID for a bad name or path,
- * HXQ_E_TOO_LARGE past 32 indexes in a collection. The collection is
- * made if it does not exist.
+ * documents when a query first wants it (or loaded at open from a
+ * checkpoint that saved it, with HXQ_OPEN_SAVE_INDEXES: hxq_index_state),
+ * kept up to date by every write after that, and built again after
+ * hxq_docs_compact. Queries use an index on their own (docs/QUERY.md);
+ * results never depend on it. Already declared: HXQ_OK. HXQ_E_INVALID
+ * for a bad name or path, HXQ_E_TOO_LARGE past 32 indexes in a
+ * collection. The collection is made if it does not exist.
  */
 hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path);
 
@@ -163,6 +166,28 @@ hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *path);
  * the next write through this handle). HXQ_NOT_FOUND past the last. */
 hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
                         const char **path);
+
+/* hxq_index_state's flags. */
+#define HXQ_INDEX_BUILT 1u  /* built: in memory, kept up to date by writes */
+#define HXQ_INDEX_LOADED 2u /* built from the entries a checkpoint saved
+                               (format 7.0, HXQ_OPEN_SAVE_INDEXES), not from
+                               the documents, and kept since */
+
+/* The i-th index of a collection: *flags (0: not built now) and, built,
+ * its *entries (one per document). Either may be NULL. HXQ_NOT_FOUND past
+ * the last. */
+hxq_status hxq_index_state(hxq_docs *docs, const char *coll, uint32_t i, uint32_t *flags,
+                           uint64_t *entries);
+
+/* Build a collection's declared indexes that are not built now, from its
+ * documents, as a query does when it first wants one: before a checkpoint
+ * that should save them, say. HXQ_NOT_FOUND: no such collection. */
+hxq_status hxq_index_build(hxq_docs *docs, const char *coll);
+
+/* Check the i-th index of a collection, if it is built, against one built
+ * now from the collection's documents (which reads every one of them):
+ * HXQ_E_CORRUPT if an entry differs. Not built: HXQ_OK, nothing read. */
+hxq_status hxq_index_check(hxq_docs *docs, const char *coll, uint32_t i);
 
 /* ---- documents ------------------------------------------------------------------- */
 

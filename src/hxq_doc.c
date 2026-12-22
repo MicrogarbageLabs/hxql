@@ -274,6 +274,7 @@ static hxq_status coll_copy(hxq_docs *d, const collection *c, collection *o)
         hxq_status s;
         x->tlen = c->ix[i].tlen;
         x->ix = NULL;
+        x->loaded = 0;
         x->path = NULL;
         x->text = (char *)hxq__alloc(d->mem, x->tlen + 1);
         if (!x->text)
@@ -334,6 +335,7 @@ static void saved_restore(hxq_docs *d)
         for (j = 0; j < o->nix && j < c->nix; j++) /* the same declarations */
             if (hxq__path_eq(o->ix[j].path, c->ix[j].path)) {
                 o->ix[j].ix = c->ix[j].ix;
+                o->ix[j].loaded = c->ix[j].loaded;
                 c->ix[j].ix = NULL;
             }
     }
@@ -791,17 +793,26 @@ static hxq_status docs_scan(hxq_docs *d)
 /* ---- shared readers: catching up ------------------------------------------------- */
 
 /* Learn the collections again from the store, into a new table that
- * replaces the old one when done. On failure the old table stays, but
- * stale (d->stale): it is never used, only freed or replaced. Built
- * indexes go: they are built again when next wanted. */
-static hxq_status rescan(hxq_docs *d)
+ * replaces the old one when done: from the checkpoint the store switched
+ * to and what follows it (`from_ckpt`, after a refresh to a compacted
+ * file), with the indexes it saved, else by reading every key. On failure
+ * the old table stays, but stale (d->stale): it is never used, only freed
+ * or replaced. Built indexes go: they are built again when next wanted. */
+static hxq_status rescan(hxq_docs *d, int from_ckpt)
 {
     collection *oc = d->c;
     uint32_t on = d->n, ocap = d->cap;
     hxq_status s;
     d->c = NULL;
     d->n = d->cap = 0;
-    s = docs_scan(d);
+    s = from_ckpt ? docs_load(d) : docs_scan(d);
+    if (s != HXQ_OK && s != HXQ_E_NOMEM && from_ckpt) {
+        /* a section that does not load: learned by reading every key */
+        colls_free(d, d->c, d->n, d->cap);
+        d->c = NULL;
+        d->n = d->cap = 0;
+        s = docs_scan(d);
+    }
     if (s != HXQ_OK) {
         colls_free(d, d->c, d->n, d->cap);
         d->c = oc;
@@ -820,7 +831,7 @@ static hxq_status rescan(hxq_docs *d)
  * the store's. */
 static hxq_status fresh(hxq_docs *d)
 {
-    return d->stale ? rescan(d) : HXQ_OK;
+    return d->stale ? rescan(d, 0) : HXQ_OK;
 }
 
 hxq_status hxq_docs_refresh(hxq_docs *docs)
@@ -832,6 +843,8 @@ hxq_status hxq_docs_refresh(hxq_docs *docs)
     if (docs->cursors || hxq__db_attached(docs->db) > 1)
         return HXQ_E_BUSY; /* they would be left behind */
     s = hxq__refresh_raw(docs->db, &changed, 1);
+    if (changed == 2) /* a compacted file: as at an open */
+        return rescan(docs, 1);
     /* Record by record, from the store's notes; if they are incomplete,
      * or one cannot be applied (memory), everything is learned again. */
     if (changed && !docs->stale) {
@@ -848,7 +861,7 @@ hxq_status hxq_docs_refresh(hxq_docs *docs)
     hxq__db_notes_drop(docs->db);
     if (!docs->stale)
         return s;
-    r = rescan(docs);
+    r = rescan(docs, 0);
     return s != HXQ_OK ? s : r;
 }
 
@@ -1258,6 +1271,7 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path)
     x->tlen = tlen;
     x->path = p;
     x->ix = NULL; /* built when a query first wants it */
+    x->loaded = 0;
     c->has_meta = 1;
     return HXQ_OK;
 
@@ -1334,6 +1348,57 @@ hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
     if (path)
         *path = c->ix[i].text;
     return HXQ_OK;
+}
+
+/* The collection's i-th index, for hxq_index_state and hxq_index_check. */
+static hxq_status index_get(hxq_docs *docs, const char *coll, uint32_t i, collection **out)
+{
+    uint32_t nlen;
+    hxq_status s;
+    if (!docs)
+        return HXQ_E_INVALID;
+    s = name_ok(coll, &nlen);
+    if (s == HXQ_OK)
+        s = fresh(docs);
+    *out = NULL;
+    if (s != HXQ_OK)
+        return s;
+    *out = coll_get(docs, coll, nlen);
+    return *out && i < (*out)->nix ? HXQ_OK : HXQ_NOT_FOUND;
+}
+
+hxq_status hxq_index_state(hxq_docs *docs, const char *coll, uint32_t i, uint32_t *flags,
+                           uint64_t *entries)
+{
+    collection *c;
+    const hxq__cindex *x;
+    hxq_status s = index_get(docs, coll, i, &c);
+    if (s != HXQ_OK)
+        return s;
+    x = &c->ix[i];
+    if (flags)
+        *flags = x->ix ? HXQ_INDEX_BUILT | (x->loaded ? HXQ_INDEX_LOADED : 0u) : 0u;
+    if (entries)
+        *entries = x->ix ? (uint64_t)hxq__dix_count(x->ix) : 0;
+    return HXQ_OK;
+}
+
+hxq_status hxq_index_build(hxq_docs *docs, const char *coll)
+{
+    collection *c;
+    hxq_status s = index_get(docs, coll, 0, &c);
+    if (s == HXQ_NOT_FOUND && c)
+        return HXQ_OK; /* no index declared */
+    return s == HXQ_OK ? hxq__docs_ix_build(docs, c) : s;
+}
+
+hxq_status hxq_index_check(hxq_docs *docs, const char *coll, uint32_t i)
+{
+    collection *c;
+    hxq_status s = index_get(docs, coll, i, &c);
+    if (s != HXQ_OK)
+        return s;
+    return c->ix[i].ix ? hxq__docs_ix_check(docs, c, i) : HXQ_OK;
 }
 
 /* ---- documents ------------------------------------------------------------------------ */

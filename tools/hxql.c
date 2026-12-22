@@ -59,9 +59,10 @@
 #define USAGE                                                                          \
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
     "            [--clock] [--now T] [--expires T | --ttl N] [--ns NAME]\n"            \
+    "            [--save-indexes]\n"                                                    \
     "            DATABASE COMMAND [ARGS]\n"                                               \
     "commands:\n"                                                                      \
-    "  info                  format, keys, sizes, checkpoint\n"                       \
+    "  info                  format, keys, sizes, checkpoint (and indexes it saved)\n" \
     "  check                 read and check every record and value\n"                 \
     "  get KEY               print a value\n"                                         \
     "  put KEY VALUE         set a value (creates the database)\n"                    \
@@ -89,7 +90,9 @@
     "--now T: the clock says T (implies --clock)\n"                                   \
     "--expires T, --ttl N: put's key expires at T, or N seconds from now (implies\n"  \
     "  --clock); dump writes each key's expiry, and load keeps it\n"                  \
-    "--ns NAME: get, put, delete, keys, range, dump and load work in namespace NAME\n"
+    "--ns NAME: get, put, delete, keys, range, dump and load work in namespace NAME\n" \
+    "--save-indexes: checkpoints keep the documents' built indexes (format 7.0: a\n"  \
+    "  new database is created so, and compact converts one; a 7.0 one has it anyway)\n"
 
 typedef struct image
 {
@@ -109,6 +112,7 @@ typedef struct cli
     int expiry;            /* --expires (1) or --ttl (2): put's expiry */
     uint64_t exp_arg;
     const char *ns;        /* --ns NAME */
+    int save_ix;           /* --save-indexes */
     hxq_ns *nsh;           /* its handle */
     hxq_db *db;
     image img;      /* --flash: the image (img.block 0: none) */
@@ -673,6 +677,8 @@ static int open_db(cli *c, uint32_t flags)
     else if (c->readonly)
         o.flags = HXQ_OPEN_READONLY | (flags & HXQ_OPEN_CHECK_ALL);
     o.compress_min = c->compress_min;
+    if (c->save_ix && !(o.flags & (HXQ_OPEN_READONLY | HXQ_OPEN_SHARED)))
+        o.flags |= HXQ_OPEN_SAVE_INDEXES;
     if (!c->img.block)
         s = hxq_open(c->path, &o, &c->db);
     else {
@@ -788,6 +794,32 @@ static int cmd_compact(cli *c, const char *steparg)
 static int list_collections(cli *c, const char *prefix);
 static int check_docs(cli *c);
 #endif
+
+/* checkpoint: a database that saves indexes (7.0) has every declared one
+ * built first, for the checkpoint to keep. */
+static int cmd_checkpoint(cli *c)
+{
+    hxq_status s = HXQ_OK;
+#ifdef HXQ_ENABLE_DOCS
+    hxq_stats st;
+    const char *name;
+    uint64_t count;
+    uint32_t i;
+    s = hxq_get_stats(c->db, &st);
+    if (s == HXQ_OK && st.format_major >= 7) {
+        for (i = 0; (s = hxq_coll_at(c->docs, i, &name, &count)) == HXQ_OK; i++) {
+            s = hxq_index_build(c->docs, name);
+            if (s != HXQ_OK)
+                break;
+        }
+        if (s == HXQ_NOT_FOUND)
+            s = HXQ_OK;
+    }
+#endif
+    if (s == HXQ_OK)
+        s = hxq_checkpoint(c->db);
+    return s == HXQ_OK ? 0 : fail(c, "checkpoint", s);
+}
 
 static int cmd_info(cli *c)
 {
@@ -1276,8 +1308,14 @@ static int list_collections(cli *c, const char *prefix)
         put_escaped(c->out, name, strlen(name));
         fprintf(c->out, " %llu\n", (unsigned long long)count);
         for (j = 0; hxq_index_at(c->docs, name, j, &path) == HXQ_OK; j++) {
+            uint32_t flags = 0;
+            uint64_t entries = 0;
             fputs("  index ", c->out);
             put_escaped(c->out, path, strlen(path));
+            if (hxq_index_state(c->docs, name, j, &flags, &entries) == HXQ_OK &&
+                (flags & HXQ_INDEX_LOADED))
+                fprintf(c->out, " (from the checkpoint, %llu entries)",
+                        (unsigned long long)entries);
             fputc('\n', c->out);
         }
     }
@@ -1608,6 +1646,65 @@ done:
     return r;
 }
 
+/* A database that saves indexes (7.0): opened again as an open does, from
+ * its checkpoint, each index loaded from there checked against one built
+ * from the documents. */
+static int check_saved(cli *c)
+{
+    const char *name, *path;
+    uint64_t count;
+    uint32_t i, j;
+    unsigned long n = 0;
+    hxq_stats st;
+    hxq_status s = hxq_get_stats(c->db, &st);
+    int r;
+    if (s != HXQ_OK)
+        return fail(c, "check", s);
+    if (st.format_major < 7)
+        return 0;
+    s = hxq_docs_close(c->docs);
+    c->docs = NULL;
+    if (s == HXQ_OK)
+        s = hxq_close(c->db);
+    c->db = NULL;
+    if (c->img.f)
+        fclose(c->img.f);
+    c->img.f = NULL;
+    if (s != HXQ_OK)
+        return fail(c, "check", s);
+    r = open_db(c, HXQ_OPEN_READONLY);
+    if (r)
+        return r;
+    s = hxq_docs_open(c->db, &c->docs);
+    if (s != HXQ_OK)
+        return fail(c, "check: documents", s);
+    for (i = 0; (s = hxq_coll_at(c->docs, i, &name, &count)) == HXQ_OK; i++)
+        for (j = 0; hxq_index_at(c->docs, name, j, &path) == HXQ_OK; j++) {
+            uint32_t flags = 0;
+            s = hxq_index_state(c->docs, name, j, &flags, NULL);
+            if (s == HXQ_OK && (flags & HXQ_INDEX_LOADED)) {
+                s = hxq_index_check(c->docs, name, j);
+                n++;
+            }
+            if (s != HXQ_OK) {
+                fputs("hxql: check: collection ", c->err);
+                put_escaped(c->err, name, strlen(name));
+                fputs(", index ", c->err);
+                put_escaped(c->err, path, strlen(path));
+                if (s == HXQ_E_CORRUPT)
+                    fputs(": the checkpoint's saved entries are not the documents'\n", c->err);
+                else
+                    fprintf(c->err, ": %s\n", hxq_status_str(s));
+                return 1;
+            }
+        }
+    if (s != HXQ_NOT_FOUND)
+        return fail(c, "check", s);
+    fprintf(c->out, "ok: %lu indexes from the checkpoint, each as built from the documents\n",
+            n);
+    return 0;
+}
+
 /* Every collection: its documents read (and counted), its indexes built
  * and checked against scans. */
 static int check_docs(cli *c)
@@ -1650,7 +1747,7 @@ static int check_docs(cli *c)
     if (i) /* (none: a database of keys alone) */
         fprintf(c->out, "ok: %lu collections, %llu documents, %lu indexes\n",
                 (unsigned long)i, (unsigned long long)docs, (unsigned long)nix);
-    return 0;
+    return check_saved(c);
 }
 #endif /* HXQ_ENABLE_DOCS */
 
@@ -1985,7 +2082,7 @@ static int run_command(cli *c, char **args, int nargs)
     if (is(c, "compact"))
         return cmd_compact(c, nargs ? args[0] : NULL);
     if (is(c, "checkpoint"))
-        return (s = hxq_checkpoint(c->db)) == HXQ_OK ? 0 : fail(c, "checkpoint", s);
+        return cmd_checkpoint(c);
     if (is(c, "sync"))
         return (s = hxq_sync(c->db)) == HXQ_OK ? 0 : fail(c, "sync", s);
     if (is(c, "feed"))
@@ -2055,6 +2152,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
         }
         else if (strcmp(argv[i], "--clock") == 0)
             c.clock = 1;
+        else if (strcmp(argv[i], "--save-indexes") == 0)
+            c.save_ix = 1;
         else if (strcmp(argv[i], "--ns") == 0) {
             if (i + 1 >= argc || !argv[i + 1][0])
                 return usage(&c, "--ns takes a namespace's name");

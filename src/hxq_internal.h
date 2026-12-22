@@ -481,8 +481,9 @@ hxq_status hxq__begin_raw(hxq_db *db);
 hxq_status hxq__commit_raw(hxq_db *db);
 hxq_status hxq__rollback_raw(hxq_db *db);
 
-/* hxq_refresh without the attached-docs check; *changed: it moved on (or
- * to a compacted file). */
+/* hxq_refresh without the attached-docs check; *changed: 1, it moved on;
+ * 2, to a compacted file (with notes, hxq__db_section and hxq__db_notes are
+ * then the new file's checkpoint and what follows it, as at an open). */
 hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes);
 void hxq__db_limits(const hxq_db *db, uint32_t *max_key, uint32_t *max_value);
 

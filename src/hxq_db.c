@@ -2117,6 +2117,16 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
     n->st = st, n->ix = ix, n->end = end, n->major = major;
     db->epoch = n->epoch;
     db->synced = n->synced;
+    { /* the documents layer's: the new file's section and the notes after
+         it (the old ones are the old file's, and go with n) */
+        hxq__note *notes = db->notes;
+        size_t nn = db->nnotes, cap = db->notes_cap;
+        db->notes = n->notes, db->nnotes = n->nnotes, db->notes_cap = n->notes_cap;
+        n->notes = notes, n->nnotes = nn, n->notes_cap = cap;
+        db->notes_ok = n->notes_ok && n->sec_len != 0;
+        db->sec_off = n->sec_off;
+        db->sec_len = n->sec_len;
+    }
     db->ix->read_ctx = db; /* the index's callbacks and allocator are its handle's */
     db->ix->mem = &db->mem;
     n->ix->read_ctx = n;
@@ -2172,9 +2182,12 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
             return HXQ_E_BUSY; /* a feed's positions are the old file's */
         }
         if (replaced) {
+            /* every record may have moved: *changed 2, and the notes (if
+             * asked for) are of what follows the new file's checkpoint */
             s = switch_file(db, &nst);
-            *changed = s == HXQ_OK;
-            db->notes_ok = 0; /* every record may have moved */
+            *changed = s == HXQ_OK ? 2 : 0;
+            if (!notes || s != HXQ_OK)
+                notes_drop(db);
             return s;
         }
     }

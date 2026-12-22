@@ -4,8 +4,8 @@
  * usage errors, dump then load (binary bytes, escapes, all UTF-8 cases),
  * a load that fails half-way leaving nothing, check finding damage,
  * --shared beside a writer, backups; documents (export then import, find
- * against the API, check on documents and indexes), and flash images
- * written by the simulated flash.
+ * against the API, check on documents and indexes, saved indexes), and
+ * flash images written by the simulated flash.
  *
  * Public domain (CC0). No warranty.
  */
@@ -18,6 +18,7 @@
 #include "flash_sim.h"
 #ifdef HXQ_ENABLE_DOCS
 #  include "hxq_doc.h"
+#  include "hxq_doc_internal.h" /* to save a wrong index by hand */
 #  include "doc_gen.h"
 #endif
 
@@ -1526,6 +1527,120 @@ HXTEST(backup_of_documents)
     HXCHECK_EQ_INT(run(NULL, DB("bdcopy.db"), "doc-insert", "people", "{}", NULL), 0);
     HXCHECK_EQ_STR(out_buf, "3\n");
     HXCHECK_EQ_INT(run(NULL, DB("bdcopy.db"), "check", NULL), 0);
+}
+/* --save-indexes (format 7.0): checkpoints keep the built indexes, which
+ * the tool's own checkpoint builds first; info and collections say which
+ * were loaded from the checkpoint, check compares each with a build from
+ * the documents; a compaction's checkpoint saves none. */
+HXTEST(saved_indexes)
+{
+    fresh("si.db");
+    fresh("si_plain.db");
+    HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);
+    HXCHECK(strstr(out_buf, "--save-indexes") != NULL);
+    HXREQUIRE_EQ_INT(run("{\"id\": 1, \"doc\": {\"a\": 3, \"b\": \"x\"}}\n"
+                         "{\"id\": 2, \"doc\": {\"a\": 1}}\n"
+                         "{\"id\": 3, \"doc\": {\"b\": \"y\"}}\n",
+                         "--save-indexes", DB("si.db"), "import", "p", NULL),
+                     0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "index-create", "p", "a", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "index-create", "p", "b", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "index-create", "q", "c", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "info", NULL), 0);
+    HXCHECK(strncmp(out_buf, "format 7\n", 9) == 0);
+    HXCHECK(strstr(out_buf, "from the checkpoint") == NULL); /* none saved yet */
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "checkpoint", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "doc-put", "p", "#4", "{\"a\": 2}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 4\n"
+                            "  index a (from the checkpoint, 4 entries)\n"
+                            "  index b (from the checkpoint, 4 entries)\n"
+                            "q 0\n"
+                            "  index c (from the checkpoint, 0 entries)\n");
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "collection p 4\n  index a (from the checkpoint, 4 entries)\n") !=
+            NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "\nok: 3 indexes from the checkpoint, each as built from the "
+                            "documents\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "find", "p", "a > 1 order by a", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 4, \"doc\": {\"a\":2}}\n"
+                            "{\"id\": 1, \"doc\": {\"a\":3,\"b\":\"x\"}}\n");
+    /* a compaction's checkpoint saves none; the next one does again */
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "collections", NULL), 0);
+    HXCHECK(strstr(out_buf, "from the checkpoint") == NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "\nok: 0 indexes from the checkpoint") != NULL);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "checkpoint", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "\nok: 3 indexes from the checkpoint") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--shared", DB("si.db"), "collections", NULL), 0);
+    HXCHECK(strstr(out_buf, "  index a (from the checkpoint, 4 entries)\n") != NULL);
+
+    /* without it: format 4, nothing saved, no such line from check; a
+     * compaction with it converts */
+    HXREQUIRE_EQ_INT(run(NULL, DB("si_plain.db"), "doc-put", "p", "1", "{\"a\": 1}", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si_plain.db"), "index-create", "p", "a", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si_plain.db"), "checkpoint", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("si_plain.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 1\n  index a\n");
+    HXCHECK_EQ_INT(run(NULL, DB("si_plain.db"), "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "from the checkpoint") == NULL);
+    HXREQUIRE_EQ_INT(run(NULL, "--save-indexes", DB("si_plain.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("si_plain.db"), "info", NULL), 0);
+    HXCHECK(strncmp(out_buf, "format 7\n", 9) == 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si_plain.db"), "checkpoint", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("si_plain.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 1\n  index a (from the checkpoint, 1 entries)\n");
+}
+
+/* check finds a saved index that is not the documents': each of two
+ * indexes saved with the other's entries (whole and in order, so the open
+ * loads them), which only a build to compare with shows. */
+HXTEST(check_finds_a_wrong_saved_index)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    int i;
+    fresh("wsi.db");
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE | HXQ_OPEN_SAVE_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(path("wsi.db"), &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    for (i = 0; i < 10; i++) {
+        char id[16], j[48];
+        sprintf(id, "d%d", i);
+        sprintf(j, "{\"n\":%d,\"s\":\"%c\"}", i % 4, (char)('a' + i % 3));
+        HXREQUIRE_EQ_INT(hxq_doc_put_json(d, "c", id, (uint32_t)strlen(id), j, strlen(j), NULL),
+                         HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "s"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK); /* right */
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_INT(run(NULL, DB("wsi.db"), "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "\nok: 2 indexes from the checkpoint") != NULL);
+
+    o.flags = 0;
+    HXREQUIRE_EQ_INT(hxq_open(path("wsi.db"), &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    {
+        hxq__dix *t = d->c[0].ix[0].ix;
+        HXREQUIRE(t != NULL && d->c[0].ix[1].ix != NULL);
+        d->c[0].ix[0].ix = d->c[0].ix[1].ix;
+        d->c[0].ix[1].ix = t;
+    }
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK); /* wrong */
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_INT(run(NULL, DB("wsi.db"), "check", NULL), 1);
+    HXCHECK(strstr(out_buf, "ok: 2 indexes") == NULL);
+    HXCHECK_EQ_STR(err_buf, "hxql: check: collection c, index n: the checkpoint's saved "
+                            "entries are not the documents'\n");
 }
 #endif /* HXQ_ENABLE_DOCS */
 

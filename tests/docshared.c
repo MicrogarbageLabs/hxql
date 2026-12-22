@@ -6,6 +6,9 @@
  * are the writer's at its last sync, through document writes,
  * transactions, index declarations, collection drops and compaction; and
  * allocation failure at every step of a refresh leaves the reader whole.
+ * After the writer compacted, a refresh learns the collections as an open
+ * does, loading the indexes the writer's last checkpoint saved (format
+ * 7.0, milestone 44): the same entries as the writer's.
  *
  * Public domain (CC0). No warranty.
  */
@@ -110,6 +113,50 @@ static const char *view(hxq_docs *d)
         at += (size_t)sprintf(out + at, ";");
     }
     return out;
+}
+
+/* ---- saved indexes (milestone 44) --------------------------------------------- */
+
+static int built_now(const hxq_docs *d)
+{
+    uint32_t i, j;
+    int n = 0;
+    for (i = 0; i < d->n; i++)
+        for (j = 0; j < d->c[i].nix; j++)
+            n += d->c[i].ix[j].ix != NULL;
+    return n;
+}
+
+/* Every index built in both r and w (the same file, synced) has the same
+ * entries. Returns how many were compared. */
+static int same_indexes(hxq_docs *r, hxq_docs *w)
+{
+    hxq_buf a, b;
+    uint32_t i, j, k;
+    int n = 0;
+    hxq__buf_init(&a, r->mem);
+    hxq__buf_init(&b, w->mem);
+    for (i = 0; i < r->n; i++) {
+        for (k = 0; k < w->n; k++)
+            if (w->c[k].len == r->c[i].len && memcmp(w->c[k].name, r->c[i].name, r->c[i].len) == 0)
+                break;
+        HXREQUIRE(k < w->n);
+        HXREQUIRE_EQ_UINT(r->c[i].nix, w->c[k].nix);
+        for (j = 0; j < r->c[i].nix; j++) {
+            if (!r->c[i].ix[j].ix || !w->c[k].ix[j].ix)
+                continue;
+            a.n = b.n = 0;
+            hxq__docs_ix_save(r->c[i].ix[j].ix, &a);
+            hxq__docs_ix_save(w->c[k].ix[j].ix, &b);
+            HXREQUIRE(!a.nomem && !b.nomem);
+            HXREQUIRE_EQ_UINT(a.n, b.n);
+            HXREQUIRE(a.n == 0 || memcmp(a.p, b.p, a.n) == 0);
+            n++;
+        }
+    }
+    hxq__buf_free(&a);
+    hxq__buf_free(&b);
+    return n;
 }
 
 /* ---- basics ------------------------------------------------------------------- */
@@ -243,9 +290,13 @@ static uint32_t rnd(void)
     return rng;
 }
 
+static int loaded_runs, compared_ix;
+
 static void random_run(uint32_t seed, int *refreshes, int *compactions)
 {
     (void)compactions; /* none on Windows */
+    uint32_t save = seed % 2 ? HXQ_OPEN_SAVE_INDEXES : 0;
+    int synced = 1, compacted = 0;
     static char at_sync[1 << 15];
     static const char *const colls[3] = { "c", "d", "e" };
     static const char *const paths[2] = { "n", "s" };
@@ -255,7 +306,7 @@ static void random_run(uint32_t seed, int *refreshes, int *compactions)
     int step, in_txn = 0;
 
     rng = seed;
-    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, NULL, &wdb, &w), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | save, NULL, &wdb, &w), HXQ_OK);
     strcpy(at_sync, view(w));
     HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SHARED, NULL, &rdb, &r), HXQ_OK);
     for (step = 0; step < 1500; step++) {
@@ -263,6 +314,8 @@ static void random_run(uint32_t seed, int *refreshes, int *compactions)
         const char *c = colls[rnd() % 3];
         char id[8], j[64];
         sprintf(id, "i%u", rnd() % 12);
+        if (k < 76)
+            synced = 0; /* (a write, or a transaction's end) */
         if (k < 40) {
             sprintf(j, "{\"n\":%u,\"s\":\"%c\"}", rnd() % 40, (char)('a' + rnd() % 3));
             HXREQUIRE_EQ_INT(put(w, c, id, j), HXQ_OK);
@@ -291,7 +344,10 @@ static void random_run(uint32_t seed, int *refreshes, int *compactions)
             in_txn = 0;
         } else if (k < 84 && !in_txn) {
             HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
-            strcpy(at_sync, view(w));
+            strcpy(at_sync, view(w)); /* (its queries build the writer's indexes) */
+            if (k % 3 == 0) /* a checkpoint saves them (7.0) */
+                HXREQUIRE_EQ_INT(hxq_checkpoint(wdb), HXQ_OK);
+            synced = 1;
         } else if (k < 85 && !in_txn) {
             hxq_status s = hxq_docs_compact(w);
 #ifdef _WIN32
@@ -299,11 +355,30 @@ static void random_run(uint32_t seed, int *refreshes, int *compactions)
 #else
             HXREQUIRE_EQ_INT(s, HXQ_OK);
             strcpy(at_sync, view(w)); /* a compacted log ends synced */
+            if (save && rnd() % 2) /* the indexes, built again, saved */
+                HXREQUIRE_EQ_INT(hxq_checkpoint(wdb), HXQ_OK);
             (*compactions)++;
+            synced = compacted = 1;
 #endif
+        } else if (in_txn) {
+            HXREQUIRE_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+            compacted = 0;
+            HXCHECK_EQ_STR(view(r), at_sync);
+            (*refreshes)++;
         } else {
             HXREQUIRE_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+            /* after a compaction, the indexes the writer's last checkpoint
+             * saved were loaded, not built: the same entries as the
+             * writer's (when it has written nothing since its sync) */
+            if (compacted && built_now(r)) {
+                loaded_runs++;
+                if (synced)
+                    compared_ix += same_indexes(r, w);
+            }
+            compacted = 0;
             HXCHECK_EQ_STR(view(r), at_sync);
+            if (synced)
+                same_indexes(r, w);
             (*refreshes)++;
         }
     }
@@ -325,7 +400,13 @@ HXTEST(random_runs_against_the_writer, .timeout_ms = 300000)
         random_run(seed * 2654435761u, &refreshes, &compactions);
     hxtests_note("%d refreshes checked, %d compactions under the reader", refreshes,
                  compactions);
+    hxtests_note("%d refreshes after a compaction loaded saved indexes, %d compared with "
+                 "the writer's",
+                 loaded_runs, compared_ix);
     HXCHECK(refreshes > 800);
+#ifndef _WIN32
+    HXCHECK(loaded_runs > 5 && compared_ix > 5);
+#endif
 }
 
 /* ---- allocation failure ---------------------------------------------------------- */
@@ -346,9 +427,11 @@ static int nomem_run(long fail, int once, int compact)
     char old[1 << 13], want[1 << 13];
     hxq_status s;
     uint64_t n;
-    int i;
+    int i, saved = 0;
 
-    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, NULL, &wdb, &w), HXQ_OK);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | (compact == 2 ? HXQ_OPEN_SAVE_INDEXES : 0),
+                               NULL, &wdb, &w),
+                     HXQ_OK);
     for (i = 0; i < 4; i++) {
         char cn[16];
         sprintf(cn, "c%d", i);
@@ -369,6 +452,14 @@ static int nomem_run(long fail, int once, int compact)
     HXREQUIRE_EQ_INT(hxq_coll_drop(w, "c0"), HXQ_OK);
     if (compact) {
         HXREQUIRE_EQ_INT(hxq_docs_compact(w), HXQ_OK);
+    }
+    if (compact == 2) { /* indexes built again and saved, then more writes */
+        view(w);
+        saved = built_now(w);
+        HXCHECK(saved > 0);
+        HXREQUIRE_EQ_INT(hxq_checkpoint(wdb), HXQ_OK);
+        HXREQUIRE_EQ_INT(put(w, "c1", "y", "{\"n\":7,\"s\":\"c\"}"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_doc_delete(w, "c2", "d2", 2), HXQ_OK);
     }
     HXREQUIRE_EQ_INT(hxq_sync(wdb), HXQ_OK);
     strcpy(want, view(w));
@@ -413,6 +504,8 @@ static int nomem_run(long fail, int once, int compact)
         c.paused = 0;
     } else {
         c.paused = 1;
+        if (compact == 2) /* loaded from the checkpoint, not built */
+            HXCHECK_EQ_INT(built_now(r), saved);
         HXCHECK_EQ_STR(view(r), want);
         c.paused = 0;
     }
@@ -432,14 +525,16 @@ HXTEST(allocation_failures, .timeout_ms = 300000)
 #ifdef _WIN32
     for (compact = 0; compact < 1; compact++) /* no compaction under a reader */
 #else
-    for (compact = 0; compact < 2; compact++)
+    for (compact = 0; compact < 3; compact++) /* 2: with saved indexes */
 #endif
         for (once = 0; once < 2; once++) {
             long fail;
             for (fail = 0; nomem_run(fail, once, compact); fail++)
                 HXREQUIRE(fail < 100000);
             hxtests_note("%s, %s: %ld allocation points",
-                         compact ? "after a compaction" : "appended",
+                         compact == 2 ? "after a compaction and a checkpoint saving indexes"
+                         : compact    ? "after a compaction"
+                                      : "appended",
                          once ? "once" : "from there on", fail);
         }
     hxtests_note("%d runs left the docs handle stale", stale_runs);

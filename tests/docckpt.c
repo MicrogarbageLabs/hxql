@@ -662,6 +662,224 @@ HXTEST(saved_index_open_allocation_failures, .timeout_ms = 120000)
     }
 }
 
+/* hxq_index_state, hxq_index_build and hxq_index_check (milestone 44):
+ * an index declared, built, loaded from a checkpoint and kept through
+ * writes, unbuilt by a compaction; a check that finds a wrong index. */
+HXTEST(index_state_build_and_check)
+{
+    const char *p = test_path("docckpt10.db");
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    uint32_t flags = 99;
+    uint64_t entries = 99;
+    int i;
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | HXQ_OPEN_SAVE_INDEXES, 0, NULL, &db, &d),
+                     HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, &entries), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_build(d, "c"), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_state(NULL, "c", 0, &flags, &entries), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_state(d, "", 0, &flags, &entries), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_build(NULL, "c"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_check(NULL, "c", 0), HXQ_E_INVALID);
+    for (i = 0; i < 30; i++) {
+        char id[16], j[48];
+        sprintf(id, "i%d", i);
+        sprintf(j, "{\"n\":%d,\"s\":\"%c\"}", (i * 7) % 11, (char)('a' + i % 4));
+        HXREQUIRE_EQ_INT(put(d, "c", id, j), HXQ_OK);
+    }
+    HXCHECK_EQ_INT(hxq_index_build(d, "c"), HXQ_OK); /* none declared */
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "s"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, &entries), HXQ_OK);
+    HXCHECK_EQ_UINT(flags, 0);
+    HXCHECK_EQ_UINT(entries, 0);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 2, NULL, NULL), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK); /* not built: nothing */
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 2), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    for (i = 0; i < 2; i++) {
+        HXCHECK_EQ_INT(hxq_index_state(d, "c", (uint32_t)i, &flags, &entries), HXQ_OK);
+        HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
+        HXCHECK_EQ_UINT(entries, 30);
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", (uint32_t)i), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_doc_delete(d, "c", "i3", 2), HXQ_OK); /* kept up to date */
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 1, NULL, &entries), HXQ_OK);
+    HXCHECK_EQ_UINT(entries, 29);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 1), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(d, "c", "z", "{\"n\":100}"), HXQ_OK);
+    close_both(db, d);
+
+    /* loaded from the checkpoint, the write after it applied */
+    HXREQUIRE_EQ_INT(open_both(p, 0, 0, NULL, &db, &d), HXQ_OK);
+    for (i = 0; i < 2; i++) {
+        HXCHECK_EQ_INT(hxq_index_state(d, "c", (uint32_t)i, &flags, &entries), HXQ_OK);
+        HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT | HXQ_INDEX_LOADED);
+        HXCHECK_EQ_UINT(entries, 30);
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", (uint32_t)i), HXQ_OK);
+    }
+    /* a transaction of documents in another collection, rolled back, keeps
+     * them loaded; a declaration anew is built when wanted */
+    HXREQUIRE_EQ_INT(hxq_docs_begin(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(d, "other", "x", "{}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_rollback(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 1, &flags, NULL), HXQ_OK);
+    HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT | HXQ_INDEX_LOADED);
+    HXREQUIRE_EQ_INT(hxq_index_drop(d, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, NULL), HXQ_OK); /* s, now first */
+    HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT | HXQ_INDEX_LOADED);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 1, &flags, NULL), HXQ_OK);
+    HXCHECK_EQ_UINT(flags, 0);
+    HXCHECK_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 1, &flags, NULL), HXQ_OK);
+    HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
+    /* the wrong entries: each index holding the other's */
+    {
+        hxq__collection *c = &d->c[0];
+        hxq__dix *t = c->ix[0].ix;
+        c->ix[0].ix = c->ix[1].ix;
+        c->ix[1].ix = t;
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_E_CORRUPT);
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", 1), HXQ_E_CORRUPT);
+        c->ix[1].ix = c->ix[0].ix;
+        c->ix[0].ix = t;
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK); /* unbuilt */
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, &entries), HXQ_OK);
+    HXCHECK_EQ_UINT(flags, 0);
+    HXCHECK_EQ_UINT(entries, 0);
+    HXCHECK_EQ_INT(hxq_index_build(d, "c"), HXQ_OK); /* from the documents now */
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, NULL), HXQ_OK);
+    HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
+    close_both(db, d);
+}
+
+/* hxq_index_check finds an index that differs from a build in its count
+ * alone, its offsets alone, or its keys alone: an index kept aside while
+ * the documents moved on without it. */
+HXTEST(index_check_finds_each_difference)
+{
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    hxq_options o;
+    hxq__cindex *x;
+    hxq__dix *t;
+    int i;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    for (i = 0; i < 10; i++) { /* n and s in the same order: the ids' */
+        char id[16], j[48];
+        sprintf(id, "i%d", i);
+        sprintf(j, "{\"n\":%d,\"s\":\"%c\"}", i, (char)('a' + i));
+        HXREQUIRE_EQ_INT(put(d, "c", id, j), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "s"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    x = d->c[0].ix;
+
+    /* keys alone: each holds the other's, the same offsets in the same order */
+    t = x[0].ix;
+    x[0].ix = x[1].ix;
+    x[1].ix = t;
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_E_CORRUPT);
+    x[1].ix = x[0].ix;
+    x[0].ix = t;
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+
+    /* the count alone: a document written last in the index's order while
+     * the index was aside */
+    x[0].ix = NULL;
+    HXREQUIRE_EQ_INT(put(d, "c", "z", "{\"n\":100,\"s\":\"z\"}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    hxq__docs_ix_unbuild_one(d, &x[0]);
+    x[0].ix = t;
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_E_CORRUPT);
+
+    /* offsets alone: a document written again, the same, while aside */
+    hxq__docs_ix_unbuild_one(d, &x[0]);
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    t = x[0].ix;
+    x[0].ix = NULL;
+    HXREQUIRE_EQ_INT(put(d, "c", "i3", "{\"n\":3,\"s\":\"d\"}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    hxq__docs_ix_unbuild_one(d, &x[0]);
+    x[0].ix = t;
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_E_CORRUPT);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 1), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+/* Every allocation failing in hxq_index_build and hxq_index_check:
+ * HXQ_E_NOMEM, the index as it was. */
+HXTEST(index_build_and_check_allocation_failures)
+{
+    int once, which;
+    for (which = 0; which < 2; which++)
+        for (once = 0; once <= 1; once++) {
+            long k;
+            int nomems = 0;
+            for (k = 0;; k++) {
+                counting c;
+                hxq_allocator a = counting_allocator(&c, -1);
+                hxq_options o;
+                hxq_db *db = NULL;
+                hxq_docs *d = NULL;
+                uint32_t flags = 0;
+                hxq_status s;
+                int i;
+                memset(&c, 0, sizeof c);
+                c.fail_after = -1;
+                hxq_options_init(&o);
+                o.flags = HXQ_OPEN_RAM;
+                o.alloc = &a;
+                HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+                for (i = 0; i < 200; i++) {
+                    char id[16], j[32];
+                    sprintf(id, "i%d", i);
+                    sprintf(j, "{\"n\":%d}", i % 13);
+                    HXREQUIRE_EQ_INT(put(d, "c", id, j), HXQ_OK);
+                }
+                HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+                if (which)
+                    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+                c.calls = 0;
+                c.fail_after = k;
+                c.fail_once = once;
+                s = which ? hxq_index_check(d, "c", 0) : hxq_index_build(d, "c");
+                c.paused = 1;
+                HXREQUIRE_EQ_INT(hxq_index_state(d, "c", 0, &flags, NULL), HXQ_OK);
+                if (s == HXQ_E_NOMEM) {
+                    nomems++;
+                    HXCHECK_EQ_UINT(flags, which ? HXQ_INDEX_BUILT : 0u);
+                } else {
+                    HXREQUIRE_EQ_INT(s, HXQ_OK);
+                    HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
+                }
+                c.paused = 0;
+                c.fail_after = -1;
+                HXCHECK_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+                HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+                HXREQUIRE_EQ_INT(c.live, 0);
+                if (c.failures == 0)
+                    break;
+            }
+            hxtests_note("%s, %s: %ld allocation points", which ? "check" : "build",
+                         once ? "once" : "from each", k);
+            HXCHECK(k > 3 && nomems > 3);
+        }
+}
+
 /* A section from one docs handle only: with two attached, none (they
  * could disagree), and a docs open then reads everything. */
 HXTEST(a_section_only_from_one_docs_handle)

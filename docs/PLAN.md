@@ -1525,4 +1525,25 @@ Decided (2026-12-22): Phase 17 is **secondary indexes saved in checkpoints**. A 
     * the tool: `--save-indexes`, `info` saying which indexes were loaded from the checkpoint, and `check` comparing each saved index with one built from the documents;
     * `tests/docshared.c` and `tests/tool.c`.
 
+    Done. Changes and findings:
+    * **A refresh to a compacted file learns as an open does.** The store's switch to the new file (`switch_file`) now keeps that open's checkpoint section and its notes of what followed, and says so (`*changed` 2). The docs handle then loads the collections from the section, with its saved indexes, and applies the notes, as `hxq_docs_open` does. A section that does not load falls back to reading every key.
+    * **A compaction's own checkpoint saves no index**, so a refresh straight after one loads none. The writer's next checkpoint, once its indexes are built again, saves them, and the reader's next refresh to a compacted file loads those.
+    * **The tool needed three public calls**, since it uses only the public API:
+      * `hxq_index_state`: built, and loaded from a checkpoint (`HXQ_INDEX_BUILT`, `HXQ_INDEX_LOADED`), with the entry count;
+      * `hxq_index_build`: build a collection's declared indexes now;
+      * `hxq_index_check`: compare a built index with one built from the documents.
+    * **Each tool run is its own process**, so nothing a query built survives to a `checkpoint` run. On a 7.0 database the tool's `checkpoint` therefore builds every declared index first.
+    * **`check` on a 7.0 database opens it a second time**, normally, from its checkpoint, and checks each index loaded from there. Its first open reads every record (`HXQ_OPEN_CHECK_ALL`), which loads no saved index.
+    * **`info` and `collections` mark the loaded indexes**, as "(from the checkpoint, N entries)".
+    * A build marks its index as not loaded, so the flag never outlives the entries it describes.
+
+    Tests:
+    * `tests/docshared.c`: random runs where odd seeds save indexes and the writer checkpoints after syncs and after compactions. After each refresh that follows a compaction, the loaded indexes are compared entry by entry with the writer's (14 refreshes loaded them). The allocation sweep gains a third run: a compaction, then a checkpoint saving the rebuilt indexes, then writes.
+    * `tests/docckpt.c` (now 17): the three calls through declaration, build, load, writes, rollback, redeclaration and compaction; `hxq_index_check` finding a difference in the count alone, the offsets alone and the keys alone; every allocation failing in a build and a check.
+    * `tests/tool.c`: `--save-indexes`, `checkpoint`, `collections`, `info`, `check`, `--shared`, and a conversion by compaction. `check` fails on a checkpoint whose two indexes were saved holding each other's entries.
+
+    Mutation checks: 21 of 23 planted bugs caught. Two survive:
+    * keeping the new file's notes after a plain `hxq_refresh`: they are true of the store, and the next refresh drops them;
+    * the refresh's fallback when the section does not load: the section is under its checkpoint's CRC, so only a writer's bug could reach it.
+
 Not in this phase: mapping offsets through a compaction, saving indexes in a snapshot's copy, and saving the ordered index of keys (Phase 9's, which is built from the key index without reading values).

@@ -65,7 +65,8 @@ its milestones in order, one commit each.
   test-tsan` runs `tests/threads.c` (a writer and readers on threads)
   under ThreadSanitizer, POSIX only, outside `make test`. `tests/docshared.c`
   does the same for documents: a reader's collections and queries are the
-  writer's at its last sync.
+  writer's at its last sync, and after the writer compacted, the indexes
+  its checkpoint saved are loaded, entry for entry the writer's.
 - `tests/ckpt.c` covers checkpoints (format 4): an open from the last one
   must give exactly what `HXQ_OPEN_CHECK_ALL` (reading every record) gives.
   `tests/docckpt.c` does the same for documents: a docs open from a

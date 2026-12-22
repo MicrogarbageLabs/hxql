@@ -208,6 +208,7 @@ typedef struct hxq__cindex
     size_t tlen;
     hxq_path *path;
     hxq__dix *ix;     /* NULL until built */
+    int loaded;       /* ix came from a checkpoint's saved entries */
 } hxq__cindex;
 
 typedef struct hxq__collection
@@ -273,6 +274,9 @@ void hxq__docs_ix_unbuild(hxq_docs *d);
 void hxq__docs_ix_unbuild_one(hxq_docs *d, hxq__cindex *x);
 /* Build c's declared indexes that are not built. */
 hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c);
+/* c's i-th index (built) against one built from the documents now:
+ * HXQ_E_CORRUPT if they differ. */
+hxq_status hxq__docs_ix_check(hxq_docs *d, hxq__collection *c, uint32_t i);
 /* Read c's metadata value (at open). HXQ_E_CORRUPT if it is not one. */
 hxq_status hxq__docs_ix_meta(hxq_docs *d, hxq__collection *c, const uint8_t *v,
                              size_t n);

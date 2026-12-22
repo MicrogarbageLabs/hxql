@@ -147,7 +147,10 @@ one.
 * **Indexes can come back at open.** With `HXQ_OPEN_SAVE_INDEXES` (format
   7.0) a checkpoint saves the documents' built indexes, and a docs open
   from it loads them without reading the documents: the first query is
-  as fast as the rest.
+  as fast as the rest. So does a shared reader's refresh after the writer
+  compacted. `hxq_index_state` says which were loaded, `hxq_index_build`
+  builds them before a checkpoint, and `hxq_index_check` compares one with
+  a build from the documents.
 * **Namespaces keep keys apart.** `hxq_ns_open(db, "sessions", &ns)` gives
   a keyspace of its own, with the key-value API (`hxq_ns_put`, `_get`,
   `_delete`, `_count`, iteration in key order, `hxq_ns_drop`): one log,
@@ -310,12 +313,17 @@ hxql my.db doc-get people '#1'       # #N: a number id
 hxql my.db index-create people age
 hxql my.db find people 'age >= 30 order by age desc limit 10'
 hxql my.db collections               # names, counts, indexes
+hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0)
+hxql my.db checkpoint                # (builds them first, for it to save)
 hxql my.db export people > people.jsonl   # {"id": ..., "doc": {...}} lines
 hxql other.db import people < people.jsonl
 ```
 
 `check` then also reads every document, and builds every index and
-checks it against a scan. JSON cannot hold everything a document can:
+checks it against a scan; on a 7.0 database it opens it again from its
+checkpoint and compares each index loaded from there with a build from
+the documents. `info` and `collections` mark the indexes loaded from the
+checkpoint. JSON cannot hold everything a document can:
 byte strings come out of `export` as base64url text, and NaN and
 infinities as null.
 
