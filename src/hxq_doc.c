@@ -414,7 +414,9 @@ hxq_status hxq_docs_rollback(hxq_docs *docs)
  * array of collections, each [name, count, next number id, has metadata,
  * [index paths]].
  */
-static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n,
+/* The section: the collections cs[0..n), each with its built indexes'
+ * entries when `save` (7.0: a sixth element). */
+static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n, int save,
                                  const uint8_t **bytes, size_t *len)
 {
     hxq_buf *b = &d->sect;
@@ -423,7 +425,7 @@ static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n,
     hxq__cbor_put_head(b, 4, n);
     for (i = 0; i < n; i++) {
         const collection *c = &cs[i];
-        hxq__cbor_put_head(b, 4, 5);
+        hxq__cbor_put_head(b, 4, save ? 6 : 5);
         hxq__cbor_put_head(b, 3, c->len);
         hxq__buf_put(b, c->name, c->len);
         hxq__cbor_put_head(b, 0, c->count);
@@ -433,6 +435,17 @@ static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n,
         for (j = 0; j < c->nix; j++) {
             hxq__cbor_put_head(b, 3, c->ix[j].tlen);
             hxq__buf_put(b, c->ix[j].text, c->ix[j].tlen);
+        }
+        if (save) { /* each index's entries, or null: not built */
+            hxq__cbor_put_head(b, 4, c->nix);
+            for (j = 0; j < c->nix; j++) {
+                if (!c->ix[j].ix) {
+                    hxq__buf_byte(b, 0xF6);
+                    continue;
+                }
+                hxq__cbor_put_head(b, 2, (uint64_t)hxq__dix_count(c->ix[j].ix) * (HXQ_IKEY + 8));
+                hxq__docs_ix_save(c->ix[j].ix, b);
+            }
         }
     }
     if (b->nomem) {
@@ -449,14 +462,19 @@ static hxq_status section_make(void *ctx, const uint8_t **bytes, size_t *len)
     hxq_docs *d = (hxq_docs *)ctx;
     if (d->stale)
         return HXQ_E_INVALID; /* not the store's: no section */
-    return section_encode(d, d->c, d->n, bytes, len);
+    /* 7.0: the built indexes too, but not into a compaction's copy, whose
+     * records are elsewhere */
+    return section_encode(d, d->c, d->n,
+                          hxq__db_major(d->db) >= HXQ_FORMAT_SAVED_IX &&
+                              !hxq__db_section_is_copy(d->db),
+                          bytes, len);
 }
 
 /* A document snapshot's copy: its collections as they were. */
 static hxq_status dsnap_section(void *ctx, const uint8_t **bytes, size_t *len)
 {
     hxq_dsnap *ds = (hxq_dsnap *)ctx;
-    return section_encode(ds->d, ds->c, ds->n, bytes, len);
+    return section_encode(ds->d, ds->c, ds->n, 0, bytes, len); /* (none built) */
 }
 
 /* One CBOR head of the given major at p[*at..n), moving *at past it. */
@@ -513,7 +531,8 @@ static hxq_status section_load(hxq_docs *d, uint64_t off, uint32_t len)
         int made;
         collection *c;
         s = sec_head(p, len, &at, 4, &five);
-        if (s == HXQ_OK && five != 5)
+        if (s == HXQ_OK && five != 5 &&
+            !(five == 6 && hxq__db_major(d->db) >= HXQ_FORMAT_SAVED_IX))
             s = HXQ_E_CORRUPT;
         if (s == HXQ_OK)
             s = sec_text(p, len, &at, &name, &nlen);
@@ -570,6 +589,31 @@ static hxq_status section_load(hxq_docs *d, uint64_t off, uint32_t len)
             x->text[tlen] = 0;
             x->tlen = tlen;
             c->nix++;
+        }
+        if (s == HXQ_OK && five == 6) { /* the saved indexes (7.0) */
+            uint64_t m;
+            s = sec_head(p, len, &at, 4, &m);
+            if (s == HXQ_OK && m != c->nix)
+                s = HXQ_E_CORRUPT;
+            for (j = 0; s == HXQ_OK && j < m; j++) {
+                uint64_t blen;
+                hxq_status ls;
+                if (at < len && p[at] == 0xF6) { /* not built */
+                    at++;
+                    continue;
+                }
+                s = sec_head(p, len, &at, 2, &blen);
+                if (s == HXQ_OK && blen > len - at)
+                    s = HXQ_E_CORRUPT;
+                if (s != HXQ_OK)
+                    break;
+                /* entries that are not an index of records before the
+                 * checkpoint are never used: the index is built when wanted */
+                ls = hxq__docs_ix_load(d, &c->ix[j], p + at, (size_t)blen, off);
+                if (ls == HXQ_E_NOMEM)
+                    s = ls;
+                at += (size_t)blen;
+            }
         }
     }
     if (s == HXQ_OK && at != len)

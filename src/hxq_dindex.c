@@ -533,6 +533,55 @@ hxq_status hxq__docs_ix_move(hxq_docs *d, hxq__collection *c, uint64_t old_off,
     return HXQ_OK;
 }
 
+/* ---- saved in checkpoints (7.0) ---------------------------------------------------- */
+
+void hxq__docs_ix_save(const hxq__dix *x, hxq_buf *b)
+{
+    static const uint8_t first[HXQ_IKEY] = { 0 };
+    hxq__ixpos p = hxq__dix_lower(x, first);
+    uint8_t e[HXQ_IKEY + 8];
+    uint64_t off;
+    while (hxq__dix_at(x, p, e, &off)) {
+        hxq__put_u64(e + HXQ_IKEY, off);
+        hxq__buf_put(b, e, sizeof e);
+        hxq__dix_next(x, &p);
+    }
+}
+
+hxq_status hxq__docs_ix_load(hxq_docs *d, hxq__cindex *x, const uint8_t *e, size_t n,
+                             uint64_t limit)
+{
+    hxq__dix *ix;
+    size_t i;
+    if (n % (HXQ_IKEY + 8) != 0)
+        return HXQ_E_CORRUPT;
+    ix = dix_new(d->mem);
+    if (!ix)
+        return HXQ_E_NOMEM;
+    for (i = 0; i < n; i += HXQ_IKEY + 8) {
+        uint64_t off = hxq__get_u64(e + i + HXQ_IKEY);
+        hxq_status s;
+        /* in the index's order, each a record before the checkpoint */
+        int order = 1;
+        if (i) { /* after the one before: by key, then offset */
+            int c = memcmp(e + i - HXQ_IKEY - 8, e + i, HXQ_IKEY);
+            order = c < 0 || (c == 0 && hxq__get_u64(e + i - 8) < off);
+        }
+        if (off < HXQ_HEADER_SIZE || off >= limit || !order) {
+            dix_free(d->mem, ix);
+            return HXQ_E_CORRUPT;
+        }
+        s = dix_reserve(d->mem, ix);
+        if (s != HXQ_OK) {
+            dix_free(d->mem, ix);
+            return s;
+        }
+        dix_insert(ix, e + i, off);
+    }
+    x->ix = ix;
+    return HXQ_OK;
+}
+
 int hxq__path_eq(const hxq_path *a, const hxq_path *b)
 {
     uint32_t i;

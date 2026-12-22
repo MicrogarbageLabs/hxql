@@ -128,6 +128,7 @@ struct hxq_db
     uint8_t *purge_key;   /* max_key_len bytes, a purge's key (made when first wanted) */
     uint64_t gen;         /* one more at every append and cut: what the log holds moved */
     uint32_t nss;         /* namespace handles open: close is HXQ_E_BUSY */
+    int section_copy;     /* the section is being written for a compaction's copy */
 };
 
 /*
@@ -979,6 +980,8 @@ static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end,
  * records; else 4.1. */
 static uint16_t new_major(const hxq_db *db)
 {
+    if ((db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX)
+        return HXQ_FORMAT_SAVED_IX; /* (7.0 is 6.0 and more) */
     if (db->opt.clock || db->major >= HXQ_FORMAT_EXPIRY)
         return HXQ_FORMAT_EXPIRY;
     return db->opt.compress_min || db->major >= HXQ_FORMAT_COMPRESSED ? HXQ_FORMAT_COMPRESSED
@@ -3425,7 +3428,9 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
          * and plain ones from compress_min on are squeezed); compress_min:
          * 5.0, every value from it on compressed where that pays; else
          * 4.1, every value plain (readable by 4.x hxql again) */
-        c->major = db->opt.clock || db->major >= HXQ_FORMAT_EXPIRY ? HXQ_FORMAT_EXPIRY
+        c->major = (db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX
+                       ? HXQ_FORMAT_SAVED_IX
+                   : db->opt.clock || db->major >= HXQ_FORMAT_EXPIRY ? HXQ_FORMAT_EXPIRY
                    : db->opt.compress_min                         ? HXQ_FORMAT_COMPRESSED
                                                                   : HXQ_FORMAT_MAJOR;
         hxq__header_encode_epoch(hdr, c->major, db->epoch + 1); /* a new epoch */
@@ -3617,8 +3622,10 @@ static hxq_status cp_finish(hxq_db *db)
         uint64_t at = c->at;
         sink.dst = &c->dst;
         sink.at = &c->at;
+        db->section_copy = 1; /* (the section saves no index: offsets differ) */
         s = ckpt_write(db, c->nix, at, db->last_txn, dst_put, &sink, &cksize,
                        db->docs == 1 ? db->section : NULL, db->section_ctx);
+        db->section_copy = 0;
         if (s == HXQ_OK) {
             ck = at;
         } else if (s == HXQ_E_TOO_LARGE) { /* nothing written: opens scan */
@@ -4236,6 +4243,11 @@ hxq_status hxq__db_feeds(hxq_db *db, int delta)
         return HXQ_E_BUSY;
     db->feeds = (uint32_t)((int64_t)db->feeds + delta);
     return HXQ_OK;
+}
+
+int hxq__db_section_is_copy(const hxq_db *db)
+{
+    return db->section_copy;
 }
 
 uint16_t hxq__db_major(const hxq_db *db)

@@ -223,7 +223,11 @@ HXTEST(header_versions)
     reseal(b);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
 
-    hxq__put_u16(b + 8, 7); /* a newer major is refused */
+    hxq__put_u16(b + 8, 7); /* and 7 (saved indexes) */
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+
+    hxq__put_u16(b + 8, 8); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 

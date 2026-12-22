@@ -239,6 +239,429 @@ HXTEST(docs_open_from_a_checkpoint_is_a_full_read, .timeout_ms = 300000)
     HXCHECK(compared >= 100 && from_ckpt > compared / 2);
 }
 
+/* ---- saved indexes (7.0, milestone 43) ------------------------------------------------ */
+
+/* Every index loaded built in fast is the index built from the documents
+ * in full (which view() builds): the same entries. Returns how many. */
+static int same_indexes(hxq_docs *fast, hxq_docs *full)
+{
+    hxq_buf a, b;
+    uint32_t i, j;
+    int n = 0;
+    HXREQUIRE_EQ_UINT(fast->n, full->n);
+    hxq__buf_init(&a, fast->mem);
+    hxq__buf_init(&b, full->mem);
+    for (i = 0; i < fast->n; i++) {
+        HXREQUIRE_EQ_UINT(fast->c[i].nix, full->c[i].nix);
+        for (j = 0; j < fast->c[i].nix; j++) {
+            if (!fast->c[i].ix[j].ix || !full->c[i].ix[j].ix)
+                continue;
+            a.n = b.n = 0;
+            hxq__docs_ix_save(fast->c[i].ix[j].ix, &a);
+            hxq__docs_ix_save(full->c[i].ix[j].ix, &b);
+            HXREQUIRE(!a.nomem && !b.nomem);
+            HXREQUIRE_EQ_UINT(a.n, b.n);
+            HXREQUIRE(a.n == 0 || memcmp(a.p, b.p, a.n) == 0);
+            n++;
+        }
+    }
+    hxq__buf_free(&a);
+    hxq__buf_free(&b);
+    return n;
+}
+
+static int built_now(const hxq_docs *d)
+{
+    uint32_t i, j;
+    int n = 0;
+    for (i = 0; i < d->n; i++)
+        for (j = 0; j < d->c[i].nix; j++)
+            n += d->c[i].ix[j].ix != NULL;
+    return n;
+}
+
+/* As docs_open_from_a_checkpoint_is_a_full_read, with the writer saving
+ * its built indexes (7.0): a fast open loads them, applies what followed,
+ * and has exactly the indexes a build from the documents gives. */
+HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
+{
+    const char *p = test_path("docckpt8.db");
+    char fastv[1 << 15];
+    uint32_t seed;
+    int compared = 0, loaded = 0, same = 0;
+    for (seed = 1; seed <= 8; seed++) {
+        hxq_db *db = NULL;
+        hxq_docs *w = NULL;
+        hxq_stats st;
+        int i, in_txn = 0, syncs = 0;
+        uint32_t every = seed % 2 ? 1 : 4000;
+        remove(p);
+        rng = seed * 2246822519u;
+        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | HXQ_OPEN_SAVE_INDEXES, every, NULL,
+                                   &db, &w),
+                         HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+        HXCHECK_EQ_UINT(st.format_major, 7);
+        for (i = 0; i < 1200; i++) {
+            step(db, w, &in_txn, &syncs);
+            if (i % 20 == 7 && !in_txn)
+                view(w); /* (its queries build the indexes: checkpoints save them) */
+            if (i % 60 == 59 && !in_txn) {
+                hxq_db *fdb = NULL, *gdb = NULL;
+                hxq_docs *fd = NULL, *gd = NULL;
+                HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+                close_both(db, w);
+                {
+                    hxq_options o;
+                    hxq_options_init(&o);
+                    o.flags = HXQ_OPEN_READONLY;
+                    HXREQUIRE_EQ_INT(hxq_open(p, &o, &fdb), HXQ_OK);
+                    HXREQUIRE_EQ_INT(hxq_docs_open(fdb, &fd), HXQ_OK);
+                    loaded += built_now(fd); /* loaded, nothing built yet */
+                }
+                HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_READONLY | HXQ_OPEN_CHECK_ALL, 0,
+                                           NULL, &gdb, &gd),
+                                 HXQ_OK);
+                HXCHECK_EQ_INT(built_now(gd), 0);
+                strcpy(fastv, view(fd)); /* the queries, on the loaded indexes */
+                HXCHECK_EQ_STR(fastv, view(gd));
+                same += same_indexes(fd, gd);
+                ids_at_least(fd, gd);
+                compared++;
+                close_both(fdb, fd);
+                close_both(gdb, gd);
+                HXREQUIRE_EQ_INT(open_both(p, 0, every, NULL, &db, &w), HXQ_OK);
+                HXCHECK_EQ_STR(view(w), fastv);
+            }
+        }
+        if (in_txn)
+            HXREQUIRE_EQ_INT(hxq_docs_rollback(w), HXQ_OK);
+        close_both(db, w);
+    }
+    hxtests_note("%d opens compared; %d indexes loaded from checkpoints, %d of them checked "
+                 "entry by entry",
+                 compared, loaded, same);
+    HXCHECK(compared >= 100 && loaded > 100 && same >= loaded);
+}
+
+/* A checkpoint's saved index spares the open the documents: the bytes it
+ * reads (an open and an indexed query) are its checkpoint's and the two
+ * documents found, under half of what building the index reads. */
+typedef struct counted
+{
+    hxq_storage in;
+    uint64_t read_bytes;
+} counted;
+static int cn_read(void *ctx, uint64_t at, void *buf, size_t n)
+{
+    counted *c = (counted *)ctx;
+    c->read_bytes += n;
+    return c->in.read(c->in.ctx, at, buf, n);
+}
+static int cn_append(void *ctx, const void *buf, size_t n, uint64_t *off)
+{
+    counted *c = (counted *)ctx;
+    return c->in.append(c->in.ctx, buf, n, off);
+}
+static int cn_size(void *ctx, uint64_t *size)
+{
+    counted *c = (counted *)ctx;
+    return c->in.size(c->in.ctx, size);
+}
+static int cn_sync(void *ctx)
+{
+    counted *c = (counted *)ctx;
+    return c->in.sync(c->in.ctx);
+}
+static int cn_truncate(void *ctx, uint64_t size)
+{
+    counted *c = (counted *)ctx;
+    return c->in.truncate(c->in.ctx, size);
+}
+static void cn_close(void *ctx)
+{
+    counted *c = (counted *)ctx;
+    c->in.close(c->in.ctx);
+}
+
+/* A database of 2000 documents (an index on n built and checkpointed, or
+ * not), opened again through a counter: the bytes an open and a query on
+ * n read. */
+static uint64_t open_and_query(uint32_t flags, uint64_t *size)
+{
+    static uint8_t img[1 << 20];
+    hxq_storage ram, copy, wrapped;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    counted cn;
+    uint64_t off = 0;
+    char out[1 << 12];
+    size_t at = 0;
+    int i;
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &ram;
+    o.flags = flags;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    for (i = 0; i < 2000; i++) {
+        char id[16], j[96];
+        sprintf(id, "doc%05d", i);
+        sprintf(j, "{\"n\":%d,\"text\":\"a body of some length, as documents have\"}", i);
+        HXREQUIRE_EQ_INT(put(d, "c", id, j), HXQ_OK);
+    }
+    run(d, "c", "n = 7", out, &at, sizeof out); /* builds the index */
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(ram.size(ram.ctx, size), 0);
+    HXREQUIRE(*size <= sizeof img);
+    HXREQUIRE_EQ_INT(ram.read(ram.ctx, 0, img, (size_t)*size), 0);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &copy), HXQ_OK);
+    HXREQUIRE_EQ_INT(copy.append(copy.ctx, img, (size_t)*size, &off), 0);
+    cn.in = copy;
+    cn.read_bytes = 0;
+    wrapped.read = cn_read;
+    wrapped.append = cn_append;
+    wrapped.size = cn_size;
+    wrapped.sync = cn_sync;
+    wrapped.truncate = cn_truncate;
+    wrapped.close = cn_close;
+    wrapped.ctx = &cn;
+    o.storage = &wrapped;
+    o.flags = HXQ_OPEN_READONLY;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    at = 0;
+    run(d, "c", "n in [7, 1999]", out, &at, sizeof out); /* (on the index) */
+    HXCHECK_EQ_STR(out, "doc00007,doc01999,");
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    return cn.read_bytes;
+}
+
+HXTEST(a_saved_index_spares_the_documents)
+{
+    uint64_t size_saved = 0, size_plain = 0;
+    uint64_t saved = open_and_query(HXQ_OPEN_SAVE_INDEXES, &size_saved);
+    uint64_t plain = open_and_query(0, &size_plain);
+    hxtests_note("saved: %llu of %llu bytes read; built at the query: %llu of %llu",
+                 (unsigned long long)saved, (unsigned long long)size_saved,
+                 (unsigned long long)plain, (unsigned long long)size_plain);
+    HXCHECK(plain > size_plain); /* (the build reads every document) */
+    HXCHECK(saved * 2 < plain);      /* the checkpoint, and two documents */
+}
+
+/* The section's second form, pinned (docs/FORMAT.md shows it): one
+ * collection "c" of two documents, its index on n built and saved. */
+HXTEST(saved_section_golden)
+{
+    static const uint8_t want[] = {
+        0x81, 0x86, 0x61, 0x63, 0x02, 0x01, 0xF5, 0x81, 0x61, 0x6E, /* [["c", 2, 1, true, ["n"], */
+        0x81, 0x58, 0x30,                                           /* [h'(48 bytes)'] */
+        0x03, 0xBF, 0xF0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,    /* n = 1.0 */
+        0x60, 0, 0, 0, 0, 0, 0, 0,                                  /* at 96: "b" */
+        0x03, 0xC0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,    /* n = 2.0 */
+        0x43, 0, 0, 0, 0, 0, 0, 0,                                  /* at 67: "a" */
+    };
+    static uint8_t img[4096];
+    hxq_storage ram, copy;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    uint64_t size = 0, off = 0, so = 0;
+    uint32_t sl = 0;
+    char out[64];
+    size_t at = 0;
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &ram;
+    o.flags = HXQ_OPEN_SAVE_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(d, "c", "a", "{\"n\":2}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(d, "c", "b", "{\"n\":1}"), HXQ_OK);
+    run(d, "c", "n = 1", out, &at, sizeof out);
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(ram.size(ram.ctx, &size), 0);
+    HXREQUIRE(size <= sizeof img);
+    HXREQUIRE_EQ_INT(ram.read(ram.ctx, 0, img, (size_t)size), 0);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &copy), HXQ_OK);
+    HXREQUIRE_EQ_INT(copy.append(copy.ctx, img, (size_t)size, &off), 0);
+    o.storage = &copy;
+    o.flags = HXQ_OPEN_READONLY;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq__db_section(db, &so, &sl), 1);
+    HXCHECK_EQ_UINT(sl, sizeof want);
+    HXCHECK_EQ_MEM(img + so, want, sizeof want);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+/* An older database: opened with the flag, it stays as it is (and saves
+ * no index) until a compaction converts it to 7.0; then its checkpoints
+ * save, and a docs open loads. A compaction's own checkpoint saves none
+ * (its copy's offsets are not the log's). */
+HXTEST(a_compaction_converts)
+{
+    const char *p = test_path("docckpt10.db");
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    hxq_stats st;
+    char out[256];
+    size_t at = 0;
+    int i;
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, 0, NULL, &db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    for (i = 0; i < 20; i++) {
+        char id[16], j[32];
+        sprintf(id, "d%02d", i);
+        sprintf(j, "{\"n\":%d}", i);
+        HXREQUIRE_EQ_INT(put(d, "c", id, j), HXQ_OK);
+    }
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SAVE_INDEXES, 0, NULL, &db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.format_major, 4);
+    run(d, "c", "n = 3", out, &at, sizeof out); /* built */
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_READONLY, 0, NULL, &db, &d), HXQ_OK);
+    HXCHECK_EQ_INT(built_now(d), 0); /* 4.1: not saved */
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SAVE_INDEXES, 0, NULL, &db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.format_major, 7);
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_READONLY, 0, NULL, &db, &d), HXQ_OK);
+    HXCHECK_EQ_INT(built_now(d), 0); /* the compaction's checkpoint: none saved */
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(p, 0, 0, NULL, &db, &d), HXQ_OK); /* (no flag: 7.0 saves) */
+    at = 0;
+    run(d, "c", "n = 3", out, &at, sizeof out);
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_READONLY, 0, NULL, &db, &d), HXQ_OK);
+    HXCHECK_EQ_INT(built_now(d), 1);
+    at = 0;
+    run(d, "c", "n >= 18 order by n", out, &at, sizeof out);
+    HXCHECK_EQ_STR(out, "d18,d19,");
+    close_both(db, d);
+}
+
+/* Saved entries that are not an index of records before the checkpoint
+ * are never used: out of order, outside the log, a torn entry. */
+HXTEST(bad_saved_entries_are_refused)
+{
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    hxq_options o;
+    hxq__cindex x;
+    uint8_t e[3 * 24];
+    int i;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    memset(e, 0, sizeof e);
+    for (i = 0; i < 3; i++) { /* keys 1, 2, 3; offsets 100, 200, 300 */
+        e[i * 24] = (uint8_t)(i + 1);
+        hxq__put_u64(e + i * 24 + 16, 100u * (uint32_t)(i + 1));
+    }
+    memset(&x, 0, sizeof x);
+    HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e, 1000), HXQ_OK);
+    HXCHECK(x.ix != NULL && hxq__dix_count(x.ix) == 3);
+    hxq__docs_ix_unbuild_one(d, &x);
+    HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e - 1, 1000), HXQ_E_CORRUPT); /* torn */
+    HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e, 300), HXQ_E_CORRUPT); /* past it */
+    hxq__put_u64(e + 16, 20); /* inside the header */
+    HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e, 1000), HXQ_E_CORRUPT);
+    hxq__put_u64(e + 16, 100);
+    e[24] = 1; /* the second's key the first's: then its offset must be larger */
+    hxq__put_u64(e + 24 + 16, 100);
+    HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e, 1000), HXQ_E_CORRUPT); /* equal */
+    hxq__put_u64(e + 24 + 16, 50);
+    HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e, 1000), HXQ_E_CORRUPT); /* before */
+    hxq__put_u64(e + 24 + 16, 150);
+    HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e, 1000), HXQ_OK); /* after: fine */
+    hxq__docs_ix_unbuild_one(d, &x);
+    e[24] = 0; /* a key before the first's */
+    HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e, 1000), HXQ_E_CORRUPT);
+    HXCHECK(x.ix == NULL);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+/* Every allocation failing at a docs open that loads saved indexes:
+ * HXQ_E_NOMEM, nothing left behind; and once it opens, the indexes are
+ * what a build gives. */
+HXTEST(saved_index_open_allocation_failures, .timeout_ms = 120000)
+{
+    const char *p = test_path("docckpt9.db");
+    int once;
+    char want[1 << 15];
+    {
+        hxq_db *db = NULL;
+        hxq_docs *w = NULL;
+        int i, in_txn = 0, syncs = 0;
+        remove(p);
+        rng = 77;
+        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | HXQ_OPEN_SAVE_INDEXES, 0, NULL, &db, &w),
+                         HXQ_OK);
+        for (i = 0; i < 300; i++)
+            step(db, w, &in_txn, &syncs);
+        if (in_txn)
+            HXREQUIRE_EQ_INT(hxq_docs_commit(w), HXQ_OK);
+        strcpy(want, view(w)); /* (builds them) */
+        HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+        close_both(db, w);
+    }
+    for (once = 0; once <= 1; once++) {
+        long k;
+        int nomems = 0;
+        for (k = 0;; k++) {
+            counting c;
+            hxq_allocator a = counting_allocator(&c, -1);
+            hxq_options o;
+            hxq_db *db = NULL;
+            hxq_docs *d = NULL;
+            hxq_status s;
+            memset(&c, 0, sizeof c);
+            c.fail_after = -1;
+            hxq_options_init(&o);
+            o.flags = HXQ_OPEN_READONLY;
+            o.alloc = &a;
+            HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+            c.calls = 0;
+            c.fail_after = k;
+            c.fail_once = once;
+            s = hxq_docs_open(db, &d);
+            c.paused = 1;
+            if (s == HXQ_E_NOMEM) {
+                nomems++;
+                HXREQUIRE(d == NULL);
+            } else {
+                HXREQUIRE_EQ_INT(s, HXQ_OK);
+                HXCHECK(built_now(d) > 0);
+                HXCHECK_EQ_STR(view(d), want);
+                HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+            }
+            HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+            HXREQUIRE_EQ_INT(c.live, 0);
+            if (c.failures == 0)
+                break;
+        }
+        hxtests_note("%s: %ld allocation points, %d failures met", once ? "once" : "from each",
+                     k, nomems);
+        HXCHECK(k > 5 && nomems > 5);
+    }
+}
+
 /* A section from one docs handle only: with two attached, none (they
  * could disagree), and a docs open then reads everything. */
 HXTEST(a_section_only_from_one_docs_handle)

@@ -86,7 +86,7 @@ HXTEST(options_flags)
     o.storage = &st;
     HXCHECK_EQ_INT(hxq_options_resolve(&o, &r), HXQ_E_INVALID);
     o.storage = NULL;
-    o.flags = 0x100u; /* unknown */
+    o.flags = 0x200u; /* unknown */
     HXCHECK_EQ_INT(hxq_options_resolve(&o, &r), HXQ_E_INVALID);
 }
 

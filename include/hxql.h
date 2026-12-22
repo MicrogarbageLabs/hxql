@@ -56,6 +56,10 @@ typedef enum hxq_status
                                    lock, sees the last sync (hxq_refresh) */
 #define HXQ_OPEN_CHECK_ALL 0x40u /* read and check every record at open, not
                                     only those after the last checkpoint */
+#define HXQ_OPEN_SAVE_INDEXES 0x100u /* checkpoints save the documents' built
+                                     indexes, which a docs open then loads
+                                     (format 7.0: a new database is created
+                                     so, and a compaction converts one) */
 #define HXQ_OPEN_ORDERED  0x80u /* build the ordered index (for range and
                                    prefix iteration) at open, not when
                                    first wanted */

@@ -54,7 +54,8 @@ uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 #define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 6 are read */
 #define HXQ_FORMAT_COMPRESSED 5 /* 5.0: a database that compresses values */
 #define HXQ_FORMAT_EXPIRY 6     /* 6.0: a database with a clock: keys may expire */
-#define HXQ_FORMAT_MAJOR_MAX 6
+#define HXQ_FORMAT_SAVED_IX 7   /* 7.0: checkpoints may save documents' indexes */
+#define HXQ_FORMAT_MAJOR_MAX 7
 #define HXQ_REC_COMPRESSED 0x01 /* record flags (5.0): a PUT's value is compressed:
                                    u32 its length, then the stream (hxq_lz.c) */
 #define HXQ_REC_EXPIRES 0x02    /* (6.0): a PUT's stored value starts with its
@@ -503,6 +504,9 @@ hxq_status hxq__db_feed_view(hxq_db *db, uint64_t *epoch, uint64_t *synced);
  * compaction and a refresh onto a compacted file are HXQ_E_BUSY. */
 hxq_status hxq__db_feeds(hxq_db *db, int delta);
 uint16_t hxq__db_major(const hxq_db *db);
+/* Is the store's section being written into a compaction's copy (whose
+ * record offsets are not this log's)? */
+int hxq__db_section_is_copy(const hxq_db *db);
 
 /* A PUT record's value: its length as put (a compressed one's stored
  * prefix), and the value itself into buf (that many bytes), its record's

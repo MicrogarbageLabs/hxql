@@ -740,9 +740,20 @@ static void doc_trial(uint32_t seed)
     if (rnd() % 2)
         o.checkpoint_bytes = 1; /* a checkpoint, with the collections, at
                                    nearly every sync */
+    if (seed % 2)
+        o.flags = HXQ_OPEN_SAVE_INDEXES; /* (7.0: checkpoints save "n" too) */
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    if (seed % 2) { /* built now, so that it is kept up to date and saved */
+        hxq_query *q = NULL;
+        hxq_cursor *qc = NULL;
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_order(q, "n", 0), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "c", q, &qc), HXQ_OK);
+        hxq_cursor_close(qc);
+        HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
     HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
     dallowed[0] = 1;
     steps = 1 + (int)(rnd() % 40);

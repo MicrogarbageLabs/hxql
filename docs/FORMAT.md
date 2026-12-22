@@ -1,4 +1,4 @@
-# hxql on-disk format, version 6.0
+# hxql on-disk format, version 7.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -19,9 +19,13 @@ feed can be told from a position in another log. Version 5.0 adds
 (hence a major), marks a PUT whose value is stored compressed (Compressed
 values, below). Version 6.0 adds **expiring keys**: another record flag,
 which every reader before 6.0 refuses, marks a PUT whose stored value
-starts with the time it expires (Expiring keys, below). Everything else is
-unchanged. hxql writes new databases as 4.1, as 5.0 when it is asked to
-compress values, or as 6.0 when it is given a clock; it still reads and
+starts with the time it expires (Expiring keys, below). Version 7.0 lets a
+checkpoint's documents section carry the **documents' built indexes**, in
+a form of the section every reader before 7.0 refuses (In checkpoints,
+under Documents, below). Everything else is unchanged. hxql writes new
+databases as 4.1, as 5.0 when it is asked to compress values, as 6.0 when
+it is given a clock, or as 7.0 when it is asked to save indexes; it still
+reads and
 writes 1.0, 2.0 and 3.0 files as what they are (1.0 without markers, only
 3.0 with transactions, none of them with checkpoints or epochs; only 5.0
 and 6.0 with compressed values, and only 6.0 with expiring keys). Where
@@ -60,8 +64,8 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire (1, 2 or 3 for an older file) |
-| 10 | 2 | format minor | 1 for 4.1; 0 for 5.0, 6.0 and any older file |
+| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes (1, 2 or 3 for an older file) |
+| 10 | 2 | format minor | 1 for 4.1; 0 for 5.0, 6.0, 7.0 and any older file |
 | 12 | 4 | flags | 0 |
 | 16 | 8 | epoch (4.1 and later) | 0 for a new database; reserved, 0, before 4.1 |
 | 24 | 4 | reserved | 0 |
@@ -71,14 +75,14 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1 to 6, the format is unknown:
+3. If the major is anything other than 1 to 7, the format is unknown:
    refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
    newer major this way: a 2.0 reader would otherwise apply the writes of
    transactions that never committed.
 4. Accept any minor, and ignore the flags and the reserved bytes. A later
    minor version may only add things that an x.0 reader of the same major
    can safely skip. Anything else needs a new major.
-5. 4.1, 5.0 and 6.0: the epoch is bytes 16..23 (u64); a 4.0 file has epoch 0. A
+5. 4.1 and later: the epoch is bytes 16..23 (u64); a 4.0 file has epoch 0. A
    writer that rewrites the log (a compaction) gives the copy's header the
    epoch one higher. A 4.0 writer compacts to epoch 0 again: a position
    taken in a 4.1 log must not be used after a 4.0 writer compacted it.
@@ -92,7 +96,7 @@ for writing.
 | offset | size | field |
 |---:|---:|---|
 | 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0 and later), `5` CHECKPOINT (4.0) |
-| 1 | 1 | record flags: 0; on a PUT, bit 0 (1) in 5.0 and 6.0: its value is compressed; bit 1 (2) in 6.0: it expires |
+| 1 | 1 | record flags: 0; on a PUT, bit 0 (1) from 5.0: its value is compressed; bit 1 (2) from 6.0: it expires |
 | 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC, a COMMIT or a CHECKPOINT) |
 | 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; at least 44 for a CHECKPOINT) |
 | 8 | 8 | transaction id: 0 for a single write; from 3.0, nonzero puts a PUT or DELETE in that transaction (1.0 and 2.0 readers ignore the field, and their writers write 0) |
@@ -111,7 +115,7 @@ anything after it. Any one of them failing means the stream is corrupt:
   later, or 5 in a 4.0 file. Ops 6 and above are reserved; adding one needs
   a new major version.
 * record flags are not 0, except on a PUT: in 5.0, flags 1 with `vlen` of
-  at least 4; in 6.0, flags 1, 2 or 3, with `vlen` of at least 4, 8 or 12
+  at least 4; from 6.0, flags 1, 2 or 3, with `vlen` of at least 4, 8 or 12
   (the prefixes the flags say the value starts with)
 * a PUT or DELETE with `klen` 0
 * a SYNC with `klen` other than 0, `vlen` other than 16 (24 in 4.0), or a
@@ -543,7 +547,34 @@ id moves the next number id past it. A DELETE of one that was there takes
 one away. A PUT of a metadata key declares its indexes anew, and a DELETE
 removes them. A collection with no documents and no metadata key is gone.
 Whether a key was there before a record is what the key index said just
-before it was applied. hxql writes a section only while one documents
+before it was applied.
+
+**Saved indexes (7.0).** In a 7.0 stream, an entry may have a sixth
+element: an array with one item per declared index, in the order of the
+fifth: `null` for an index not built when the checkpoint was written, or
+a byte string of its entries, 24 bytes each: the value's 16-byte key (as
+the documents layer orders values: a class byte, then the value), then the
+document's record offset (u64), in order of key, then offset. Every offset
+is a document of the collection, before the checkpoint, whose value at the
+path has that key. A reader that starts from the checkpoint may build the
+index from them, reading no document, and then apply the records after
+the checkpoint as for the rest. A reader before 7.0 refuses a sixth
+element. hxql saves the indexes built in the checkpoints of the stream
+itself, never in a copy's (a compaction's), whose offsets differ.
+
+For example, the section of one collection `c` of two documents, `a`
+`{"n": 2}` at offset 67 and `b` `{"n": 1}` at offset 96, its index on `n`
+saved:
+
+```
+81 86 61 63 02 01 F5 81 61 6E       [["c", 2, 1, true, ["n"],
+81 58 30                             [h'... (48 bytes)'
+03 BF F0 00 00 00 00 00 00 00 00 00 00 00 00 00   key: the number 1.0
+60 00 00 00 00 00 00 00                            at 96 ("b")
+03 C0 00 00 00 00 00 00 00 00 00 00 00 00 00 00   key: the number 2.0
+43 00 00 00 00 00 00 00                            at 67 ("a")
+                                     ]]]
+``` hxql writes a section only while one documents
 handle is attached to the writer, which is then what that handle knows;
 and in the checkpoint of a document snapshot's copy, where it is the
 collections as the snapshot had them.

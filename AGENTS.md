@@ -70,7 +70,9 @@ its milestones in order, one commit each.
   must give exactly what `HXQ_OPEN_CHECK_ALL` (reading every record) gives.
   `tests/docckpt.c` does the same for documents: a docs open from a
   checkpoint's collections, and a refresh that follows the notes, must
-  give what learning everything again gives.
+  give what learning everything again gives. With saved indexes (format
+  7.0) the indexes loaded must be, entry for entry, those a build from the
+  documents gives.
 - `tests/ordered.c` covers ordered iteration (ranges, prefixes, seeks)
   against a sorted model, through reopens, compactions, transactions,
   shared readers, reads that fail inside the tree, and every allocation

@@ -6,7 +6,8 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** sixteen phases are done.
+**Status:** sixteen phases are done, and the seventeenth (indexes in
+checkpoints) has begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -143,6 +144,10 @@ one.
   40 to 80 bytes a key (`ordered_bytes` in the stats), and reads the rest
   of a key back only when two keys share those 16 bytes.
   `HXQ_OPEN_ORDERED` builds it at open. It is never written to the file.
+* **Indexes can come back at open.** With `HXQ_OPEN_SAVE_INDEXES` (format
+  7.0) a checkpoint saves the documents' built indexes, and a docs open
+  from it loads them without reading the documents: the first query is
+  as fast as the rest.
 * **Namespaces keep keys apart.** `hxq_ns_open(db, "sessions", &ns)` gives
   a keyspace of its own, with the key-value API (`hxq_ns_put`, `_get`,
   `_delete`, `_count`, iteration in key order, `hxq_ns_drop`): one log,

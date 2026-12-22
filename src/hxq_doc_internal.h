@@ -300,6 +300,15 @@ void hxq__docs_ix_apply(hxq_docs *d, hxq__collection *c, const uint8_t *key,
 hxq_status hxq__docs_ix_move(hxq_docs *d, hxq__collection *c, uint64_t old_off,
                              uint64_t new_off);
 
+/* Saved in a checkpoint's section (7.0): an index's entries appended to
+ * b, each its 16-byte key then its record offset (u64 LE), in order; and
+ * an index built again from n bytes of them into x (unbuilt before).
+ * HXQ_E_CORRUPT (nothing built) for entries out of order, or offsets
+ * outside [the header, limit). */
+void hxq__docs_ix_save(const hxq__dix *x, hxq_buf *b);
+hxq_status hxq__docs_ix_load(hxq_docs *d, hxq__cindex *x, const uint8_t *e, size_t n,
+                             uint64_t limit);
+
 /* For tests: the cursor's plan. The index's path (NULL: no index), *mode
  * (0 stream, 1 sorted, 2 grouped by the index), *ranges of keys. */
 const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges);

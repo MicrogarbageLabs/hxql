@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1477,3 +1477,52 @@ Iterators are the existing `hxq_iter` (`hxq_iter_next`, `_value`, `_seek`, `_clo
     Mutation checks: all 10 planted bugs caught, one only after a test was added for it (the tool leaving out a namespace's keys that start with `00`).
 
 Not in this phase: a feed or a replica of one namespace alone, per-namespace limits or options, and namespaces inside the documents layer (collections are its own).
+
+## 23. Phase 17: indexes in checkpoints
+
+Decided (2026-12-22): Phase 17 is **secondary indexes saved in checkpoints**. A documents open that starts from a checkpoint (Phase 6) already learns its collections without reading every key; its declared indexes are still built when a query first wants them, by reading and parsing every document of the collection. Saved with the collections, a built index comes back at open from the checkpoint, and only the documents written after it are read. On a device with thousands of documents that is the difference between a fast first query and a slow one. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### Why a format step
+
+* **The documents section cannot grow as it is.** A reader parses the section to its exact end, and anything it does not know makes the docs open fail as corrupt. An older hxql would then refuse the documents of a database a newer one checkpointed. A minor version may only add what older readers can skip, so this is a major: **7.0**, made as 5.0 and 6.0 were.
+  * **Only when asked** *(default)*: `HXQ_OPEN_SAVE_INDEXES` creates a new database as 7.0, and a compaction with it converts an older one.
+  * A 7.0 database is 6.0's layout with the section's second form allowed. Without the flag, a 7.0 database is still written as it is: its checkpoints keep saving indexes.
+  * hxql reads 1.0 to 7.0.
+* **The section's second form** (7.0): each collection's entry may have a sixth element, an array with one item per declared index, in the order of the declarations: `null` for an index not built, or a byte string of its entries. Each entry is 24 bytes: the 16-byte value key, then the document's record offset (u64, little-endian), in the index's order. A reader of 7.0 accepts entries of 5 elements or 6.
+
+### Saving and loading
+
+* **A checkpoint of the store saves the indexes built then** (the docs handle's, when one is attached, as the section is now). Their offsets are records of that log.
+* **A compaction's copy, and a snapshot's copy, save none** (`null`): the copy's offsets are not the old log's. A compaction unbuilds the indexes anyway, and the next checkpoint after them saves them again once built *(default)*.
+  * Mapping offsets through the copy would save the rebuild; it is not in this phase.
+* **A docs open from a checkpoint** builds each saved index from its entries, reading no document. It then applies the records after the checkpoint (the store's notes) as it already does for collections, and a refresh does for indexes: each document written or deleted since moves its entries.
+  * An entry that is not a document of its collection where it says makes the open learn everything again, never use it.
+* **Cost**: 24 bytes per entry per built index in every checkpoint, which the checkpoint's size rule (twice the last one) already paces. `hxq_stats` is unchanged; `hxq_docs` gains nothing public but the flag's effect.
+
+### Milestones (each a separate commit)
+
+43. **Saved indexes**: format 7.0 (`HXQ_OPEN_SAVE_INDEXES`, conversion by compaction), the section's second form (FORMAT.md, pinned bytes in `tests/format.c`), saving at store checkpoints, nothing saved by copies, loading at docs open with the notes applied after. Tests (`tests/docckpt.c`):
+    * a docs open from a checkpoint with saved indexes gives exactly what learning everything gives: collections, counts, declarations, and every random query's results with the loaded indexes, through writes, deletes, index drops and declarations, transactions and compactions after the checkpoint;
+    * the open reads no document a saved index covers: the bytes read, counted, stay under the documents' size;
+    * damage: an entry that points elsewhere makes the open learn everything again (and say so in the result: none of its indexes from the section);
+    * `tests/crash.c` with saved indexes, and every allocation failing at open.
+
+    Done. Saving and loading are in `src/hxq_doc.c` (the section) and `src/hxq_dindex.c` (the entries). Changes and findings:
+    * **Entries the open does not trust are not used, and the open goes on** (the plan had it learn everything again): saved entries out of order, torn, or with an offset outside [the header, the checkpoint) leave that index unbuilt, to be built when a query wants it. The section is under the checkpoint record's CRC, so only a writer's bug could make one; the checks are structural, and an entry that passes them but is wrong would show as `HXQ_E_CORRUPT` when a query reads it, as any disagreement of an index and the store does.
+    * **A compaction's checkpoint saves no index**: the store marks the section it asks for as a copy's (`hxq__db_section_is_copy`), and the docs layer writes `null` for each index. The next checkpoint of the new log saves them once built again.
+    * **The records after the checkpoint move the loaded entries** through the same path a shared reader's refresh uses (each document's old and new value keys), so nothing new was needed there.
+    * **The open reads the section twice** (the store reads the checkpoint, the docs layer its section): 24 bytes an entry, twice. Reading it once is left for later.
+
+    Tests:
+    * `tests/docckpt.c` (now 14): eight runs of 1,200 random steps (documents, index declarations and drops, collections, transactions, compactions) with the writer's queries building indexes, a fast open every 60 steps compared with a full read (views, ids) and every loaded index compared entry by entry with one built from the documents (186 loaded); the bytes read by an open and an indexed query, against building the index (145 KB to 372 KB); bad entries refused; the section's second form pinned; a conversion by compaction (and nothing saved by its own checkpoint); every allocation failing at an open that loads.
+    * `tests/crash.c`: half of the documents' power-cut runs save their index, and the index order is checked after each cut.
+    * `tests/format.c` and `tests/kv.c`: 7 reads, 8 is the newer major refused.
+
+    Mutation checks: 13 of 14 planted bugs caught. The one that survives is the check that a collection's saved indexes are as many as its declarations: no writer of hxql makes a section where they differ, and the section is under its checkpoint's CRC; it stays, as a guard against a foreign writer.
+    * Two older tests used flag `0x100` as the unknown one; they use `0x200` now.
+44. **Saved indexes through the rest**:
+    * a shared reader's refresh that finds a newer checkpoint after the writer compacted (it learns everything again) loads the saved indexes too;
+    * the tool: `--save-indexes`, `info` saying which indexes were loaded from the checkpoint, and `check` comparing each saved index with one built from the documents;
+    * `tests/docshared.c` and `tests/tool.c`.
+
+Not in this phase: mapping offsets through a compaction, saving indexes in a snapshot's copy, and saving the ordered index of keys (Phase 9's, which is built from the key index without reading values).
