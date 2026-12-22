@@ -1011,6 +1011,24 @@ static int cmd_backup(cli *c, const char *file)
         return 1;
     }
     s = hxq_sync(c->db);
+#ifdef HXQ_ENABLE_DOCS
+    if (c->docs) { /* the copy's checkpoint carries the collections */
+        hxq_dsnap *ds = NULL;
+        if (s == HXQ_OK)
+            s = hxq_docs_snapshot(c->docs, &ds);
+        if (s == HXQ_OK)
+            s = hxq_dsnap_copy_to(ds, &dst);
+        if (s == HXQ_OK)
+            s = hxq_snap_pos(hxq_dsnap_kv(ds), &p);
+        hxq_dsnap_close(ds);
+        dst.close(dst.ctx);
+        if (s != HXQ_OK)
+            return fail(c, "backup", s);
+        fprintf(c->out, "backed up to %s at %llu:%llu\n", file, (unsigned long long)p.epoch,
+                (unsigned long long)p.off);
+        return 0;
+    }
+#endif
     if (s == HXQ_OK)
         s = hxq_snapshot(c->db, &sn);
     if (s == HXQ_OK)
@@ -1752,7 +1770,7 @@ static const command commands[] = {
     { "put", 2, 2, 2, 0 },         { "delete", 1, 1, 1, 0 },    { "keys", 0, 1, 0, 0 },
     { "range", 2, 2, 0, 0 },
     { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 1, 1, 1 },
-    { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 0 },
+    { "checkpoint", 0, 0, 1, 1 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
     { "feed", 0, 1, 0, 0 },        { "apply", 0, 0, 2, 0 },     { "replica-pos", 0, 0, 0, 0 },
 #ifdef HXQ_ENABLE_DOCS
     { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },

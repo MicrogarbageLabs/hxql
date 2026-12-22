@@ -109,6 +109,7 @@ struct hxq_cursor
     hxq_iter *it;        /* SRC_SCAN: the iteration (closed once sorted) */
     hxq__dix *ix;        /* SRC_INDEX: the index, its ranges, where it is */
     const char *ixtext;
+    int ixused;          /* a snapshot's cursor took its candidates from an index */
     struct irange *r;
     uint32_t nr, cr;
     int rev;             /* walking the ranges backwards (order by desc) */
@@ -991,10 +992,19 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
     const void *kp;
     uint32_t kl, vl;
     hxq_status s;
-    if (c->src == SRC_INDEX) {
+    while (c->src == SRC_INDEX) {
         uint64_t off;
-        if (!ix_peek(c, &off))
-            return HXQ_NOT_FOUND;
+        if (!ix_peek(c, &off)) {
+            if (!c->ds)
+                return HXQ_NOT_FOUND;
+            /* a snapshot's: the index gave the documents unchanged since;
+             * now those changed since, as the snapshot had them */
+            s = hxq__dsnap_changed_iter(c->ds, c->name, c->nlen, &c->it);
+            if (s != HXQ_OK)
+                return s;
+            c->src = SRC_SCAN;
+            break;
+        }
         c->val.n = 0;
         s = hxq__db_read_at(c->d->db, off, c->key, &kl, c->val.p, (uint32_t)c->val.cap, &vl);
         if (s == HXQ_E_TOO_LARGE) {
@@ -1015,6 +1025,8 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
         } else {
             hxq__dix_next(c->ix, &c->at.p);
         }
+        if (c->ds && hxq__snap_changed(c->ds->kv, c->key, kl))
+            continue; /* not the snapshot's: its own comes from the changed */
         *id = c->key + 3 + c->nlen;
         *idlen = kl - 3 - c->nlen;
         return HXQ_OK;
@@ -1195,7 +1207,15 @@ static hxq_status next_group(hxq_cursor *c)
     return HXQ_OK;
 }
 
-/* Index-path conditions among the top-level ands: choose a plan. */
+/* May the plan use col's i-th index? A snapshot's cursor takes only one
+ * built already (col is then the collection as it is now). */
+static int usable(const hxq_cursor *c, const hxq__collection *col, uint32_t i)
+{
+    return !c->ds || col->ix[i].ix != NULL;
+}
+
+/* Index-path conditions among the top-level ands: choose a plan. col: the
+ * collection whose indexes may be used (none: NULL). */
 static hxq_status plan(hxq_cursor *c, hxq__collection *col)
 {
     const hxq_query *q = c->q;
@@ -1206,8 +1226,8 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
 
     c->src = SRC_SCAN;
     c->mode = q && q->nord ? M_SORTED : M_STREAM;
-    if (!q || col->nix == 0 || c->ds)
-        return HXQ_OK; /* (a snapshot's collections have no built indexes) */
+    if (!q || !col || col->nix == 0)
+        return HXQ_OK;
 
     /* 1: = or in on an indexed path; 2: order by an indexed path;
      * 3: a range on an indexed path */
@@ -1224,7 +1244,7 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
                 if (!(k == 0 ? eqin : range))
                     continue;
                 for (i = 0; i < col->nix; i++)
-                    if (hxq__path_eq(q->path[leaf->path], col->ix[i].path))
+                    if (usable(c, col, i) && hxq__path_eq(q->path[leaf->path], col->ix[i].path))
                         break;
                 if (i < col->nix && !pick) {
                     pick = leaf;
@@ -1239,7 +1259,7 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
             break;
         if (k == 0 && q->nord) { /* before ranges: an order the index gives */
             for (i = 0; i < col->nix; i++)
-                if (hxq__path_eq(q->path[q->ord[0].path], col->ix[i].path))
+                if (usable(c, col, i) && hxq__path_eq(q->path[q->ord[0].path], col->ix[i].path))
                     break;
             if (i < col->nix) {
                 ix = i;
@@ -1250,7 +1270,7 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
     }
     if (!pick && !by_order && q->nord) {
         for (i = 0; i < col->nix; i++)
-            if (hxq__path_eq(q->path[q->ord[0].path], col->ix[i].path))
+            if (usable(c, col, i) && hxq__path_eq(q->path[q->ord[0].path], col->ix[i].path))
                 break;
         if (i < col->nix) {
             ix = i;
@@ -1333,6 +1353,12 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
     c->src = SRC_INDEX;
     c->ix = col->ix[ix].ix;
     c->ixtext = col->ix[ix].text;
+    if (c->ds) {
+        /* a snapshot's cursor takes every candidate at its open: the index
+         * is the database's now, which later writes may change or free */
+        c->mode = M_SORTED;
+        return HXQ_OK;
+    }
     if (q->nord && hxq__path_eq(q->path[q->ord[0].path], col->ix[ix].path)) {
         c->mode = M_GROUPED;
         c->rev = q->ord[0].desc;
@@ -1376,7 +1402,20 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
     c->skip = q ? q->offset : 0;
     c->left = q && q->has_limit ? q->limit : UINT64_MAX;
     hxq__buf_init(&c->val, docs->mem);
-    s = plan(c, (hxq__collection *)col);
+    if (ds) { /* the indexes built now, of the collection now */
+        const hxq__collection *now = NULL;
+        s = hxq__docs_coll(docs, coll, &now);
+        if (s == HXQ_NOT_FOUND)
+            s = HXQ_OK, now = NULL;
+        if (s == HXQ_OK)
+            s = plan(c, (hxq__collection *)now);
+        if (s == HXQ_OK && c->src == SRC_INDEX) {
+            c->ixtext = NULL; /* (the collection now may go) */
+            c->ixused = 1;
+        }
+    } else {
+        s = plan(c, (hxq__collection *)col);
+    }
     if (s == HXQ_OK && c->src == SRC_SCAN)
         s = ds ? hxq__dsnap_iter(ds, col->name, col->len, &c->it)
                : hxq__docs_iter(docs, col->name, col->len, &c->it);
@@ -1557,6 +1596,8 @@ const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges)
         *mode = c->mode;
     if (ranges)
         *ranges = c->nr;
+    if (c->ixused)
+        return "(a snapshot's: an index)";
     return c->src == SRC_INDEX ? c->ixtext : NULL;
 }
 

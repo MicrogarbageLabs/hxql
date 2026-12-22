@@ -1185,4 +1185,177 @@ HXTEST(snapshot_copies_through_power_cuts, .timeout_ms = 120000)
     free(cp_crashed.data);
 }
 
+#ifdef HXQ_ENABLE_DOCS
+/* ---- document snapshot copies through power cuts ------------------------------------ */
+
+/*
+ * As above, with documents: a document snapshot copied in steps (its
+ * checkpoint carrying the snapshot's collections), writes on the
+ * database between the steps, and the power cut after a random step. A
+ * finished copy opens as the snapshot, from its collections or reading
+ * everything alike; one cut short holds only the snapshot's documents.
+ */
+static const char *const dcc[2] = { "c", "e" };
+
+/* The documents, as text: each collection's count, then each id's JSON. */
+static void dview(hxq_docs *d, char *out, size_t cap)
+{
+    size_t at = 0;
+    int k, i;
+    out[0] = 0;
+    for (k = 0; k < 2; k++) {
+        uint64_t n = 0;
+        if (hxq_coll_info(d, dcc[k], &n) != HXQ_OK) {
+            at += (size_t)snprintf(out + at, cap - at, "%s none;", dcc[k]);
+            continue;
+        }
+        at += (size_t)snprintf(out + at, cap - at, "%s %llu:", dcc[k], (unsigned long long)n);
+        for (i = 0; i < 12; i++) {
+            char id[16], *json = NULL;
+            hxq_status s;
+            sprintf(id, "k%d", i);
+            s = hxq_doc_get_json(d, dcc[k], id, (uint32_t)strlen(id), &json, NULL);
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+            at += (size_t)snprintf(out + at, cap - at, " %s", s == HXQ_OK ? json : "-");
+            hxq_doc_free(d, json);
+        }
+        at += (size_t)snprintf(out + at, cap - at, ";");
+    }
+}
+
+static void doc_write_some(hxq_docs *d, int n)
+{
+    while (n-- > 0) {
+        char id[16], json[32];
+        const char *c = dcc[rnd() % 4 == 0];
+        sprintf(id, "k%d", (int)(rnd() % 12));
+        if (rnd() % 5 == 0) {
+            hxq_status s = hxq_doc_delete(d, c, id, (uint32_t)strlen(id));
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+        } else if (rnd() % 30 == 0) {
+            hxq_status s = hxq_coll_drop(d, "e");
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+        } else {
+            sprintf(json, "{\"v\":%d}", (int)(rnd() % 1000));
+            HXREQUIRE_EQ_INT(hxq_doc_put_json(d, c, id, (uint32_t)strlen(id), json,
+                                              strlen(json), NULL),
+                             HXQ_OK);
+        }
+    }
+}
+
+static void doc_copy_trial(uint32_t seed, int *finished, int *from_section, int *opened_short)
+{
+    static char snapv[4096], got[4096], all[4096];
+    hxq_db *db = NULL, *cp = NULL;
+    hxq_docs *d = NULL, *cd = NULL;
+    hxq_dsnap *ds = NULL;
+    hxq_storage st, dst;
+    hxq_options o;
+    int steps, done = 0, cut;
+    rng = seed ? seed : 1;
+    src_m.size = src_m.durable = 0;
+    src_m.marker_at = -1;
+    cp_m.size = cp_m.durable = 0;
+    cp_m.marker_at = -1;
+    st = storage_of(&src_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.checkpoint_bytes = 2048;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "v"), HXQ_OK);
+    doc_write_some(d, 30);
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_snapshot(d, &ds), HXQ_OK);
+    dview(d, snapv, sizeof snapv);
+    dst = storage_of(&cp_m);
+    HXREQUIRE_EQ_INT(hxq_dsnap_copy_begin(ds, &dst), HXQ_OK);
+    cut = (int)(rnd() % 10);
+    for (steps = 0; steps < cut && !done; steps++) {
+        HXREQUIRE_EQ_INT(hxq_dsnap_copy_step(ds, 1 + rnd() % 1200, &done), HXQ_OK);
+        doc_write_some(d, (int)(rnd() % 4));
+        HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    }
+    crash(&cp_m, &cp_crashed);
+    HXREQUIRE_EQ_INT(hxq_dsnap_close(ds), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+
+    dst = storage_of(&cp_crashed);
+    hxq_options_init(&o);
+    o.storage = &dst;
+    if (done) {
+        uint64_t so;
+        uint32_t sl;
+        (*finished)++;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &cp), HXQ_OK);
+        *from_section += hxq__db_section(cp, &so, &sl);
+        HXREQUIRE_EQ_INT(hxq_docs_open(cp, &cd), HXQ_OK);
+        dview(cd, got, sizeof got);
+        HXREQUIRE_EQ_STR(got, snapv);
+        hxq_docs_close(cd);
+        hxq_close(cp);
+        o.flags = HXQ_OPEN_CHECK_ALL; /* the same, reading everything */
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &cp), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(cp, &cd), HXQ_OK);
+        dview(cd, got, sizeof got);
+        HXREQUIRE_EQ_STR(got, snapv);
+        hxq_docs_close(cd);
+        hxq_close(cp);
+    } else {
+        hxq_status os = hxq_open(NULL, &o, &cp);
+        HXREQUIRE(os == HXQ_OK || os == HXQ_E_CORRUPT); /* (its header lost) */
+        if (os == HXQ_OK) {
+            int i;
+            (*opened_short)++;
+            HXREQUIRE_EQ_INT(hxq_docs_open(cp, &cd), HXQ_OK);
+            /* every document there is the snapshot's */
+            for (i = 0; i < 2; i++) {
+                int k;
+                for (k = 0; k < 12; k++) {
+                    char id[16], *json = NULL, needle[64];
+                    sprintf(id, "k%d", k);
+                    if (hxq_doc_get_json(cd, dcc[i], id, (uint32_t)strlen(id), &json, NULL) !=
+                        HXQ_OK)
+                        continue;
+                    { /* the snapshot's view has it as the k-th of its collection */
+                        const char *at = strstr(snapv, dcc[i] == dcc[0] ? "c " : "e ");
+                        int j;
+                        HXREQUIRE(at != NULL && strncmp(at + 2, "none", 4) != 0);
+                        at = strchr(at, ':');
+                        for (j = 0; j <= k; j++)
+                            at = strchr(at + 1, ' ');
+                        snprintf(needle, sizeof needle, " %s", json);
+                        HXREQUIRE(strncmp(at, needle, strlen(needle)) == 0);
+                    }
+                    hxq_doc_free(cd, json);
+                }
+            }
+            dview(cd, all, sizeof all);
+            hxq_docs_close(cd);
+            hxq_close(cp);
+        }
+    }
+}
+
+HXTEST(document_copies_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    int finished = 0, from_section = 0, opened_short = 0;
+    src_m.data = (uint8_t *)malloc(CAP);
+    cp_m.data = (uint8_t *)malloc(CAP);
+    cp_crashed.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(src_m.data && cp_m.data && cp_crashed.data);
+    for (seed = 1; seed <= 800; seed++)
+        doc_copy_trial(seed * 2246822519u, &finished, &from_section, &opened_short);
+    hxtests_note("%d copies finished, %d opened from their collections; %d cut short opened",
+                 finished, from_section, opened_short);
+    HXCHECK(finished > 200 && from_section == finished && opened_short > 100);
+    free(src_m.data);
+    free(cp_m.data);
+    free(cp_crashed.data);
+}
+#endif /* HXQ_ENABLE_DOCS */
+
 HXTESTS_MAIN()

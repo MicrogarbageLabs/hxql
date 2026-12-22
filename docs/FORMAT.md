@@ -500,7 +500,9 @@ one away. A PUT of a metadata key declares its indexes anew, and a DELETE
 removes them. A collection with no documents and no metadata key is gone.
 Whether a key was there before a record is what the key index said just
 before it was applied. hxql writes a section only while one documents
-handle is attached to the writer, which is then what that handle knows.
+handle is attached to the writer, which is then what that handle knows;
+and in the checkpoint of a document snapshot's copy, where it is the
+collections as the snapshot had them.
 
 **The CBOR subset.** A document is one CBOR data item (RFC 8949), a map at
 the top, made of: unsigned and negative integers (values from -2^63 to

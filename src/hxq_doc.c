@@ -414,17 +414,15 @@ hxq_status hxq_docs_rollback(hxq_docs *docs)
  * array of collections, each [name, count, next number id, has metadata,
  * [index paths]].
  */
-static hxq_status section_make(void *ctx, const uint8_t **bytes, size_t *len)
+static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n,
+                                 const uint8_t **bytes, size_t *len)
 {
-    hxq_docs *d = (hxq_docs *)ctx;
     hxq_buf *b = &d->sect;
     uint32_t i, j;
-    if (d->stale)
-        return HXQ_E_INVALID; /* not the store's: no section */
     b->n = 0;
-    hxq__cbor_put_head(b, 4, d->n);
-    for (i = 0; i < d->n; i++) {
-        const collection *c = &d->c[i];
+    hxq__cbor_put_head(b, 4, n);
+    for (i = 0; i < n; i++) {
+        const collection *c = &cs[i];
         hxq__cbor_put_head(b, 4, 5);
         hxq__cbor_put_head(b, 3, c->len);
         hxq__buf_put(b, c->name, c->len);
@@ -444,6 +442,21 @@ static hxq_status section_make(void *ctx, const uint8_t **bytes, size_t *len)
     *bytes = b->p;
     *len = b->n;
     return HXQ_OK;
+}
+
+static hxq_status section_make(void *ctx, const uint8_t **bytes, size_t *len)
+{
+    hxq_docs *d = (hxq_docs *)ctx;
+    if (d->stale)
+        return HXQ_E_INVALID; /* not the store's: no section */
+    return section_encode(d, d->c, d->n, bytes, len);
+}
+
+/* A document snapshot's copy: its collections as they were. */
+static hxq_status dsnap_section(void *ctx, const uint8_t **bytes, size_t *len)
+{
+    hxq_dsnap *ds = (hxq_dsnap *)ctx;
+    return section_encode(ds->d, ds->c, ds->n, bytes, len);
 }
 
 /* One CBOR head of the given major at p[*at..n), moving *at past it. */
@@ -1633,6 +1646,17 @@ hxq_status hxq__dsnap_iter(hxq_dsnap *ds, const char *name, uint32_t nlen, hxq_i
     return hxq_snap_iter_open_prefix(ds->kv, p, 3 + nlen, 0, it);
 }
 
+hxq_status hxq__dsnap_changed_iter(hxq_dsnap *ds, const char *name, uint32_t nlen,
+                                   hxq_iter **it)
+{
+    uint8_t p[3 + NAME_MAX_BYTES];
+    p[0] = 0;
+    p[1] = 'd';
+    memcpy(p + 2, name, nlen);
+    p[2 + nlen] = 0;
+    return hxq__snap_iter_changed(ds->kv, p, 3 + nlen, it);
+}
+
 hxq_status hxq_dsnap_coll_info(hxq_dsnap *ds, const char *name, uint64_t *count)
 {
     const collection *c;
@@ -1747,6 +1771,37 @@ hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *ds, const char *coll, const void *i
     if (len)
         *len = d->json.n;
     return HXQ_OK;
+}
+
+hxq_status hxq_dsnap_copy_begin(hxq_dsnap *ds, const hxq_storage *dst)
+{
+    if (!ds)
+        return HXQ_E_INVALID;
+    return hxq__snap_copy_begin_sec(ds->kv, dst, dsnap_section, ds);
+}
+
+hxq_status hxq_dsnap_copy_step(hxq_dsnap *ds, uint64_t budget, int *done)
+{
+    if (done)
+        *done = 0;
+    return ds ? hxq_snap_copy_step(ds->kv, budget, done) : HXQ_E_INVALID;
+}
+
+hxq_status hxq_dsnap_copy_abort(hxq_dsnap *ds)
+{
+    return ds ? hxq_snap_copy_abort(ds->kv) : HXQ_E_INVALID;
+}
+
+hxq_status hxq_dsnap_copy_to(hxq_dsnap *ds, const hxq_storage *dst)
+{
+    int done = 0;
+    hxq_status s = hxq_dsnap_copy_begin(ds, dst);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq_snap_copy_step(ds->kv, UINT64_MAX, &done);
+    if (!done && s == HXQ_E_NOMEM) /* (still in progress: dropped, dst emptied) */
+        hxq_snap_copy_abort(ds->kv);
+    return s;
 }
 
 #else

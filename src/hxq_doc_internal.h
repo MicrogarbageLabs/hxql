@@ -261,6 +261,9 @@ struct hxq_dsnap
 hxq_status hxq__dsnap_coll(hxq_dsnap *s, const char *name, const hxq__collection **c);
 /* Every document key of a collection in the snapshot, in key order. */
 hxq_status hxq__dsnap_iter(hxq_dsnap *s, const char *name, uint32_t nlen, hxq_iter **it);
+/* ... only those that writes have changed since (as they were then). */
+hxq_status hxq__dsnap_changed_iter(hxq_dsnap *s, const char *name, uint32_t nlen,
+                                   hxq_iter **it);
 
 /* Free every index of collection c (declared and built). */
 void hxq__docs_ix_free(hxq_docs *d, hxq__collection *c);

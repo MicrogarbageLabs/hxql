@@ -413,11 +413,24 @@ hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *s, const char *coll, const void *id
 
 /*
  * As hxq_doc_scan and hxq_query_open, at the snapshot: q is a query of
- * the snapshot's docs handle. A scan goes in id order. A query plans
- * without indexes (a scan of the collection's keys).
+ * the snapshot's docs handle. A scan goes in id order. A query may use an
+ * index the database has built now (it never builds one): the index gives
+ * the documents unchanged since the snapshot, and those changed since are
+ * read as they were. Such a cursor takes all its results when it opens,
+ * as an ordered query does (memory for their ids and order fields).
  */
 hxq_status hxq_dsnap_scan(hxq_dsnap *s, const char *coll, hxq_cursor **out);
 hxq_status hxq_dsnap_query_open(hxq_dsnap *s, const char *coll, hxq_query *q, hxq_cursor **out);
+
+/*
+ * A copy of the snapshot, as hxq_snap_copy_to and its steps (hxql.h),
+ * whose checkpoint carries the snapshot's collections: a docs handle on
+ * the copy starts from them instead of reading every key.
+ */
+hxq_status hxq_dsnap_copy_to(hxq_dsnap *s, const hxq_storage *dst);
+hxq_status hxq_dsnap_copy_begin(hxq_dsnap *s, const hxq_storage *dst);
+hxq_status hxq_dsnap_copy_step(hxq_dsnap *s, uint64_t budget, int *done);
+hxq_status hxq_dsnap_copy_abort(hxq_dsnap *s);
 
 #endif /* HXQ_ENABLE_DOCS */
 #endif /* HXQ_DOC_H */

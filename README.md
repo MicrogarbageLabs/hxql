@@ -6,8 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** thirteen phases are done, and the fourteenth (document
-snapshots) has begun.
+**Status:** fourteen phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -53,6 +52,9 @@ snapshots) has begun.
 13. **Snapshots**: consistent read views kept while writes go on (gets,
     iteration, key order), and copies of them in steps: a backup that,
     taken after a sync, is a replica at the snapshot's feed position.
+14. **Document snapshots**: the same for documents: collections, gets,
+    scans and queries (on the indexes built now) as they were, and copies
+    whose checkpoint carries the collections.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -124,7 +126,8 @@ one.
   the copy is a replica at the snapshot's feed position (`hxq_snap_pos`),
   so `hxq_replicate` carries it on from there. `hxq_docs_snapshot` does
   the same for documents: collections, gets, scans and queries as they
-  were, with cursors that never make writes busy.
+  were, with cursors that never make writes busy, and `hxq_dsnap_copy_to`
+  copies one with its collections in the copy's checkpoint.
 * **Ordered iteration costs memory.** `hxq_iter_open` walks the log in no
   order. A range or prefix iterator goes in key order (bytewise; write
   numbers big-endian), on an ordered index the first one builds and every

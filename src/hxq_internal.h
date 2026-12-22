@@ -411,6 +411,16 @@ uint32_t hxq__db_attached(const hxq_db *db);
 /* The section function (NULL: none); a checkpoint carries a section only
  * while exactly one docs handle is attached. */
 void hxq__db_set_section(hxq_db *db, hxq__section_fn fn, void *ctx);
+
+/* Snapshots, for the documents layer: did a write change key since the
+ * snapshot? The keys under prefix that writes have changed since, as the
+ * snapshot had them (those it had), in key order. A copy whose checkpoint
+ * carries fn's section. */
+int hxq__snap_changed(hxq_snap *sn, const void *key, uint32_t klen);
+hxq_status hxq__snap_iter_changed(hxq_snap *sn, const void *prefix, uint32_t plen,
+                                  hxq_iter **out);
+hxq_status hxq__snap_copy_begin_sec(hxq_snap *sn, const hxq_storage *dst, hxq__section_fn fn,
+                                    void *ctx);
 /* Clear it, if ctx is the one set. */
 void hxq__db_unset_section(hxq_db *db, void *ctx);
 

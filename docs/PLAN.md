@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is planned. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1289,5 +1289,23 @@ Cursors are the existing `hxq_cursor` (`hxq_cursor_next`, `hxq_cursor_close`); d
       * `tests/docsnap.c`: indexed and unindexed results equal, through writes between cursor steps; a copy whose docs open from its section equals one that learned everything; a replica from a synced copy;
       * `tests/crash.c`: a document copy cut by a power cut;
       * `tests/tool.c`: a backup of documents.
+
+    Done. Changes and findings:
+    * **A snapshot query on an index takes all its candidates when it opens** (the plan above had it seek the index again at every step). The index is the database's, and a write between steps may drop it, or drop its collection, and free it. So the cursor never holds on to it: it walks the ranges once, then the changed documents, and sorts what matched (by id when there is no order). The memory is that of an ordered query.
+    * **The index gives only documents unchanged since the snapshot**: an entry is skipped when the snapshot has a preimage of its key. The changed ones come from an ordered snapshot iterator that walks only the preimages of the collection's prefix, as they were. The filter decides on both, so a changed document outside the index's ranges costs a read, never a wrong answer.
+    * **Only indexes built now are used, of the collection as it is now**; a snapshot never builds one. An index declared since the snapshot can serve it, and one dropped since cannot.
+    * **Checkpoints take their section from the caller**: `ckpt_write` gets a section function instead of a flag. The store passes its docs handle's (while one is attached), a document snapshot's copy its own, which encodes the snapshot's collections with the same writer.
+    * **The tool's `backup`** attaches a docs handle again, and copies through a document snapshot.
+
+    Tests:
+    * `tests/docsnap.c` (now 6): the random runs build the declared indexes three rounds in four (392 of 666 snapshot queries planned on one), and the allocation-failure runs query on one too; a snapshot query that builds nothing; a cursor on an index that reads on after its index and collection are dropped; ten snapshots each copied twice (once in steps with writes between), one copy opened from its collections and the other reading everything, both the snapshot (number ids to come included), the synced ones replicated on to the database; a copy under allocation failure.
+    * `tests/crash.c`: 800 document copies with the power cut after a random step: a finished copy opens as the snapshot from its collections, and the same reading everything; one cut short holds only the snapshot's documents.
+    * `tests/tool.c`: a backup of documents gives the same collections, indexes and queries, and number ids go on from the source's.
+    * `tests/docckpt.c`: a documents compaction's checkpoint carries the collections.
+
+    Mutation checks: all 13 planted bugs caught, three of them only after tests were added for them:
+    * a documents compaction whose checkpoint dropped the collections: `tests/docckpt.c` now reopens after one, and number ids must not go back;
+    * the tool's backup without the collections: its test now deletes the top number id after a checkpoint, which only the copy's collections remember;
+    * `hxq_dsnap_copy_to` leaving a failed copy in progress: the allocation-failure runs now check that dst is empty and no copy is going.
 
 Not in this phase: writes through a snapshot, a snapshot that builds indexes of its own, and snapshots kept across a close.

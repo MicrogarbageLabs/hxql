@@ -1342,6 +1342,39 @@ HXTEST(check_documents)
     HXCHECK(strstr(out_buf, "ok: ") == out_buf); /* every record is whole */
     HXCHECK(strstr(err_buf, "corrupt") != NULL);
 }
+
+/* A backup of documents: the copy's collections, indexes, documents and
+ * queries are the source's; the copy's checkpoint carries them. */
+HXTEST(backup_of_documents)
+{
+    static char want[1 << 13];
+    fresh("bd.db");
+    fresh("bdcopy.db");
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "doc-put", "people", "ann", "{\"age\":31}", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "doc-put", "people", "bo", "{\"age\":25}", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "doc-insert", "people", "{\"age\":7}", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "doc-insert", "people", "{\"age\":8}", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "checkpoint", NULL), 0); /* (then it knows) */
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "doc-delete", "people", "#2", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "index-create", "people", "age", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "index-create", "tags", "t", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "doc-delete", "people", "bo", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "collections", NULL), 0);
+    strcpy(want, out_buf);
+    HXCHECK_EQ_INT(run(NULL, DB("bd.db"), "backup", DB("bdcopy.db"), NULL), 0);
+    HXCHECK(strstr(out_buf, "backed up to ") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("bdcopy.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, want);
+    HXREQUIRE_EQ_INT(run(NULL, DB("bd.db"), "find", "people", "age > 10 order by age", NULL), 0);
+    strcpy(want, out_buf);
+    HXCHECK_EQ_INT(run(NULL, DB("bdcopy.db"), "find", "people", "age > 10 order by age", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, want);
+    /* the next number id goes on from the source's, which only the
+     * collections in the copy's checkpoint know (#2 is gone) */
+    HXCHECK_EQ_INT(run(NULL, DB("bdcopy.db"), "doc-insert", "people", "{}", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "3\n");
+    HXCHECK_EQ_INT(run(NULL, DB("bdcopy.db"), "check", NULL), 0);
+}
 #endif /* HXQ_ENABLE_DOCS */
 
 HXTESTS_MAIN()

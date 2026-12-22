@@ -79,13 +79,14 @@ static int r_count(const world *w)
 static counting *pause_c; /* the failing allocator, paused for the model's reads */
 
 /* One write; HXQ_E_NOMEM (nothing written) is let through when `may_fail`
- * (and then no collection is dropped: a drop is not atomic). */
+ * (and then only documents are written: a collection drop is not atomic,
+ * and the indexes stay as they are). */
 static hxq_status write_one(hxq_docs *d, world *w, int may_fail)
 {
     uint32_t r = rnd() % 100;
     hxq_status s;
-    if (may_fail && r >= 88 && r < 90)
-        r = 95;
+    if (may_fail && r >= 88)
+        r -= 30;
     if (r < 60) { /* put a document of "r" */
         int i = (int)(rnd() % NDOC);
         mdoc m = w->r[i];
@@ -235,11 +236,31 @@ static const char *drain(hxq_cursor *cur, hxq_status open_s, int sort)
     return result;
 }
 
+static int ix_plans; /* snapshot queries that took candidates from an index */
+
 static const char *run_snap(hxq_dsnap *ds, const char *coll, hxq_query *q, int sort)
 {
     hxq_cursor *cur = NULL;
     hxq_status s = hxq_dsnap_query_open(ds, coll, q, &cur);
+    if (s == HXQ_OK && hxq__cursor_plan(cur, NULL, NULL))
+        ix_plans++;
     return drain(cur, s, sort);
+}
+
+/* The database's own queries build its declared indexes (as they are
+ * now): snapshot queries may then use them. */
+static void build_indexes(hxq_docs *d, const world *w)
+{
+    int k;
+    for (k = 0; k < w->nix; k++) {
+        hxq_query *q = NULL;
+        hxq_cursor *cur = NULL;
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_order(q, ixpaths[w->ix[k]], 0), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "r", q, &cur), HXQ_OK);
+        hxq_cursor_close(cur);
+        HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
 }
 
 static int id_cmp(const mdoc *a, const mdoc *b)
@@ -466,6 +487,13 @@ static void start(hxq_db **db, hxq_docs **d, const hxq_allocator *a)
     HXREQUIRE_EQ_INT(hxq_coll_create(*d, "r"), HXQ_OK);
     for (i = 0; i < 80; i++)
         write_one(*d, &now_w, 0);
+    for (i = 0; i < now_w.nix && now_w.ix[i] != 0; i++)
+        ;
+    if (i == now_w.nix) { /* "a" indexed, whatever the writes did */
+        HXREQUIRE_EQ_INT(hxq_index_create(*d, "r", "a"), HXQ_OK);
+        now_w.ix[now_w.nix++] = 0;
+    }
+    build_indexes(*d, &now_w);
 }
 
 HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
@@ -488,11 +516,11 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
             snap_w[i] = now_w;
             taken++;
         }
-        if (round % 8 == 7) { /* the database's own queries build the indexes */
-            hxq_cursor *cur = NULL;
-            HXREQUIRE_EQ_INT(hxq_doc_scan(d, "r", &cur), HXQ_OK);
-            hxq_cursor_close(cur);
-        }
+        if (round % 4 != 3) /* (a quarter of the rounds: no index built) */
+            build_indexes(d, &now_w);
+        else
+            HXREQUIRE_EQ_INT(hxq_docs_compact(d), ds[0] || ds[1] || ds[2] ? HXQ_E_BUSY
+                                                                         : HXQ_OK);
         for (i = 0; i < NDS; i++)
             if (ds[i]) {
                 check_contents(d, ds[i], &snap_w[i]);
@@ -501,8 +529,10 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
     }
     for (i = 0; i < NDS; i++)
         HXREQUIRE_EQ_INT(hxq_dsnap_close(ds[i]), HXQ_OK);
-    hxtests_note("%d snapshots taken, %d queries checked", taken, queries);
+    hxtests_note("%d snapshots taken, %d queries checked, %d of them on an index", taken,
+                 queries, ix_plans);
     HXCHECK(taken >= 15);
+    HXCHECK(ix_plans > queries / 4);
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 }
@@ -527,6 +557,15 @@ HXTEST(cursors_through_writes, .timeout_ms = 120000)
         hxq_status s;
         int m = -1;
         churn(db, d, &now_w, 20);
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "r", "a"), HXQ_OK); /* (maybe there) */
+        {
+            int k, there = 0;
+            for (k = 0; k < now_w.nix; k++)
+                there |= now_w.ix[k] == 0;
+            if (!there)
+                now_w.ix[now_w.nix++] = 0;
+        }
+        build_indexes(d, &now_w);
         HXREQUIRE_EQ_INT(hxq_docs_snapshot(d, &ds), HXQ_OK);
         snap_w[0] = now_w;
         if (kind > 0) {
@@ -652,6 +691,56 @@ HXTEST(rules)
     }
     HXCHECK_EQ_INT(hxq_dsnap_close(ds), HXQ_OK);
     HXCHECK_EQ_INT(hxq_dsnap_close(NULL), HXQ_OK);
+    { /* a snapshot's query never builds an index; one built is used, and
+       * its cursor outlives the index and the collection dropped */
+        hxq_query *q = NULL;
+        const hxq__collection *now = NULL;
+        const void *id;
+        uint32_t idlen;
+        uint32_t k;
+        size_t n = 0;
+        hxq_status s;
+        int built = 0;
+        HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK); /* (unbuilds them all) */
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "r", "b"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_snapshot(d, &ds), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_order(q, "b", 0), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_dsnap_query_open(ds, "r", q, &cur), HXQ_OK);
+        HXCHECK(hxq__cursor_plan(cur, NULL, NULL) == NULL);
+        hxq_cursor_close(cur);
+        HXREQUIRE_EQ_INT(hxq__docs_coll(d, "r", &now), HXQ_OK);
+        for (k = 0; k < now->nix; k++)
+            built += now->ix[k].ix != NULL;
+        HXCHECK_EQ_INT(built, 0);
+        HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
+        build_indexes(d, &now_w);
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_where(q, hxq_q_cmp(q, "a", HXQ_GE, hxq_v_int(-1000000))),
+                         HXQ_OK); /* a range, no order: on a database, a streamed walk */
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "r", "a"), HXQ_OK);
+        build_indexes(d, &now_w);
+        {
+            hxq_query *b = NULL; /* (builds "a") */
+            hxq_cursor *bc = NULL;
+            HXREQUIRE_EQ_INT(hxq_query_new(d, &b), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_query_order(b, "a", 0), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_query_open(d, "r", b, &bc), HXQ_OK);
+            hxq_cursor_close(bc);
+            HXREQUIRE_EQ_INT(hxq_query_free(b), HXQ_OK);
+        }
+        HXREQUIRE_EQ_INT(hxq_dsnap_query_open(ds, "r", q, &cur), HXQ_OK);
+        HXCHECK(hxq__cursor_plan(cur, NULL, NULL) != NULL);
+        HXREQUIRE_EQ_INT(hxq_index_drop(d, "r", "a"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_coll_drop(d, "r"), HXQ_OK);
+        while ((s = hxq_cursor_next(cur, &id, &idlen, NULL, NULL)) == HXQ_OK)
+            n++;
+        HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+        HXCHECK(n > 0);
+        hxq_cursor_close(cur);
+        HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_dsnap_close(ds), HXQ_OK);
+    }
     HXCHECK_EQ_INT(hxq_docs_compact(d), HXQ_OK); /* free again */
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
@@ -691,6 +780,29 @@ HXTEST(a_shared_reader_waits)
     HXCHECK_EQ_INT(hxq_close(rdb), HXQ_OK);
     HXCHECK_EQ_INT(hxq_docs_close(w), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(wdb), HXQ_OK);
+}
+
+/* ---- copies --------------------------------------------------------------------------- */
+
+/* Open a copy (the handle takes dst over), and its docs. */
+static void open_copy(hxq_storage *dst, uint32_t flags, hxq_db **db, hxq_docs **d)
+{
+    hxq_options o;
+    hxq_options_init(&o);
+    o.storage = dst;
+    o.flags = flags;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, db), HXQ_OK);
+    *d = docs_of(*db);
+}
+
+/* A copy's docs, through a snapshot of them, are the model. */
+static void copy_is(hxq_docs *d, const world *w)
+{
+    hxq_dsnap *ds = NULL;
+    HXREQUIRE_EQ_INT(hxq_docs_snapshot(d, &ds), HXQ_OK);
+    check_contents(d, ds, w);
+    check_queries(d, ds, w, 4);
+    HXREQUIRE_EQ_INT(hxq_dsnap_close(ds), HXQ_OK);
 }
 
 /* Every allocation failing, from each point and at each point alone: a
@@ -756,6 +868,8 @@ HXTEST(every_allocation_failing, .timeout_ms = 300000)
                     size_t n = 0;
                     int j;
                     s = hxq_dsnap_query_open(ds, "r", q, &cur);
+                    if (s == HXQ_OK && hxq__cursor_plan(cur, NULL, NULL))
+                        ix_plans++;
                     if (s == HXQ_OK) {
                         const char *got;
                         c.paused = 1;
@@ -790,6 +904,54 @@ HXTEST(every_allocation_failing, .timeout_ms = 300000)
                     nomems++;
                 else
                     HXREQUIRE_EQ_INT(s, HXQ_NOT_FOUND);
+                { /* in one go: a failure leaves dst empty, and no copy going */
+                    hxq_storage dst;
+                    uint64_t size = 1;
+                    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &dst), HXQ_OK);
+                    s = hxq_dsnap_copy_to(ds, &dst);
+                    if (s == HXQ_E_NOMEM) {
+                        nomems++;
+                        HXREQUIRE_EQ_INT(dst.size(dst.ctx, &size), 0);
+                        HXREQUIRE_EQ_UINT(size, 0);
+                        HXREQUIRE_EQ_INT(hxq_dsnap_copy_abort(ds), HXQ_E_INVALID);
+                    } else {
+                        HXREQUIRE_EQ_INT(s, HXQ_OK);
+                    }
+                    dst.close(dst.ctx);
+                }
+                { /* a copy: a failed step goes on at the next */
+                    hxq_storage dst;
+                    int done = 0, tries = 0;
+                    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &dst), HXQ_OK);
+                    s = hxq_dsnap_copy_begin(ds, &dst);
+                    while (s == HXQ_OK && !done) {
+                        s = hxq_dsnap_copy_step(ds, 2000, &done);
+                        if (s == HXQ_E_NOMEM && ++tries <= 4) {
+                            nomems++;
+                            s = HXQ_OK;
+                        }
+                    }
+                    if (s == HXQ_E_NOMEM)
+                        nomems++;
+                    else
+                        HXREQUIRE_EQ_INT(s, HXQ_OK);
+                    if (!done) {
+                        hxq_dsnap_copy_abort(ds);
+                        dst.close(dst.ctx);
+                    } else {
+                        hxq_db *cdb;
+                        hxq_docs *cd;
+                        uint64_t so;
+                        uint32_t sl;
+                        c.paused = 1;
+                        open_copy(&dst, 0, &cdb, &cd);
+                        HXREQUIRE_EQ_INT(hxq__db_section(cdb, &so, &sl), 1);
+                        copy_is(cd, &snap_w[0]);
+                        HXREQUIRE_EQ_INT(hxq_docs_close(cd), HXQ_OK);
+                        HXREQUIRE_EQ_INT(hxq_close(cdb), HXQ_OK);
+                        c.paused = 0;
+                    }
+                }
                 c.paused = 1;
                 HXREQUIRE_EQ_INT(hxq_dsnap_close(ds), HXQ_OK);
             }
@@ -802,10 +964,85 @@ HXTEST(every_allocation_failing, .timeout_ms = 300000)
             if (c.failures == 0)
                 break;
         }
-        hxtests_note("%s: %ld allocation points, %d failures met", once ? "once" : "from each",
-                     k, nomems);
+        hxtests_note("%s: %ld allocation points, %d failures met, %d queries on an index",
+                     once ? "once" : "from each", k, nomems, ix_plans);
         HXCHECK(k > 10 && nomems > 10);
     }
+}
+
+/* Each snapshot copied twice, once in steps with writes between: one
+ * copy opened from its checkpoint's collections, the other reading every
+ * key; both the snapshot's model, with the same number ids to come; the
+ * copies of synced snapshots replicate on to the database. */
+HXTEST(copies_open_from_their_collections, .timeout_ms = 300000)
+{
+    hxq_db *db;
+    hxq_docs *d;
+    int round, from_section = 0, replicas = 0;
+    rng = 0x1234567u;
+    start(&db, &d, NULL);
+    for (round = 0; round < 10; round++) {
+        hxq_dsnap *ds = NULL;
+        hxq_storage a, b;
+        hxq_db *ca, *cb;
+        hxq_docs *da, *db_;
+        uint64_t so;
+        uint32_t sl, i;
+        int done = 0, synced = round % 2 == 0;
+        hxq_pos at, rp;
+        churn(db, d, &now_w, 30);
+        build_indexes(d, &now_w);
+        if (synced)
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+        else
+            write_one(d, &now_w, 0); /* (maybe nothing written: then synced) */
+        HXREQUIRE_EQ_INT(hxq_docs_snapshot(d, &ds), HXQ_OK);
+        snap_w[0] = now_w;
+        HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &a), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &b), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_dsnap_copy_begin(ds, &a), HXQ_OK);
+        while (!done) {
+            HXREQUIRE_EQ_INT(hxq_dsnap_copy_step(ds, 1 + rnd() % 4000, &done), HXQ_OK);
+            churn(db, d, &now_w, (int)(rnd() % 4));
+        }
+        HXREQUIRE_EQ_INT(hxq_dsnap_copy_to(ds, &b), HXQ_OK);
+        synced = hxq_snap_pos(hxq_dsnap_kv(ds), &at) == HXQ_OK;
+        open_copy(&a, 0, &ca, &da);
+        open_copy(&b, HXQ_OPEN_CHECK_ALL, &cb, &db_);
+        from_section += hxq__db_section(ca, &so, &sl);
+        HXCHECK_EQ_INT(hxq__db_section(cb, &so, &sl), 0);
+        copy_is(da, &snap_w[0]);
+        copy_is(db_, &snap_w[0]);
+        HXREQUIRE_EQ_UINT(da->n, ds->n); /* the collections, ids to come too */
+        HXREQUIRE_EQ_UINT(db_->n, ds->n);
+        for (i = 0; i < ds->n; i++) {
+            HXCHECK_EQ_UINT(da->c[i].next_id, ds->c[i].next_id);
+            HXCHECK_EQ_UINT(db_->c[i].next_id >= ds->c[i].next_id, 1);
+            HXCHECK_EQ_INT(da->c[i].has_meta, ds->c[i].has_meta);
+            HXCHECK_EQ_INT(db_->c[i].has_meta, ds->c[i].has_meta);
+        }
+        HXREQUIRE_EQ_INT(hxq_dsnap_close(ds), HXQ_OK);
+        if (synced) { /* a replica: replicated (no docs attached), then read */
+            HXREQUIRE_EQ_INT(hxq_replica_pos(ca, &rp), HXQ_OK);
+            HXCHECK(rp.epoch == at.epoch && rp.off == at.off);
+            HXREQUIRE_EQ_INT(hxq_docs_close(da), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_replicate(db, ca, 0, NULL), HXQ_OK);
+            da = docs_of(ca);
+            copy_is(da, &now_w);
+            replicas++;
+        }
+        HXCHECK_EQ_INT(hxq_docs_close(da), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_close(ca), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_docs_close(db_), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_close(cb), HXQ_OK);
+    }
+    hxtests_note("%d copies opened from their collections, %d replicated on", from_section,
+                 replicas);
+    HXCHECK_EQ_INT(from_section, 10);
+    HXCHECK(replicas >= 5);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 }
 
 HXTESTS_MAIN()

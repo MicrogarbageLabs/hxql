@@ -302,6 +302,31 @@ HXTEST(number_ids_never_go_back)
     close_both(db, d);
 }
 
+/* A compaction's checkpoint carries the collections too: a docs open
+ * after it starts from them, and number ids still never go back. */
+HXTEST(a_compaction_carries_the_collections)
+{
+    const char *p = test_path("docckpt7.db");
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    uint8_t id[8];
+    uint64_t got = 0, so;
+    uint32_t sl;
+    int i;
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, 0, NULL, &db, &d), HXQ_OK);
+    for (i = 0; i < 5; i++)
+        HXREQUIRE_EQ_INT(hxq_doc_insert_json(d, "c", "{}", 2, NULL, NULL), HXQ_OK);
+    hxq_doc_id(5, id);
+    HXREQUIRE_EQ_INT(hxq_doc_delete(d, "c", id, 8), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(p, 0, 0, NULL, &db, &d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq__db_section(db, &so, &sl), 1);
+    HXCHECK_EQ_INT(hxq_doc_insert_json(d, "c", "{}", 2, &got, NULL), HXQ_OK);
+    HXCHECK_EQ_UINT(got, 6);
+    close_both(db, d);
+}
+
 /* A shared reader that refreshes before it opens a docs handle: what the
  * store noted at its open is no longer all, and the docs open must not
  * use it. */

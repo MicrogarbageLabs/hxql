@@ -107,7 +107,11 @@ its milestones in order, one commit each.
   open at once through random document writes, collections made and
   dropped, indexes declared and dropped, and transactions; each equal to
   a model of its moment by listing, get, scan and random queries against
-  the query model, all along. Their cursors never make writes busy.
+  the query model, all along, most of them planned on an index built
+  now (which must never change a result). Their cursors never make
+  writes busy. Copies must open as the snapshot from their checkpoint's
+  collections, as they would reading everything; `tests/crash.c` cuts
+  the power in the middle of one.
 - `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
   simulated NOR flash that counts any program over a byte that is not
   erased (there must be none) and cuts the power mid-program or erase;
