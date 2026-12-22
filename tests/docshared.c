@@ -386,12 +386,24 @@ static int nomem_run(long fail, int once, int compact)
             HXCHECK_EQ_INT(hxq_coll_info(r, "c1", &n), HXQ_E_NOMEM);
             HXCHECK_EQ_INT(hxq_doc_scan(r, "c1", &cur), HXQ_E_NOMEM);
             HXCHECK_EQ_INT(hxq_doc_get(r, "c1", "x", 1, &doc, NULL), HXQ_E_NOMEM);
+            {
+                hxq_dsnap *ds = (hxq_dsnap *)&ds;
+                HXCHECK_EQ_INT(hxq_docs_snapshot(r, &ds), HXQ_E_NOMEM);
+                HXCHECK(ds == NULL);
+            }
         }
-        if (r->stale && once) { /* the first call after learns them again */
+        if (r->stale && once && fail % 2) { /* the first call after learns them again */
             hxq_cursor *cur = NULL;
             HXCHECK_EQ_INT(hxq_doc_scan(r, "c5", &cur), HXQ_OK); /* a new one */
             HXCHECK(!r->stale);
             hxq_cursor_close(cur);
+        } else if (r->stale && once) { /* ... a snapshot too: of what it learned */
+            hxq_dsnap *ds = NULL;
+            HXCHECK_EQ_INT(hxq_docs_snapshot(r, &ds), HXQ_OK);
+            HXCHECK(!r->stale);
+            HXCHECK_EQ_INT(hxq_dsnap_coll_info(ds, "c5", &n), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_dsnap_coll_info(ds, "c0", &n), HXQ_NOT_FOUND);
+            HXCHECK_EQ_INT(hxq_dsnap_close(ds), HXQ_OK);
         }
         c.paused = 1; /* the next call learns the collections again */
         {

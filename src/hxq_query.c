@@ -103,6 +103,7 @@ typedef struct ipos
 struct hxq_cursor
 {
     hxq_docs *d;
+    hxq_dsnap *ds;       /* a document snapshot's cursor: its view */
     hxq_query *q;
     int src, mode;       /* SRC_*, M_* (see "plans") */
     hxq_iter *it;        /* SRC_SCAN: the iteration (closed once sorted) */
@@ -1205,8 +1206,8 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
 
     c->src = SRC_SCAN;
     c->mode = q && q->nord ? M_SORTED : M_STREAM;
-    if (!q || col->nix == 0)
-        return HXQ_OK;
+    if (!q || col->nix == 0 || c->ds)
+        return HXQ_OK; /* (a snapshot's collections have no built indexes) */
 
     /* 1: = or in on an indexed path; 2: order by an indexed path;
      * 3: a range on an indexed path */
@@ -1339,8 +1340,9 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
     return HXQ_OK;
 }
 
-hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
-                          hxq_cursor **out)
+/* A cursor on the database (ds NULL) or on a document snapshot. */
+static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hxq_query *q,
+                             hxq_cursor **out)
 {
     const hxq__collection *col;
     hxq_cursor *c;
@@ -1358,7 +1360,7 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
             if (!q->par[i].p)
                 return HXQ_E_INVALID;
     }
-    s = hxq__docs_coll(docs, coll, &col);
+    s = ds ? hxq__dsnap_coll(ds, coll, &col) : hxq__docs_coll(docs, coll, &col);
     if (s != HXQ_OK)
         return s;
     c = (hxq_cursor *)hxq__alloc(docs->mem, sizeof *c);
@@ -1366,15 +1368,18 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
         return HXQ_E_NOMEM;
     memset(c, 0, sizeof *c);
     c->d = docs;
+    c->ds = ds;
     c->q = q;
-    c->name = col->name; /* the list cannot change while a cursor is open */
+    c->name = col->name; /* the list cannot change while a cursor is open (a
+                            snapshot's never does) */
     c->nlen = col->len;
     c->skip = q ? q->offset : 0;
     c->left = q && q->has_limit ? q->limit : UINT64_MAX;
     hxq__buf_init(&c->val, docs->mem);
     s = plan(c, (hxq__collection *)col);
     if (s == HXQ_OK && c->src == SRC_SCAN)
-        s = hxq__docs_iter(docs, col->name, col->len, &c->it);
+        s = ds ? hxq__dsnap_iter(ds, col->name, col->len, &c->it)
+               : hxq__docs_iter(docs, col->name, col->len, &c->it);
     if (s == HXQ_OK && (c->src == SRC_INDEX || c->mode != M_STREAM)) {
         c->key = (uint8_t *)hxq__alloc(docs->mem, docs->max_key);
         if (!c->key)
@@ -1396,16 +1401,47 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
         cursor_free(c);
         return s;
     }
-    docs->cursors++;
+    if (ds)
+        ds->cursors++; /* a snapshot's cursor leaves writes free */
+    else
+        docs->cursors++;
     if (q)
         q->cursors++;
     *out = c;
     return HXQ_OK;
 }
 
+hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
+                          hxq_cursor **out)
+{
+    return query_open(docs, NULL, coll, q, out);
+}
+
 hxq_status hxq_doc_scan(hxq_docs *docs, const char *coll, hxq_cursor **out)
 {
     return hxq_query_open(docs, coll, NULL, out);
+}
+
+hxq_status hxq_dsnap_query_open(hxq_dsnap *s, const char *coll, hxq_query *q, hxq_cursor **out)
+{
+    if (out)
+        *out = NULL;
+    if (!s)
+        return HXQ_E_INVALID;
+    return query_open(s->d, s, coll, q, out);
+}
+
+hxq_status hxq_dsnap_scan(hxq_dsnap *s, const char *coll, hxq_cursor **out)
+{
+    return hxq_dsnap_query_open(s, coll, NULL, out);
+}
+
+/* The document c->key[0..klen) as the cursor sees it, into buf. */
+static hxq_status cursor_get(hxq_cursor *c, uint32_t klen, void *buf, uint32_t cap,
+                             uint32_t *vlen)
+{
+    return c->ds ? hxq_snap_get(c->ds->kv, c->key, klen, buf, cap, vlen)
+                 : hxq_get(c->d->db, c->key, klen, buf, cap, vlen);
 }
 
 /* STREAM: the next candidate that matches, past the offset. */
@@ -1466,13 +1502,13 @@ static hxq_status next_sorted(hxq_cursor *c, const void **id, uint32_t *idlen,
     c->key[2 + c->nlen] = 0;
     memcpy(c->key + 3 + c->nlen, ENTRY_DATA(e) + e->idoff, e->idlen);
     c->val.n = 0;
-    s = hxq_get(c->d->db, c->key, klen, c->val.p, (uint32_t)c->val.cap, &vlen);
+    s = cursor_get(c, klen, c->val.p, (uint32_t)c->val.cap, &vlen);
     if (s == HXQ_E_TOO_LARGE) {
         if (hxq__buf_reserve(&c->val, vlen) != 0) {
             c->val.nomem = 0;
             return HXQ_E_NOMEM;
         }
-        s = hxq_get(c->d->db, c->key, klen, c->val.p, vlen, &vlen);
+        s = cursor_get(c, klen, c->val.p, vlen, &vlen);
     }
     if (s == HXQ_NOT_FOUND)
         s = HXQ_E_CORRUPT; /* it was there, and nothing can delete it */
@@ -1506,7 +1542,10 @@ void hxq_cursor_close(hxq_cursor *cur)
 {
     if (!cur)
         return;
-    cur->d->cursors--;
+    if (cur->ds)
+        cur->ds->cursors--;
+    else
+        cur->d->cursors--;
     if (cur->q)
         cur->q->cursors--;
     cursor_free(cur);

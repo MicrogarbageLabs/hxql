@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1204,3 +1204,90 @@ hxq_status hxq_snap_close(hxq_snap *s);                       /* HXQ_E_BUSY whil
     Mutation checks: 21 of 22 planted bugs caught; two of them only after tests were added for them (a copy's marker not pointing at its checkpoint, which opens fine by reading everything; prefixes that end in 0xFF). The one that survives cannot change a result: not reserving room in the sorted preimages before a write. A failed insert then drops them, and the next step of an iterator builds them again.
 
 Not in this phase: the documents layer's view of a snapshot, snapshots on a shared reader across refreshes, and snapshots kept across a close.
+
+## 20. Phase 14: document snapshots
+
+Decided (2026-12-22): Phase 14 is **document snapshots**: the documents layer's view of a snapshot (collections, gets, scans and queries, with indexes), kept while writes go on, and backups of a documents database from one. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### How it works
+
+* **A document snapshot is a key-value snapshot** (Phase 13) **and the collections as they stood when it was taken**: each one's name, document count, next number id and declared index paths. They are copied from the docs handle when the snapshot is taken *(default)*: memory per collection, not per document. Working them out later from the preimages would cost nothing up front, but every call would pay for it.
+* **Documents are keys**, `00 'd'` *name* `00` *id* (docs/FORMAT.md). So:
+  * a get is `hxq_snap_get` of that key;
+  * a scan is the snapshot's ordered prefix iteration over `00 'd'` *name* `00` (milestone 36), in id order, reading only the collection's keys.
+* **A query without an index** runs over that scan: the same filter, order, offset and limit as `hxq_query_open`, so it gives what the same query gave on the database at the moment.
+* **A query with an index** (milestone 38) merges two sources, as ordered snapshot iteration does:
+  * **the index as it is now**, for the documents unchanged since the snapshot. An index entry is a value key and a record offset. The entry belongs to the snapshot if the document's key has no preimage, since the record it points at is then the snapshot's;
+  * **the documents changed since**, which the snapshot's preimages in key order list (the prefix of the collection). Each is read as the snapshot had it, given its value key, and sorted.
+  * The merge goes in value-key order. A streaming cursor seeks the index again from the last (value key, offset) it gave at every step, so writes between steps are safe. Indexes only choose candidates: the filter decides. So an index declared or dropped since the snapshot changes nothing but speed: the planner uses the indexes built now, and a snapshot never builds one *(default)*.
+* **Snapshot cursors never make writes busy.** A database cursor does, because it walks state that writes change; a snapshot's does not.
+
+### Rules *(default)*
+
+* `hxq_docs_snapshot` is `HXQ_E_BUSY` inside a documents transaction, as `hxq_snapshot` is inside a transaction. It returns `HXQ_E_NOMEM` while the docs handle has collections still to learn (as its other calls do).
+* **While a document snapshot is open:**
+  * document writes, transactions and syncs work, and so do the handle's own cursors;
+  * `hxq_docs_close`, `hxq_docs_compact*` and `hxq_docs_refresh` are `HXQ_E_BUSY` (the key-value rules already say so for compaction, close and refresh);
+  * `hxq_dsnap_close` is `HXQ_E_BUSY` while one of its cursors is open.
+* Queries are made by the docs handle (`hxq_query_new`, `hxq_query_parse`) and opened on either; a query is not changed while a snapshot cursor uses it.
+
+### The API
+
+```c
+typedef struct hxq_dsnap hxq_dsnap;
+hxq_status hxq_docs_snapshot(hxq_docs *docs, hxq_dsnap **out);
+hxq_status hxq_dsnap_close(hxq_dsnap *s);
+hxq_snap  *hxq_dsnap_kv(hxq_dsnap *s);   /* its key-value snapshot: hxq_snap_pos, gets */
+hxq_status hxq_dsnap_coll_info(hxq_dsnap *s, const char *name, uint64_t *count);
+hxq_status hxq_dsnap_coll_at(hxq_dsnap *s, uint32_t i, const char **name, uint64_t *count);
+hxq_status hxq_dsnap_index_at(hxq_dsnap *s, const char *coll, uint32_t i, const char **path);
+hxq_status hxq_dsnap_doc_get(hxq_dsnap *s, const char *coll, const void *id, uint32_t idlen,
+                             void **doc, size_t *len);
+hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *s, const char *coll, const void *id, uint32_t idlen,
+                                  char **json, size_t *len);
+hxq_status hxq_dsnap_scan(hxq_dsnap *s, const char *coll, hxq_cursor **out);
+hxq_status hxq_dsnap_query_open(hxq_dsnap *s, const char *coll, hxq_query *q, hxq_cursor **out);
+/* milestone 38: a copy with the documents' checkpoint section */
+hxq_status hxq_dsnap_copy_to(hxq_dsnap *s, const hxq_storage *dst);
+hxq_status hxq_dsnap_copy_begin(hxq_dsnap *s, const hxq_storage *dst);
+hxq_status hxq_dsnap_copy_step(hxq_dsnap *s, uint64_t budget, int *done);
+hxq_status hxq_dsnap_copy_abort(hxq_dsnap *s);
+```
+
+Cursors are the existing `hxq_cursor` (`hxq_cursor_next`, `hxq_cursor_close`); documents from `hxq_dsnap_doc_get*` are freed with `hxq_doc_free` on the docs handle.
+
+### Milestones (each a separate commit)
+
+37. **Document snapshots**: taking one (the collections copied), the collection and index listings, gets, scans, and queries planned without indexes; the rules. The query model now in `tests/query.c` moves to `tests/query_model.h`, so both suites check against it. Tests (`tests/docsnap.c`, a docs build only):
+    * random documents (`tests/doc_gen.h`) written, replaced and deleted, collections created and dropped, indexes declared and dropped, in transactions committed and rolled back, with several document snapshots open: each equals a model of its moment, by listing, get, scan, and random filters and orders checked against the query model, all along;
+    * a snapshot cursor read with writes after each document;
+    * the rules;
+    * every allocation failing.
+
+    Done. Document snapshots are in `src/hxq_doc.c`, their cursors in `src/hxq_query.c` (the same `hxq_cursor`, with a snapshot to read from). Changes and findings:
+    * **The collections are copied as a transaction saves them**: the copy `hxq_docs_begin` takes for a rollback (names, counts, next ids, index paths, nothing built) now also serves the snapshot.
+    * **A snapshot cursor is a database cursor with a different source**: its collection comes from the snapshot's table, its scan from the snapshot's ordered prefix iterator, and a sorted result's document from `hxq_snap_get`. It counts against the snapshot, not the docs handle, so writes and transactions go on while it is open. Its plan never takes an index (until milestone 38).
+    * **The rules came almost free**: compaction and a shared reader's refresh were already `HXQ_E_BUSY` under the key-value snapshot. Only `hxq_docs_close` (the snapshot points at the handle) and taking one in a transaction needed checks of their own.
+    * **The query model moved to `tests/query_model.h`**: the pool of values, the random documents and filters, their QL text and the model's verdicts and orders. Its set function takes the documents to judge, so a suite can keep a model per moment.
+
+    Tests:
+    * `tests/docsnap.c` (5):
+      * up to three snapshots open over 40 rounds of random writes (documents put and deleted, a second collection filled and dropped, indexes declared and dropped, a third of the transactions rolled back): each checked after every round by its collections and counts, index declarations, every get (CBOR and JSON), its scans (one collection maybe dropped since), and six random queries (filters, orders, limits, offsets, and the same in the QL);
+      * a scan, a streamed query and a sorted one read with writes and transactions after every document;
+      * the rules, and a shared reader whose refresh waits for its snapshot;
+      * every allocation failing (87 points, from each and alone).
+
+    Mutation checks: 14 of 17 planted bugs caught; one of them (a snapshot taken without first learning a shared reader's stale collections) only after `tests/docshared.c` took snapshots in its allocation-failure runs. The three that survive cannot change a result:
+    * no check for a documents transaction: the key-value snapshot inside it is `HXQ_E_BUSY` anyway;
+    * a get not checking that the snapshot had the collection: a collection it did not have has no keys in it;
+    * a scan's prefix without its closing `00`: candidates outside the collection are passed over anyway, so it only reads more.
+38. **Indexed snapshot queries and backups**:
+    * the planner's index plans on a snapshot (the merge above), in each mode (stream, sorted, grouped): every query of the random tests run again with every path indexed must give the same results;
+    * `hxq_dsnap_copy_*`: the key-value copy, with the checkpoint's documents section written from the snapshot's collections, so a docs open of the copy starts from it;
+    * the tool's `backup` attaches a docs handle again and copies through it.
+    * Tests:
+      * `tests/docsnap.c`: indexed and unindexed results equal, through writes between cursor steps; a copy whose docs open from its section equals one that learned everything; a replica from a synced copy;
+      * `tests/crash.c`: a document copy cut by a power cut;
+      * `tests/tool.c`: a backup of documents.
+
+Not in this phase: writes through a snapshot, a snapshot that builds indexes of its own, and snapshots kept across a close.

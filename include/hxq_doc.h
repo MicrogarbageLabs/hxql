@@ -376,5 +376,48 @@ hxq_status hxq_cursor_next(hxq_cursor *cur, const void **id, uint32_t *idlen,
 
 void hxq_cursor_close(hxq_cursor *cur);
 
+/* ---- document snapshots ------------------------------------------------------------ */
+
+/*
+ * A document snapshot: the documents as they are now (a key-value
+ * snapshot, hxql.h) and the collections as they are now (names, counts,
+ * index declarations), kept while writes go on. Gets, scans and queries
+ * on it give what they gave on the database at the moment it was taken.
+ *
+ * HXQ_E_BUSY inside a transaction. While one is open, document writes and
+ * transactions work as usual; hxq_docs_close, compaction and
+ * hxq_docs_refresh are HXQ_E_BUSY. Its cursors never make writes busy;
+ * hxq_dsnap_close is HXQ_E_BUSY while one is open. A write may be
+ * HXQ_E_NOMEM for the snapshot's record of what it replaced, before
+ * anything is written.
+ */
+typedef struct hxq_dsnap hxq_dsnap;
+hxq_status hxq_docs_snapshot(hxq_docs *docs, hxq_dsnap **out);
+hxq_status hxq_dsnap_close(hxq_dsnap *s);
+
+/* Its key-value snapshot: hxq_snap_pos, hxq_snap_get and the rest (not
+ * hxq_snap_close: hxq_dsnap_close closes it). */
+hxq_snap *hxq_dsnap_kv(hxq_dsnap *s);
+
+/* As hxq_coll_info, hxq_coll_at and hxq_index_at, at the snapshot. */
+hxq_status hxq_dsnap_coll_info(hxq_dsnap *s, const char *name, uint64_t *count);
+hxq_status hxq_dsnap_coll_at(hxq_dsnap *s, uint32_t i, const char **name, uint64_t *count);
+hxq_status hxq_dsnap_index_at(hxq_dsnap *s, const char *coll, uint32_t i, const char **path);
+
+/* As hxq_doc_get and hxq_doc_get_json, at the snapshot (hxq_doc_free on
+ * its docs handle frees what they give). */
+hxq_status hxq_dsnap_doc_get(hxq_dsnap *s, const char *coll, const void *id, uint32_t idlen,
+                             void **doc, size_t *len);
+hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *s, const char *coll, const void *id,
+                                  uint32_t idlen, char **json, size_t *len);
+
+/*
+ * As hxq_doc_scan and hxq_query_open, at the snapshot: q is a query of
+ * the snapshot's docs handle. A scan goes in id order. A query plans
+ * without indexes (a scan of the collection's keys).
+ */
+hxq_status hxq_dsnap_scan(hxq_dsnap *s, const char *coll, hxq_cursor **out);
+hxq_status hxq_dsnap_query_open(hxq_dsnap *s, const char *coll, hxq_query *q, hxq_cursor **out);
+
 #endif /* HXQ_ENABLE_DOCS */
 #endif /* HXQ_DOC_H */

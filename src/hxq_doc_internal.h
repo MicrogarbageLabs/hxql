@@ -243,7 +243,24 @@ struct hxq_docs
                          collections again ran out of memory: every call
                          tries again first */
     hxq_buf sect;     /* the section for the store's checkpoints */
+    uint32_t dsnaps;  /* document snapshots open (hxq_docs_close waits) */
 };
+
+/* A document snapshot: a key-value snapshot, and the collections as they
+ * were when it was taken (their indexes declared, never built). */
+struct hxq_dsnap
+{
+    hxq_docs *d;
+    hxq_snap *kv;
+    hxq__collection *c;
+    uint32_t n;
+    uint32_t cursors; /* its cursors open (hxq_dsnap_close waits) */
+};
+
+/* The snapshot's collection called name; HXQ_NOT_FOUND if it had none. */
+hxq_status hxq__dsnap_coll(hxq_dsnap *s, const char *name, const hxq__collection **c);
+/* Every document key of a collection in the snapshot, in key order. */
+hxq_status hxq__dsnap_iter(hxq_dsnap *s, const char *name, uint32_t nlen, hxq_iter **it);
 
 /* Free every index of collection c (declared and built). */
 void hxq__docs_ix_free(hxq_docs *d, hxq__collection *c);

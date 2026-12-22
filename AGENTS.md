@@ -47,10 +47,11 @@ its milestones in order, one commit each.
   Makefile's `DOCS=1`, the default); its sources compile to nothing
   without it, and `make test DOCS=0` must keep passing. `tests/doc_gen.h`
   makes random documents, each in two encodings. Its allocation sweeps
-  live in its own suites (`tests/docs.c`, `tests/query.c`), not nomem.c.
+  live in its own suites (`tests/docs.c`, `tests/query.c`,
+  `tests/docsnap.c`), not nomem.c.
 - `docs/QUERY.md` is normative for the query language and the meaning of
   queries. `tests/query.c` checks random filters and orders against a
-  model of those rules written in the test, and each one again written in
+  model of those rules (`tests/query_model.h`), and each one again written in
   the QL, and again on a database with indexes; `tests/ql.c` checks the
   grammar and the errors, `tests/dindex.c` the indexes and the planner.
   A change to the rules changes QUERY.md, the model and the code
@@ -102,6 +103,11 @@ its milestones in order, one commit each.
   a synced one, replicate on to the database; its ordered iterators are
   checked against the sorted model with writes between steps.
   `tests/crash.c` cuts the power in the middle of a copy.
+- `tests/docsnap.c` covers document snapshots (a docs build only): several
+  open at once through random document writes, collections made and
+  dropped, indexes declared and dropped, and transactions; each equal to
+  a model of its moment by listing, get, scan and random queries against
+  the query model, all along. Their cursors never make writes busy.
 - `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
   simulated NOR flash that counts any program over a byte that is not
   erased (there must be none) and cuts the power mid-program or erase;

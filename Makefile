@@ -74,7 +74,7 @@ T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
 TEST_SUITES := core format lz compress index storage flash kv txn shared ckpt ordered feed replica compact snapshot tool nomem crash lockfcntl
 ifeq ($(DOCS),1)
-TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt
+TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt docsnap
 endif
 
 SRC_core   := tests/core.c $(CORE)
@@ -110,6 +110,7 @@ SRC_dindex  := tests/dindex.c $(CORE)
 SRC_doctxn  := tests/doctxn.c $(CORE)
 SRC_docshared := tests/docshared.c $(CORE)
 SRC_docckpt := tests/docckpt.c $(CORE)
+SRC_docsnap := tests/docsnap.c $(CORE)
 
 # hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
 # depfiles name every test binary)

@@ -6,7 +6,8 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** thirteen phases are done.
+**Status:** thirteen phases are done, and the fourteenth (document
+snapshots) has begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -121,7 +122,9 @@ one.
   `hxq_snap_copy_to` (or `_begin` / `_step`) copies it, compacted, into
   another storage while writes go on: a backup. Taken right after a sync,
   the copy is a replica at the snapshot's feed position (`hxq_snap_pos`),
-  so `hxq_replicate` carries it on from there.
+  so `hxq_replicate` carries it on from there. `hxq_docs_snapshot` does
+  the same for documents: collections, gets, scans and queries as they
+  were, with cursors that never make writes busy.
 * **Ordered iteration costs memory.** `hxq_iter_open` walks the log in no
   order. A range or prefix iterator goes in key order (bytewise; write
   numbers big-endian), on an ordered index the first one builds and every

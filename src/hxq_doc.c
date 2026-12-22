@@ -106,14 +106,14 @@ static int name_cmp(const char *a, uint32_t al, const char *b, uint32_t bl)
     return r ? r : al < bl ? -1 : al > bl;
 }
 
-/* Where name is, or would go: *found says which. */
-static uint32_t coll_find(const hxq_docs *d, const char *name, uint32_t len,
-                          int *found)
+/* Where name is in c[0..n), or would go: *found says which. */
+static uint32_t find_in(const collection *c, uint32_t n, const char *name, uint32_t len,
+                        int *found)
 {
-    uint32_t lo = 0, hi = d->n;
+    uint32_t lo = 0, hi = n;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
-        int r = name_cmp(d->c[mid].name, d->c[mid].len, name, len);
+        int r = name_cmp(c[mid].name, c[mid].len, name, len);
         if (r == 0) {
             *found = 1;
             return mid;
@@ -125,6 +125,12 @@ static uint32_t coll_find(const hxq_docs *d, const char *name, uint32_t len,
     }
     *found = 0;
     return lo;
+}
+
+static uint32_t coll_find(const hxq_docs *d, const char *name, uint32_t len,
+                          int *found)
+{
+    return find_in(d->c, d->n, name, len, found);
 }
 
 static collection *coll_get(hxq_docs *d, const char *name, uint32_t len)
@@ -281,27 +287,34 @@ static hxq_status coll_copy(hxq_docs *d, const collection *c, collection *o)
     return HXQ_OK;
 }
 
-static hxq_status saved_take(hxq_docs *d)
+/* A copy of the collections, their indexes declared but not built. */
+static hxq_status colls_take(hxq_docs *d, collection **out, uint32_t *n)
 {
+    collection *c;
     uint32_t i;
-    d->saved = NULL;
-    d->nsaved = 0;
+    *out = NULL;
+    *n = 0;
     if (d->n == 0)
         return HXQ_OK;
-    d->saved = (collection *)hxq__alloc_array(d->mem, d->n, sizeof *d->saved);
-    if (!d->saved)
+    c = (collection *)hxq__alloc_array(d->mem, d->n, sizeof *c);
+    if (!c)
         return HXQ_E_NOMEM;
-    memset(d->saved, 0, (size_t)d->n * sizeof *d->saved);
+    memset(c, 0, (size_t)d->n * sizeof *c);
     for (i = 0; i < d->n; i++) {
-        hxq_status s = coll_copy(d, &d->c[i], &d->saved[i]);
+        hxq_status s = coll_copy(d, &d->c[i], &c[i]);
         if (s != HXQ_OK) {
-            colls_free(d, d->saved, i + 1, d->n);
-            d->saved = NULL;
+            colls_free(d, c, i + 1, d->n);
             return s;
         }
     }
-    d->nsaved = d->n;
+    *out = c;
+    *n = d->n;
     return HXQ_OK;
+}
+
+static hxq_status saved_take(hxq_docs *d)
+{
+    return colls_take(d, &d->saved, &d->nsaved);
 }
 
 /* The copy becomes the collections; needs no memory. */
@@ -823,7 +836,7 @@ hxq_status hxq_docs_close(hxq_docs *docs)
 {
     if (!docs)
         return HXQ_OK;
-    if (docs->cursors || docs->queries)
+    if (docs->cursors || docs->queries || docs->dsnaps)
         return HXQ_E_BUSY;
     if (docs->txn)
         hxq_docs_rollback(docs);
@@ -1534,6 +1547,206 @@ hxq_status hxq__docs_coll(hxq_docs *d, const char *name,
         return s;
     *c = coll_get(d, name, nlen);
     return *c ? HXQ_OK : HXQ_NOT_FOUND;
+}
+
+/* ---- document snapshots ------------------------------------------------------------- */
+
+hxq_status hxq_docs_snapshot(hxq_docs *docs, hxq_dsnap **out)
+{
+    hxq_dsnap *ds;
+    hxq_status s;
+    if (!out)
+        return HXQ_E_INVALID;
+    *out = NULL;
+    if (!docs)
+        return HXQ_E_INVALID;
+    if (docs->txn)
+        return HXQ_E_BUSY; /* committed state only */
+    s = fresh(docs);
+    if (s != HXQ_OK)
+        return s;
+    ds = (hxq_dsnap *)hxq__alloc(docs->mem, sizeof *ds);
+    if (!ds)
+        return HXQ_E_NOMEM;
+    memset(ds, 0, sizeof *ds);
+    ds->d = docs;
+    s = colls_take(docs, &ds->c, &ds->n);
+    if (s == HXQ_OK)
+        s = hxq_snapshot(docs->db, &ds->kv);
+    if (s != HXQ_OK) {
+        colls_free(docs, ds->c, ds->n, ds->n);
+        hxq__free(docs->mem, ds, sizeof *ds);
+        return s;
+    }
+    docs->dsnaps++;
+    *out = ds;
+    return HXQ_OK;
+}
+
+hxq_status hxq_dsnap_close(hxq_dsnap *ds)
+{
+    hxq_docs *d;
+    hxq_status s;
+    if (!ds)
+        return HXQ_OK;
+    if (ds->cursors)
+        return HXQ_E_BUSY;
+    s = hxq_snap_close(ds->kv); /* (busy while its own iterators are open) */
+    if (s != HXQ_OK)
+        return s;
+    d = ds->d;
+    colls_free(d, ds->c, ds->n, ds->n);
+    hxq__free(d->mem, ds, sizeof *ds);
+    d->dsnaps--;
+    return HXQ_OK;
+}
+
+hxq_snap *hxq_dsnap_kv(hxq_dsnap *ds)
+{
+    return ds ? ds->kv : NULL;
+}
+
+static collection *dsnap_get(hxq_dsnap *ds, const char *name, uint32_t len)
+{
+    int found;
+    uint32_t i = find_in(ds->c, ds->n, name, len, &found);
+    return found ? &ds->c[i] : NULL;
+}
+
+hxq_status hxq__dsnap_coll(hxq_dsnap *ds, const char *name, const hxq__collection **c)
+{
+    uint32_t nlen;
+    hxq_status s = name_ok(name, &nlen);
+    if (s != HXQ_OK)
+        return s;
+    *c = dsnap_get(ds, name, nlen);
+    return *c ? HXQ_OK : HXQ_NOT_FOUND;
+}
+
+hxq_status hxq__dsnap_iter(hxq_dsnap *ds, const char *name, uint32_t nlen, hxq_iter **it)
+{
+    uint8_t p[3 + NAME_MAX_BYTES];
+    p[0] = 0; /* 00 'd' name 00: the collection's document keys */
+    p[1] = 'd';
+    memcpy(p + 2, name, nlen);
+    p[2 + nlen] = 0;
+    return hxq_snap_iter_open_prefix(ds->kv, p, 3 + nlen, 0, it);
+}
+
+hxq_status hxq_dsnap_coll_info(hxq_dsnap *ds, const char *name, uint64_t *count)
+{
+    const collection *c;
+    hxq_status s;
+    if (!ds)
+        return HXQ_E_INVALID;
+    s = hxq__dsnap_coll(ds, name, &c);
+    if (s == HXQ_OK && count)
+        *count = c->count;
+    return s;
+}
+
+hxq_status hxq_dsnap_coll_at(hxq_dsnap *ds, uint32_t i, const char **name, uint64_t *count)
+{
+    if (!ds)
+        return HXQ_E_INVALID;
+    if (i >= ds->n)
+        return HXQ_NOT_FOUND;
+    if (name)
+        *name = ds->c[i].name;
+    if (count)
+        *count = ds->c[i].count;
+    return HXQ_OK;
+}
+
+hxq_status hxq_dsnap_index_at(hxq_dsnap *ds, const char *coll, uint32_t i, const char **path)
+{
+    const collection *c;
+    hxq_status s;
+    if (!ds)
+        return HXQ_E_INVALID;
+    s = hxq__dsnap_coll(ds, coll, &c);
+    if (s != HXQ_OK)
+        return s;
+    if (i >= c->nix)
+        return HXQ_NOT_FOUND;
+    if (path)
+        *path = c->ix[i].text;
+    return HXQ_OK;
+}
+
+/* The snapshot's document into d->buf. */
+static hxq_status dsnap_fetch(hxq_dsnap *ds, const char *name, const void *id, uint32_t idlen)
+{
+    hxq_docs *d = ds->d;
+    uint32_t nlen, klen, vlen = 0;
+    hxq_status s = name_ok(name, &nlen);
+    if (s == HXQ_OK)
+        s = doc_key(d, name, nlen, id, idlen, &klen);
+    if (s == HXQ_OK && !dsnap_get(ds, name, nlen))
+        s = HXQ_NOT_FOUND;
+    if (s == HXQ_OK)
+        s = hxq_snap_get(ds->kv, d->key, klen, NULL, 0, &vlen);
+    if (s == HXQ_E_TOO_LARGE) { /* it has a value: now read it */
+        d->buf.n = 0;
+        if (hxq__buf_reserve(&d->buf, vlen) != 0) {
+            d->buf.nomem = 0;
+            return HXQ_E_NOMEM;
+        }
+        s = hxq_snap_get(ds->kv, d->key, klen, d->buf.p, vlen, &vlen);
+        d->buf.n = vlen;
+    } else if (s == HXQ_OK) {
+        s = HXQ_E_CORRUPT; /* an empty value is no document */
+    }
+    return s;
+}
+
+hxq_status hxq_dsnap_doc_get(hxq_dsnap *ds, const char *coll, const void *id, uint32_t idlen,
+                             void **doc, size_t *len)
+{
+    uint8_t *b;
+    hxq_status s;
+    if (!ds || !doc)
+        return HXQ_E_INVALID;
+    *doc = NULL;
+    s = dsnap_fetch(ds, coll, id, idlen);
+    if (s != HXQ_OK)
+        return s;
+    b = block_alloc(ds->d, ds->d->buf.n);
+    if (!b)
+        return HXQ_E_NOMEM;
+    memcpy(b, ds->d->buf.p, ds->d->buf.n);
+    *doc = b;
+    if (len)
+        *len = ds->d->buf.n;
+    return HXQ_OK;
+}
+
+hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *ds, const char *coll, const void *id,
+                                  uint32_t idlen, char **json, size_t *len)
+{
+    hxq_docs *d;
+    uint8_t *b;
+    hxq_status s;
+    if (!ds || !json)
+        return HXQ_E_INVALID;
+    *json = NULL;
+    d = ds->d;
+    s = dsnap_fetch(ds, coll, id, idlen);
+    if (s != HXQ_OK)
+        return s;
+    d->json.n = 0;
+    s = hxq__cbor_to_json(d->mem, d->buf.p, d->buf.n, HXQ_DOC_MAX_DEPTH, &d->json);
+    if (s != HXQ_OK)
+        return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
+    b = block_alloc(d, d->json.n + 1);
+    if (!b)
+        return HXQ_E_NOMEM;
+    memcpy(b, d->json.p, d->json.n);
+    b[d->json.n] = 0;
+    *json = (char *)b;
+    if (len)
+        *len = d->json.n;
+    return HXQ_OK;
 }
 
 #else
