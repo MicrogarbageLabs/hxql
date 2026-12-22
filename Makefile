@@ -25,7 +25,7 @@ INC    := -Iinclude -I$(HXDS)/include -I$(HXDS)/src
 B      := build
 CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c src/hxq_storage_flash.c \
           src/hxq_storage_ram.c src/hxq_storage_file.c src/hxq_db.c src/hxq_ordered.c \
-          src/hxq_feed.c
+          src/hxq_feed.c src/hxq_lz.c
 # The documents layer (Phase 3): DOCS=1 (the default here) builds it in with
 # -DHXQ_ENABLE_DOCS; DOCS=0 is the KV store alone. Its sources compile to
 # nothing without the define, so compiling src/*.c by hand works either way.
@@ -72,13 +72,15 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
-TEST_SUITES := core format index storage flash kv txn shared ckpt ordered feed replica compact tool nomem crash lockfcntl
+TEST_SUITES := core format lz compress index storage flash kv txn shared ckpt ordered feed replica compact tool nomem crash lockfcntl
 ifeq ($(DOCS),1)
 TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt
 endif
 
 SRC_core   := tests/core.c $(CORE)
 SRC_format := tests/format.c $(CORE)
+SRC_lz     := tests/lz.c $(CORE)
+SRC_compress := tests/compress.c $(CORE)
 SRC_index  := tests/index.c $(CORE)
 SRC_storage := tests/storage.c $(CORE)
 SRC_flash   := tests/flash.c $(CORE)

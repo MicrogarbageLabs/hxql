@@ -51,7 +51,11 @@ uint64_t hxq__get_u64(const uint8_t *p);
  * the concatenation. */
 uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 
-#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 4 are read */
+#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 5 are read */
+#define HXQ_FORMAT_COMPRESSED 5 /* 5.0: a database that compresses values */
+#define HXQ_FORMAT_MAJOR_MAX 5
+#define HXQ_REC_COMPRESSED 0x01 /* record flags (5.0): a PUT's value is compressed:
+                                   u32 its length, then the stream (hxq_lz.c) */
 #define HXQ_FORMAT_MINOR 1 /* 4.1: the log's epoch in the header (bytes 16..23) */
 #define HXQ_HEADER_SIZE 32
 #define HXQ_RECORD_HEADER_SIZE 20
@@ -116,6 +120,10 @@ hxq_status hxq__record_encode(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
 hxq_status hxq__record_encode_txn(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
                                   uint64_t txn, const void *key, uint32_t klen,
                                   const void *val, uint32_t vlen);
+/* With record flags (5.0: HXQ_REC_COMPRESSED on a PUT, val the stored value). */
+hxq_status hxq__record_encode_flags(uint8_t out[HXQ_RECORD_HEADER_SIZE], uint8_t op,
+                                    uint8_t flags, uint64_t txn, const void *key,
+                                    uint32_t klen, const void *val, uint32_t vlen);
 
 /*
  * Parse and check a record header of a file of format `major` before
@@ -161,6 +169,33 @@ hxq_status hxq__commit_check(const uint8_t in[HXQ_COMMIT_SIZE], uint64_t txn,
 hxq_status hxq__record_verify(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
                               const hxq_record *r, const void *key,
                               const void *val);
+
+/* ---- the value codec (hxq_lz.c), format 5.0 ------------------------------ */
+
+#define HXQ_LZ_HASH_BITS 12
+#define HXQ_LZ_TABLE (1u << HXQ_LZ_HASH_BITS) /* entries (uint32) of an encoder's table */
+
+/* in[0..n) compressed into out[0..cap): 0 and *outn, or -1 if it does not
+ * fit in cap. table: HXQ_LZ_TABLE entries, any contents (never cleared). */
+int hxq__lz_encode(uint32_t *table, const uint8_t *in, size_t n, uint8_t *out, size_t cap,
+                   size_t *outn);
+
+/* A decoder's input: `left` bytes, pulled through fill in chunks. */
+typedef hxq_status (*hxq__lz_fill_fn)(void *ctx, uint8_t *buf, size_t n);
+typedef struct hxq__lz_src
+{
+    hxq__lz_fill_fn fill;
+    void *ctx;
+    uint64_t left;   /* bytes not yet pulled */
+    hxq_status err;  /* a fill's failure */
+    size_t pos, len; /* in buf */
+    uint8_t buf[256];
+} hxq__lz_src;
+
+/* The whole of src decoded into exactly out[0..out_len). HXQ_E_CORRUPT for
+ * a stream that does not (it never reads or writes out of bounds), or the
+ * fill's error. */
+hxq_status hxq__lz_decode(hxq__lz_src *src, uint8_t *out, size_t out_len);
 
 /* ---- the key index (hxq_index.c), on hxds' avlhash --------------------- */
 
@@ -419,6 +454,13 @@ hxq_status hxq__db_feed_view(hxq_db *db, uint64_t *epoch, uint64_t *synced);
  * compaction and a refresh onto a compacted file are HXQ_E_BUSY. */
 hxq_status hxq__db_feeds(hxq_db *db, int delta);
 uint16_t hxq__db_major(const hxq_db *db);
+
+/* A PUT record's value: its length as put (a compressed one's stored
+ * prefix), and the value itself into buf (that many bytes), its record's
+ * CRC checked and a compressed one decoded. */
+hxq_status hxq__db_value_len(hxq_db *db, uint64_t off, const hxq_record *r, uint32_t *len);
+hxq_status hxq__db_value(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                         const hxq_record *r, void *buf);
 
 /* Whether the ordered index is built (so that a prefix iterator costs only
  * the keys it gives). */

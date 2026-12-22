@@ -78,6 +78,9 @@ typedef struct hxq_options
                                      grew this much (and twice the last
                                      checkpoint's size) since the last one;
                                      0 = 8 MiB, HXQ_CHECKPOINT_NEVER = never */
+    uint32_t compress_min;        /* compress values at least this long (format
+                                     5.0: a new database is created so; see
+                                     hxq_stats.compress_in); 0 = never */
     uint32_t compact_step_bytes;  /* while an incremental compaction is in
                                      progress (hxq_compact_begin), every put
                                      and delete also does a step of this
@@ -280,6 +283,9 @@ typedef struct hxq_stats
                                  of the log read so far */
     uint64_t compact_left;    /* ... and still to read (writes add to it);
                                  both 0 with none in progress */
+    uint64_t compress_in;     /* bytes of values this handle's puts stored
+                                 compressed ... */
+    uint64_t compress_out;    /* ... and what they took (prefix included) */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */

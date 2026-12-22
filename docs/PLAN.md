@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -996,3 +996,88 @@ Decided (2026-12-21): Phase 11 is **incremental compaction**: a compaction done 
     Mutation checks: 14 of 16 planted bugs caught, 1 after a test was added. Dropping the documents step's own cursor check survived at first: a cursor reading through a secondary index holds no store iterator, so the store's busy rule did not stop the step, and a switch would free the index under it. The test now holds such a cursor (checked to be using the index) across a step. The two that survive are in the tool: the plain branch of `compact STEP`, which a build with documents never takes, and the tool's copy of the flash storage after the switch, which nothing uses before the command ends.
 
 Not in this phase: compacting in place (without a second copy's space), compaction choosing its own time, and compacting part of the log.
+
+## 18. Phase 12: value compression
+
+Decided (2026-12-21): Phase 12 is **value compression**: values stored compressed, record by record, when that saves space, with a small codec of hxql's own (no dependencies), transparent to every read. Space is what an embedded store, and above all flash, runs out of first. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### The format: 5.0, only for databases that compress
+
+* **Why a major**: a compressed value needs a mark on its record, and the only room is the record flags byte. Every reader since 1.0 refuses a record with nonzero flags (FORMAT.md, Checks), so a reader of 4.x would call a compressed record corrupt. A minor may only add what older readers can skip, so this is **5.0**.
+* **Only when asked** *(default)*: a database becomes 5.0 only when compression is turned on, so everyone else keeps writing 4.1 files that older versions read.
+  * A new database opened with compression on is created as 5.0.
+  * An existing 4.x database stays as it is, and its puts are stored uncompressed, until a compaction with compression on rewrites it as 5.0 (milestone 34).
+  * hxql reads 1.0 to 5.0.
+* **The record**: flags bit 0 set on a PUT means its value is compressed. The stored value is the value's length (u32, little-endian), then the compressed stream. `vlen` in the header is the stored size, and the CRC covers the stored bytes, as for any record. In 5.0:
+  * any other flag bit, or the bit on a record that is not a PUT, is corrupt;
+  * a decoded length over the handle's `max_value_len`, or a stream that does not decode to exactly that length, is corrupt.
+* **The codec** (FORMAT.md will specify it normatively, and `tests/format.c` pins example bytes): an LZ77 block format in the style of LZ4.
+  * The stream is a sequence of runs. Each run is a token byte (literal count in the high nibble, match length minus 4 in the low one, 15 meaning more bytes follow, each adding up to 255), then the literals, then a match: a 2-byte little-endian offset back into the output (1 to 65535, never before its start) and the extra length bytes.
+  * The last run has literals only.
+  * Decoding needs no memory but the output: a match copies from bytes already written, so a value decodes straight into the caller's buffer, the stream read through the store in chunks.
+  * Encoding uses a hash table of 4096 entries (16 KiB), allocated once per handle when compression is on.
+
+### Writing
+
+* **The option** `hxq_options.compress_min`: values at least this long are compressed (0, the default: never). The handle's compressor state is allocated at open.
+* **Stored compressed only when smaller** *(default)*: the stream plus its 4-byte length must be smaller than the value, by at least 1/16 of it. Otherwise the value is stored as it is, flags 0.
+* **Memory**: a put compresses into a buffer from the handle's allocator. `HXQ_E_NOMEM` there fails the put with nothing written, as every allocation failure does *(default)*.
+* **Stats**: `hxq_stats` gains `compress_in` and `compress_out`: the bytes of values this handle's puts compressed, and what they became.
+
+### Reading (transparent)
+
+* `hxq_get` and `hxq_get_alloc`, `hxq_iter_next` and `hxq_iter_value` (plain and ordered), the change feed, the documents layer (gets, scans, indexes, cursors) and the tool all give the value as it was put.
+* Lengths reported are the value's own: `hxq_get`'s `*vlen`, the iterator's and the feed's `vlen`.
+* Reading a compressed value's length reads its first 4 bytes. Checking it, as every read does, reads the whole stored record for its CRC and decodes it.
+* Compaction copies a compressed record as it is (milestone 34 adds recompressing). Checkpoints and the live-bytes total count stored sizes, which is what space means.
+
+### Milestones (each a separate commit)
+
+33. **The codec, format 5.0 and transparent reads**: `src/hxq_lz.c` (encode, decode), the record flag, `compress_min`, compression on put, every read path, and the stats. Tests:
+    * `tests/lz.c`: the codec on random, repetitive and structured data of every length from 0 to 70 KiB, and pinned streams; the decoder never writes or reads out of bounds, on truncated, garbled and hostile streams (fuzzed, under the sanitizers);
+    * `tests/format.c`: a 5.0 header and a compressed record, golden; the checks on flags;
+    * `tests/compress.c`: a random model with compression on, mixed compressed and uncompressed values, through every read path (get, iterators, the ordered index, the feed, a replica, documents), reopens, checkpoints and compactions; a 4.1 database opened with compression on stays 4.1 and writes plainly;
+    * `tests/crash.c`: power cuts with compression on;
+    * `tests/nomem.c`: compression in its script.
+
+    Done. `src/hxq_lz.c` is the codec. The store decodes in `read_value`, which every read goes through: gets, iterators, `hxq__db_read_at` (the documents layer), and the feed through `hxq__db_value`. It gets a value's length as put from `value_len`. Changes and findings:
+    * **The 5.0 header is 4.1's with major 5 and minor 0**: the epoch is where 4.1 keeps it. `HXQ_FORMAT_MAJOR` stays 4, what new databases are written as; `new_major` makes it 5 when `compress_min` is set, or when a compaction copies a 5.0 database (whose compressed records it copies as they are, until milestone 34).
+    * **A compressed value over the handle's `max_value_len` is `HXQ_E_TOO_LARGE`, not corrupt** *(changed from the plan)*. That is what a plain record over the limit is at open; an open cannot see the length inside a compressed value without reading it.
+    * **Decoding streams the stored bytes through the CRC**: a 256-byte source buffer pulls from the store and adds to the record's CRC as it goes, so a value of any size decodes straight into the caller's buffer with no memory of its own, and its CRC is checked in the same pass. A stream that decodes but does not end where its record does is corrupt.
+    * **The encoder's table is never cleared**: an entry left by an earlier value is only a candidate, checked against the bytes before use, so a put pays for its own bytes only.
+    * **The key index keeps stored sizes** (`live_bytes` and checkpoints count what is on disk); the iterator and the feed report the length as put.
+    * **Two tests used major 5 for "a format from the future"**; they use 6 now.
+
+    Tests:
+    * `tests/lz.c` (5):
+      * round trips of five kinds of data (random, one byte, a pattern, text-like words, runs and noise) at about 450 lengths each up to 70 000 bytes: text comes to 47%, repetition to under 1%, noise grows 0.4% (and is stored plain);
+      * matches exactly 65 535 back, and just past it; long runs and literals; a cap too small;
+      * two pinned streams;
+      * nine hand-made bad streams;
+      * 20 000 streams cut short, bit-flipped, or noise, decoded into heap blocks exactly their claimed length, under the sanitizers.
+    * `tests/format.c`: the 5.0 header and a compressed record, golden; what a database with compression writes, byte for byte; the record checks on flags; major 5 read, 6 refused.
+    * `tests/compress.c` (7):
+      * a model through get, get_alloc, both iterators and the feed, across reopens (plain and full-check), compactions whole and in steps (5.0 stays 5.0): 83 KB of values stored in 36 KB;
+      * replicas both ways (a plain replica of a compressing primary, and the reverse);
+      * a 4.1 database opened with compression on stays 4.1 and writes plainly; a 5.0 one opened without it reads its values and writes plainly;
+      * a value over a handle's limit;
+      * damage in a compressed stream (a get and a full-check open find it);
+      * documents with an indexed query;
+      * every allocation failing (a failed put changes no stat).
+    * `tests/crash.c`: a third of the 3000 trials compress, with compressible values half the time; 896 of them stored compressed values, and every recovery was right.
+    * `tests/nomem.c`: `ON_RAM_COMPRESSED`, its script with `compress_min` 16, swept both ways.
+
+    Mutation checks: 25 of 27 planted bugs caught, 5 of them after tests were added:
+    * the encoder's farthest offset: random data never kept the table's entry 65 535 back alive, so an encoder allowed 65 536 (stored as 0) went unseen. The new test builds an input that keeps it: a pattern, one long run of a single byte, the pattern again;
+    * the 1/16 rule, and `compress_min`;
+    * the key index counting the value as put instead of as stored (a compaction rebuilds it from the records and hid it; the test now checks the live total grows by what the log grew);
+    * an iterator over a value past the handle's limit.
+
+    The two that survive cannot change a result: the decoder's early stop on a length longer than any output (the output bounds catch the same streams), and a flag check that a DELETE could never reach (its `vlen` is 0).
+34. **Using it**:
+    * **Compaction with compression on**: compresses what it copies, and upgrades a 4.x database to 5.0. With it off, it decompresses, and writes 4.1 again if nothing compressed is left *(default)*.
+    * **The tool**: a `--compress MIN` option, and `info` showing the space compression saves.
+    * **Flash**: a bank holds more (a test of how much more, on text-like data).
+    * **README and an example.**
+
+Not in this phase: compressing keys, compressing across records (a shared dictionary), other codecs, and choosing per collection.

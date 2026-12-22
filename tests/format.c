@@ -215,7 +215,11 @@ HXTEST(header_versions)
     reseal(b);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
 
-    hxq__put_u16(b + 8, 5); /* a newer major is refused */
+    hxq__put_u16(b + 8, 5); /* and 5 (compressed values) */
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+
+    hxq__put_u16(b + 8, 6); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -650,6 +654,103 @@ HXTEST(format4_checkpoint_record)
     memcpy(b, golden_ckpt60, sizeof b);
     b[0] = 6; /* no op 6 */
     HXCHECK_EQ_INT(hxq__record_decode(b, 4, 64, 64, BIG, &r), HXQ_E_CORRUPT);
+}
+
+/* ---- 5.0: compressed values --------------------------------------------------- */
+
+static const uint8_t golden_header5[HXQ_HEADER_SIZE] = {
+    'H', 'X', 'Q', 'L', 'D', 'B', 0, 1, /* magic */
+    5, 0, 0, 0,                         /* major 5, minor 0 */
+    0, 0, 0, 0,                         /* flags */
+    0, 0, 0, 0, 0, 0, 0, 0,             /* epoch 0 */
+    0, 0, 0, 0,                         /* reserved */
+    0x19, 0xF2, 0x2A, 0x13,             /* CRC32C of 0..27 */
+};
+
+/* PUT "key" = "abc" x 35 bytes, compressed: its length, then the stream */
+static const uint8_t golden_compressed[] = {
+    0x01, 0x01, 0x03, 0x00, 0x0C, 0x00, 0x00, 0x00, /* PUT, compressed, klen 3, vlen 12 */
+    0, 0, 0, 0, 0, 0, 0, 0,                         /* txn 0 */
+    0x42, 0x94, 0xEF, 0x96,                         /* CRC32C */
+    'k', 'e', 'y',
+    35, 0, 0, 0,                                    /* the value's length */
+    0x3F, 'a', 'b', 'c', 0x03, 0x00, 0x0D,          /* 3 literals; 32 from 3 back */
+    0x00,                                           /* the last run: nothing */
+};
+
+HXTEST(compressed_record_golden)
+{
+    uint8_t b[HXQ_HEADER_SIZE], rec[HXQ_RECORD_HEADER_SIZE];
+    hxq_header h;
+    hxq_record r;
+    const uint8_t *val = golden_compressed + HXQ_RECORD_HEADER_SIZE + 3;
+    hxq__header_encode(b, 5);
+    HXCHECK_EQ_MEM(b, golden_header5, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK(h.major == 5 && h.minor == 0 && h.epoch == 0);
+    hxq__header_encode_epoch(b, 5, 9);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_UINT(h.epoch, 9); /* 5.0 keeps the epoch where 4.1 does */
+
+    HXREQUIRE_EQ_INT(hxq__record_encode_flags(rec, HXQ_OP_PUT, HXQ_REC_COMPRESSED, 0, "key", 3,
+                                              val, 12),
+                     HXQ_OK);
+    HXCHECK_EQ_MEM(rec, golden_compressed, HXQ_RECORD_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__record_decode(rec, 5, 1024, 1 << 20, sizeof golden_compressed, &r),
+                     HXQ_OK);
+    HXCHECK(r.flags == HXQ_REC_COMPRESSED && r.vlen == 12);
+    /* not before 5.0, and no other flag, nor on any other record */
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 4, 1024, 1 << 20, sizeof golden_compressed, &r),
+                   HXQ_E_CORRUPT);
+    rec[1] = 0x02;
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 5, 1024, 1 << 20, sizeof golden_compressed, &r),
+                   HXQ_E_CORRUPT);
+    rec[1] = 0x03;
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 5, 1024, 1 << 20, sizeof golden_compressed, &r),
+                   HXQ_E_CORRUPT);
+    HXREQUIRE_EQ_INT(hxq__record_encode(rec, HXQ_OP_DELETE, "key", 3, NULL, 0), HXQ_OK);
+    rec[1] = HXQ_REC_COMPRESSED;
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 5, 1024, 1 << 20, 64, &r), HXQ_E_CORRUPT);
+    HXREQUIRE_EQ_INT(hxq__record_encode(rec, HXQ_OP_PUT, "key", 3, "abc", 3), HXQ_OK);
+    rec[1] = HXQ_REC_COMPRESSED; /* too short to hold its length */
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 5, 1024, 1 << 20, 64, &r), HXQ_E_CORRUPT);
+    /* the encoder refuses what a reader would */
+    HXCHECK_EQ_INT(hxq__record_encode_flags(rec, HXQ_OP_DELETE, HXQ_REC_COMPRESSED, 0, "k", 1,
+                                            NULL, 0),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode_flags(rec, HXQ_OP_PUT, 0x02, 0, "k", 1, "abcd", 4),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq__record_encode_flags(rec, HXQ_OP_PUT, HXQ_REC_COMPRESSED, 0, "k", 1,
+                                            "abc", 3),
+                   HXQ_E_INVALID);
+}
+
+/* What a database with compression writes: the 5.0 header, then exactly
+ * the golden record; and it reads back as it was put. */
+HXTEST(a_database_writes_it)
+{
+    hxq_storage st;
+    hxq_options o;
+    hxq_db *db = NULL;
+    uint8_t img[256], v[64], value[35];
+    uint64_t size = 0;
+    uint32_t n = 0, i;
+    for (i = 0; i < 35; i++)
+        value[i] = (uint8_t)"abc"[i % 3];
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &st), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.compress_min = 16;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put(db, "key", 3, value, 35), HXQ_OK);
+    HXREQUIRE_EQ_INT(st.size(st.ctx, &size), 0);
+    HXREQUIRE(size >= HXQ_HEADER_SIZE + sizeof golden_compressed);
+    HXREQUIRE_EQ_INT(st.read(st.ctx, 0, img, HXQ_HEADER_SIZE + sizeof golden_compressed), 0);
+    HXCHECK_EQ_MEM(img, golden_header5, HXQ_HEADER_SIZE);
+    HXCHECK_EQ_MEM(img + HXQ_HEADER_SIZE, golden_compressed, sizeof golden_compressed);
+    HXREQUIRE_EQ_INT(hxq_get(db, "key", 3, v, sizeof v, &n), HXQ_OK);
+    HXCHECK(n == 35 && memcmp(v, value, 35) == 0);
+    hxq_close(db);
 }
 
 HXTESTS_MAIN()

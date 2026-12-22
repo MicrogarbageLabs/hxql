@@ -1,4 +1,4 @@
-# hxql on-disk format, version 4.1
+# hxql on-disk format, version 5.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -14,11 +14,14 @@ grows by 8 bytes for that), so that a reader can start from the last one
 instead of reading every record. Version 4.1 adds the log's **epoch** to the
 header, in bytes a 4.0 reader already ignores: it changes when the log is
 rewritten (a compaction), so that a position in the log taken by a change
-feed can be told from a position in another log. Everything else is
-unchanged. hxql writes new databases as 4.1, and still reads and writes 1.0,
-2.0 and 3.0 files as what they are (1.0 without markers, only 3.0 with
-transactions, none of them with checkpoints or epochs). Where the versions
-differ, this document says so.
+feed can be told from a position in another log. Version 5.0 adds
+**compressed values**: a record flag, which every reader before 5.0 refuses
+(hence a major), marks a PUT whose value is stored compressed (Compressed
+values, below). Everything else is unchanged. hxql writes new databases as
+4.1, or as 5.0 when it is asked to compress values, and still reads and
+writes 1.0, 2.0 and 3.0 files as what they are (1.0 without markers, only
+3.0 with transactions, none of them with checkpoints or epochs; only 5.0
+with compressed values). Where the versions differ, this document says so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
 `src/hxq_db.c` (the scan and the index). `tests/format.c` pins the example
@@ -53,10 +56,10 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 4 (1, 2 or 3 for an older file) |
-| 10 | 2 | format minor | 1 (0 for any older file) |
+| 8 | 2 | format major | 4, or 5 for a database that compresses values (1, 2 or 3 for an older file) |
+| 10 | 2 | format minor | 1 for 4.1; 0 for 5.0 and any older file |
 | 12 | 4 | flags | 0 |
-| 16 | 8 | epoch (4.1) | 0 for a new database; reserved, 0, before 4.1 |
+| 16 | 8 | epoch (4.1, 5.0) | 0 for a new database; reserved, 0, before 4.1 |
 | 24 | 4 | reserved | 0 |
 | 28 | 4 | CRC32C of bytes 0..27 | |
 
@@ -64,14 +67,14 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1 to 4, the format is unknown:
+3. If the major is anything other than 1 to 5, the format is unknown:
    refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
    newer major this way: a 2.0 reader would otherwise apply the writes of
    transactions that never committed.
 4. Accept any minor, and ignore the flags and the reserved bytes. A later
    minor version may only add things that an x.0 reader of the same major
    can safely skip. Anything else needs a new major.
-5. 4.1: the epoch is bytes 16..23 (u64); a file of minor 0 has epoch 0. A
+5. 4.1 and 5.0: the epoch is bytes 16..23 (u64); a 4.0 file has epoch 0. A
    writer that rewrites the log (a compaction) gives the copy's header the
    epoch one higher. A 4.0 writer compacts to epoch 0 again: a position
    taken in a 4.1 log must not be used after a 4.0 writer compacted it.
@@ -85,7 +88,7 @@ for writing.
 | offset | size | field |
 |---:|---:|---|
 | 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0 and later), `5` CHECKPOINT (4.0) |
-| 1 | 1 | record flags: 0 |
+| 1 | 1 | record flags: 0; in 5.0, 1 on a PUT whose value is compressed |
 | 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC, a COMMIT or a CHECKPOINT) |
 | 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; at least 44 for a CHECKPOINT) |
 | 8 | 8 | transaction id: 0 for a single write; from 3.0, nonzero puts a PUT or DELETE in that transaction (1.0 and 2.0 readers ignore the field, and their writers write 0) |
@@ -103,7 +106,8 @@ anything after it. Any one of them failing means the stream is corrupt:
 * op is not 1 or 2, or 3 in a 2.0 file or later, or 4 in a 3.0 file or
   later, or 5 in a 4.0 file. Ops 6 and above are reserved; adding one needs
   a new major version.
-* record flags are not 0
+* record flags are not 0, except in 5.0: flags 1 on a PUT with `vlen` of
+  at least 4
 * a PUT or DELETE with `klen` 0
 * a SYNC with `klen` other than 0, `vlen` other than 16 (24 in 4.0), or a
   transaction id other than 0
@@ -143,6 +147,52 @@ Records are read in stream order:
 
 Keys are compared as raw bytes. The live set is whatever remains after
 applying every PUT and DELETE in order.
+
+## Compressed values (5.0)
+
+A PUT with record flags 1 stores its value compressed. Its stored value
+(`vlen` bytes, under the CRC as any value) is the value's own length, u32,
+then a **stream** that decodes to exactly that many bytes. A reader that
+reads the value decodes it; the value as put is what every read gives. A
+decoded length over the reader's own value limit is that limit exceeded,
+as a plain value over it is.
+
+The stream is a sequence of **runs**. Each run is:
+
+| part | size | meaning |
+|---|---|---|
+| token | 1 | high 4 bits: the literal count `L`; low 4 bits: the match length minus 4, `M` |
+| more literal count | 0 or more | if `L` is 15: bytes added to `L`, each 0..255, the last one below 255 |
+| literals | `L` | copied to the output |
+| offset | 2 | u16, 1..65535: the match starts this many bytes back from the output's end, never before its start |
+| more match length | 0 or more | if `M` is 15: bytes added to `M`, as for `L` |
+
+after which the match, `M + 4` bytes, is copied from the output starting at
+the offset back, one byte at a time (so a match may overlap the bytes it
+writes: offset 1 repeats the last byte). The **last run** ends after its
+literals: the stream ends there, with no offset. A stream is corrupt if it
+ends anywhere else, if a length or an offset reaches outside the output, or
+if it does not decode to exactly the stored length.
+
+hxql stores a value compressed only when that saves at least a sixteenth of
+it (the stream and its 4-byte length come to at most `vlen - vlen/16`); a
+reader need not know this. The encoder is greedy: it looks up the previous
+position whose next 4 bytes hash the same (a table of 4096 entries), checks
+the bytes, extends the match as far as it goes, and moves on; any encoder
+that writes valid streams is fine.
+
+For example, `abc` repeated to 35 bytes is the stream `3F 61 62 63 03 00 0D
+00`: a token of 3 literals and a match length of 15 (more follows), `abc`,
+offset 3, 13 more (so 4 + 15 + 13 = 32 bytes of match), then the last run,
+a token of 0 literals. The whole record, `PUT "key"` with that value:
+
+```
+01 01 03 00 0C 00 00 00  00 00 00 00 00 00 00 00   op 1, flags 1, klen 3, vlen 12, txn 0
+42 94 EF 96                                        CRC32C 0x96EF9442
+6b 65 79                                           "key"
+23 00 00 00                                        the value's length: 35
+3f 61 62 63 03 00 0d 00                            the stream
+```
 
 ## Sync markers (2.0 and later)
 
@@ -333,8 +383,9 @@ The file header that hxql writes:
 ```
 
 (The same with epoch `0x0102030405060708` has `08 07 06 05 04 03 02 01` at
-offset 16 and the CRC32C `0xAF5A54B7`. A 4.0 header has minor `00` and the
-CRC32C `0x246905A4`. A 1.0 header has `01` at offset 8, and its CRC32C is `0xCE252CED`; a 2.0
+offset 16 and the CRC32C `0xAF5A54B7`. A 5.0 header, with epoch 0, has
+`05 00` at offset 8 and minor `00`, and the CRC32C `0x132AF219`. A 4.0
+header has minor `00` and the CRC32C `0x246905A4`. A 1.0 header has `01` at offset 8, and its CRC32C is `0xCE252CED`; a 2.0
 header has `02` there and the CRC32C `0x97E1342A`; a 3.0 header `03` and
 `0xA0A2C397`.)
 

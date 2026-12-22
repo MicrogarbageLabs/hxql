@@ -266,6 +266,8 @@ static medium live_m, alt_m, crashed_m, hurt_m;
 static int compactions, txn_commits, txn_rollbacks, txn_open_at_crash;
 static int inc_compactions; /* of them, done in steps */
 static int inc_open_at_crash; /* power cuts in the middle of one */
+static int compressed_trials;  /* with compress_min: format 5.0 */
+static int compressed_stored;  /* ... that stored compressed values */
 static int reader_checks, damage_before_checkpoint, checkpoints;
 
 /* A shared reader on medium m. */
@@ -298,17 +300,21 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     hxq_db *rd;
     hxq_storage rst;
     medium *cur, *inc_next = NULL; /* inc_next: an incremental compaction's copy */
-    int readonly;
+    int readonly, compressing;
 
     rng = seed;
     live_m.size = live_m.durable = 0;
     live_m.marker_at = -1;
     cur = &live_m;
     sync_writes = rnd() % 4 == 0;
+    compressing = rnd() % 3 == 0; /* format 5.0: values stored compressed */
     st = storage_of(&live_m);
     hxq_options_init(&o);
     o.storage = &st;
     o.flags = sync_writes ? HXQ_OPEN_SYNC_WRITES : 0;
+    o.compress_min = compressing ? 32 : 0;
+    if (compressing)
+        compressed_trials++;
     if (rnd() % 3 == 0)
         o.checkpoint_bytes = 1; /* a checkpoint at nearly every sync */
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -410,8 +416,14 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
             uint32_t kl = key_of(w->key, k);
             w->del = 0;
             w->len = rnd() % (MV + 1);
-            for (j = 0; j < (int)w->len; j++)
-                w->v[j] = (uint8_t)rnd();
+            if (compressing && rnd() % 2) { /* one that compresses */
+                uint8_t a = (uint8_t)rnd(), b = (uint8_t)rnd();
+                for (j = 0; j < (int)w->len; j++)
+                    w->v[j] = j % 5 == 4 ? b : a;
+            } else {
+                for (j = 0; j < (int)w->len; j++)
+                    w->v[j] = (uint8_t)rnd();
+            }
             HXREQUIRE_EQ_INT(hxq_put(db, k, kl, w->v, w->len), HXQ_OK);
         }
         nw++;
@@ -430,6 +442,11 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
         txn_open_at_crash++;
     if (inc_next)
         inc_open_at_crash++;
+    {
+        hxq_stats cst;
+        if (hxq_get_stats(db, &cst) == HXQ_OK && cst.compress_in > 0)
+            compressed_stored++; /* it did store values compressed */
+    }
 
     /* The power goes: the image as it stands, then free the handle (its
      * close writes to the live medium, which no longer matters). */
@@ -543,6 +560,10 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     HXCHECK(compactions > 100);
     HXCHECK(inc_compactions > 30);
     hxtests_note("%d power cuts in the middle of a compaction in steps", inc_open_at_crash);
+    hxtests_note("%d trials compressing values (format 5.0)", compressed_trials);
+    HXCHECK(compressed_trials > 800);
+    hxtests_note("%d of them stored compressed values", compressed_stored);
+    HXCHECK(compressed_stored > 500);
     HXCHECK(inc_open_at_crash > 30);
     hxtests_note("transactions: %d committed, %d rolled back, %d open at the crash",
                  txn_commits, txn_rollbacks, txn_open_at_crash);

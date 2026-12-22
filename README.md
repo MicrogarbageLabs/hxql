@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** eleven phases are done.
+**Status:** eleven phases are done, and the twelfth (value compression) has begun.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -44,6 +44,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     with the database in use between them; for documents and flash too,
     and optionally a step with every write
     ([examples/kv_compact_steps.c](examples/kv_compact_steps.c)).
+12. **Value compression** (format 5.0): with `compress_min` set, values at
+    least that long are stored compressed (a small LZ codec of hxql's own)
+    when that saves space, and every read gives them back as they were.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -116,6 +119,13 @@ one.
   over the database, so a crash leaves one or the other), and
   `hxq_compact_to` does it into a storage of yours. Nothing compacts
   behind your back. The index is rebuilt in memory on every open.
+* **Values can be compressed.** `hxq_options.compress_min` (0 = never):
+  values at least that long are stored compressed, when that saves at
+  least a sixteenth, and read back transparently everywhere (gets,
+  iterators, the feed, replicas, documents). A database that compresses is
+  format 5.0, which hxql versions before it cannot read, so a new database
+  becomes 5.0 only when created with it; a 4.x one stays 4.x, written
+  plainly. `hxq_stats` gives `compress_in` and `compress_out`.
 * **Compaction can be spread out.** `hxq_compact_begin`, then
   `hxq_compact_step(db, budget, &done)` as often as suits you: each step
   reads at most `budget` bytes of the log, the database is used as usual

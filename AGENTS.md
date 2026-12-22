@@ -88,6 +88,11 @@ its milestones in order, one commit each.
   steps of random budgets, on RAM, a file and a custom storage, against a
   model; `hxq_compact` is the same engine in one step, so every compaction
   test runs it. `tests/crash.c` cuts the power in the middle of one.
+- `tests/lz.c` covers the value codec (format 5.0): round trips, pinned
+  streams, and a decoder that stays in bounds on any input (fuzzed, under
+  the sanitizers). `tests/compress.c` runs a model with compression on
+  through every read path; `tests/crash.c` and `tests/nomem.c` (its
+  `ON_RAM_COMPRESSED` runs) cover it too.
 - `tests/flash.c` covers the flash adapter on `tests/flash_sim.h`, a
   simulated NOR flash that counts any program over a byte that is not
   erased (there must be none) and cuts the power mid-program or erase;

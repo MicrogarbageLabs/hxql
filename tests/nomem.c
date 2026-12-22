@@ -31,7 +31,9 @@
 
 #define NK 40 /* keys */
 
-typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED, ON_FLASH } where;
+typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED, ON_FLASH, ON_RAM_COMPRESSED } where;
+/* ON_RAM_COMPRESSED: compress_min 16 (format 5.0): the encoder's table at
+ * open, and each put's buffer for its compressed value. */
 
 /* ON_FLASH: a simulated flash, erased at the start of each run. */
 static flash_sim nomem_flash;
@@ -118,10 +120,11 @@ static hxq_status open_db(run *r, uint32_t flags, hxq_db **db)
     o.alloc = &r->a;
     o.initial_buckets = 4; /* the index grows during the script */
     o.max_key_len = 512;
-    if (r->w == ON_RAM || r->w == ON_RAM_SYNCED) {
+    if (r->w == ON_RAM || r->w == ON_RAM_SYNCED || r->w == ON_RAM_COMPRESSED) {
         /* synced: every write also appends a marker, which may not fit */
         o.flags = HXQ_OPEN_RAM |
                   (r->w == ON_RAM_SYNCED ? HXQ_OPEN_SYNC_WRITES : 0u);
+        o.compress_min = r->w == ON_RAM_COMPRESSED ? 16 : 0;
         return hxq_open(NULL, &o, db);
     }
     if (r->w == ON_FILE) {
@@ -619,6 +622,17 @@ HXTEST(script_without_failures)
     run_once(ON_CUSTOM, -1, 0);
     run_once(ON_RAM_SYNCED, -1, 0);
     run_once(ON_FLASH, -1, 0);
+    run_once(ON_RAM_COMPRESSED, -1, 0);
+}
+
+HXTEST(ram_compressed_each_allocation_fails_once, .timeout_ms = 60000)
+{
+    sweep(ON_RAM_COMPRESSED, 1);
+}
+
+HXTEST(ram_compressed_allocations_fail_from_each_point, .timeout_ms = 60000)
+{
+    sweep(ON_RAM_COMPRESSED, 0);
 }
 
 HXTEST(flash_each_allocation_fails_once, .timeout_ms = 60000)

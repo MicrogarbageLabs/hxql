@@ -64,6 +64,7 @@ typedef struct compaction
     uint64_t mark;    /* the old log's end when it began */
     uint64_t pos;     /* the next record of the old log to read */
     uint64_t copied;  /* bytes of the old log read so far */
+    uint16_t major;   /* the copy's format */
 } compaction;
 
 struct hxq_db
@@ -115,6 +116,8 @@ struct hxq_db
                          change feed reads up to */
     uint32_t feeds;   /* open change feeds: close and compaction are BUSY */
     compaction cp;    /* an incremental compaction, if cp.on */
+    uint32_t *lz;     /* compress_min: the encoder's table (HXQ_LZ_TABLE) */
+    uint64_t compress_in, compress_out; /* values compressed, and to what */
 };
 
 /*
@@ -136,6 +139,7 @@ struct hxq_iter
     uint64_t cur;  /* the current entry's record; valid if has_cur */
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
+    uint32_t len;   /* the current entry's value length, as put */
     hxq_status err; /* sticky: HXQ_NOT_FOUND at the end, or the error */
     int has_cur;
     uint8_t *key;  /* max_key_len bytes, right after this struct */
@@ -945,6 +949,15 @@ static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end,
  * writable open starts it again; *blank tells. A complete, valid header is
  * not blank.
  */
+/* The format a new database (or a compaction's copy) is written as: 5.0
+ * when values are compressed (compress_min), or the copy holds compressed
+ * records; else 4.1. */
+static uint16_t new_major(const hxq_db *db)
+{
+    return db->opt.compress_min || db->major >= HXQ_FORMAT_COMPRESSED ? HXQ_FORMAT_COMPRESSED
+                                                                      : HXQ_FORMAT_MAJOR;
+}
+
 static hxq_status blank_header(hxq_db *db, int *blank)
 {
     uint8_t got[HXQ_HEADER_SIZE], want[HXQ_HEADER_SIZE];
@@ -953,7 +966,7 @@ static hxq_status blank_header(hxq_db *db, int *blank)
     *blank = 0;
     if (s != HXQ_OK)
         return s;
-    hxq__header_encode(want, HXQ_FORMAT_MAJOR);
+    hxq__header_encode(want, new_major(db));
     if (n == HXQ_HEADER_SIZE && memcmp(got, want, n) == 0)
         return HXQ_OK;
     for (i = 0; i < n; i++)
@@ -992,6 +1005,7 @@ static void db_free(hxq_db *db)
 {
     hxq_mem mem = db->mem;
     hxq__ord_free(db->ord);
+    hxq__free(&mem, db->lz, HXQ_LZ_TABLE * sizeof *db->lz);
     if (db->ix) {
         hxq__index_free(db->ix);
         hxq__free(&mem, db->ix, sizeof *db->ix);
@@ -1040,6 +1054,14 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
 
     db->keybuf = (uint8_t *)hxq__alloc(&db->mem, opt.max_key_len);
     db->scratch = (uint8_t *)hxq__alloc(&db->mem, SCRATCH);
+    if (opt.compress_min && !(opt.flags & HXQ_OPEN_READONLY)) {
+        db->lz = (uint32_t *)hxq__alloc_array(&db->mem, HXQ_LZ_TABLE, sizeof *db->lz);
+        if (!db->lz) {
+            db_free(db);
+            return HXQ_E_NOMEM;
+        }
+        memset(db->lz, 0, HXQ_LZ_TABLE * sizeof *db->lz);
+    }
     db->ix = (hxq_index *)hxq__alloc(&db->mem, sizeof *db->ix);
     if (db->ix)
         memset(db->ix, 0, sizeof *db->ix);
@@ -1072,11 +1094,11 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
 
     if (s == HXQ_OK && db->end == 0) {
         uint8_t hdr[HXQ_HEADER_SIZE];
-        db->major = HXQ_FORMAT_MAJOR;
+        db->major = new_major(db);
         if (db->readonly)
             s = HXQ_E_CORRUPT;
         else {
-            hxq__header_encode(hdr, HXQ_FORMAT_MAJOR);
+            hxq__header_encode(hdr, db->major);
             s = st_append(db, hdr, sizeof hdr);
             if (s == HXQ_OK)
                 s = st_status(db->st.sync(db->st.ctx));
@@ -1281,12 +1303,12 @@ static hxq_status check_key(hxq_db *db, const void *key, uint32_t klen)
 }
 
 /* Append header + key + value as one record; rolled back on failure. */
-static hxq_status append_record(hxq_db *db, uint8_t op, const void *key,
+static hxq_status append_record(hxq_db *db, uint8_t op, uint8_t flags, const void *key,
                                 uint32_t klen, const void *val, uint32_t vlen,
                                 uint64_t *off)
 {
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
-    hxq_status s = hxq__record_encode_txn(hdr, op, db->txn, key, klen, val, vlen);
+    hxq_status s = hxq__record_encode_flags(hdr, op, flags, db->txn, key, klen, val, vlen);
     if (s != HXQ_OK)
         return s;
     *off = db->end;
@@ -1536,6 +1558,10 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
 {
     undo_entry u;
     uint64_t off;
+    uint8_t *packed = NULL, flags = 0; /* a compressed value: what is stored */
+    size_t packed_cap = 0;
+    const void *sval = val;
+    uint32_t svlen = vlen;
     hxq_status s = check_key(db, key, klen);
     if (s != HXQ_OK)
         return s;
@@ -1550,6 +1576,21 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
     if (db->iters)
         return HXQ_E_BUSY;
 
+    /* 5.0 with compress_min: compressed, if that saves a sixteenth */
+    if (db->lz && db->major >= HXQ_FORMAT_COMPRESSED && vlen >= db->opt.compress_min &&
+        vlen >= 16) {
+        size_t limit = (size_t)vlen - vlen / 16 - 4, got = 0;
+        packed_cap = limit + 4;
+        packed = (uint8_t *)hxq__alloc(&db->mem, packed_cap);
+        if (!packed)
+            return HXQ_E_NOMEM;
+        if (hxq__lz_encode(db->lz, (const uint8_t *)val, vlen, packed + 4, limit, &got) == 0) {
+            hxq__put_u32(packed, vlen);
+            sval = packed;
+            svlen = (uint32_t)(got + 4);
+            flags = HXQ_REC_COMPRESSED;
+        }
+    }
     /* Room first: after the append, the index updates need no memory. */
     s = hxq__index_reserve(db->ix, hxq__index_count(db->ix) + 1);
     if (s == HXQ_OK)
@@ -1557,15 +1598,17 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
     if (s == HXQ_OK)
         s = undo_prepare(db, key, klen, &u);
     if (s == HXQ_OK)
-        s = append_record(db, HXQ_OP_PUT, key, klen, val, vlen, &off);
+        s = append_record(db, HXQ_OP_PUT, flags, key, klen, sval, svlen, &off);
     if (s == HXQ_OK)
         s = commit_record(db, off);
+    if (s == HXQ_OK && (s = hxq__index_put(db->ix, key, klen, off, svlen)) != HXQ_OK)
+        undo(db, off);
+    hxq__free(&db->mem, packed, packed_cap);
     if (s != HXQ_OK)
         return s;
-    s = hxq__index_put(db->ix, key, klen, off, vlen);
-    if (s != HXQ_OK) {
-        undo(db, off);
-        return s;
+    if (flags) {
+        db->compress_in += vlen;
+        db->compress_out += svlen;
     }
     undo_push(db, &u, off);
     ord_follow(db, key, klen, off, 0);
@@ -1592,7 +1635,7 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
 
     s = undo_prepare(db, key, klen, &u);
     if (s == HXQ_OK)
-        s = append_record(db, HXQ_OP_DELETE, key, klen, NULL, 0, &off);
+        s = append_record(db, HXQ_OP_DELETE, 0, key, klen, NULL, 0, &off);
     if (s == HXQ_OK)
         s = commit_record(db, off);
     if (s != HXQ_OK)
@@ -1633,7 +1676,46 @@ static hxq_status find_record(hxq_db *db, const void *key, uint32_t klen,
     return s;
 }
 
-/* Read the value into buf (r->vlen bytes), checking the record's CRC. */
+/* The value's length as it was put: a compressed one's is its stored
+ * first 4 bytes (over the handle's limit: HXQ_E_TOO_LARGE). */
+static hxq_status value_len(hxq_db *db, uint64_t off, const hxq_record *r, uint32_t *len)
+{
+    uint8_t b[4];
+    hxq_status s;
+    if (!(r->flags & HXQ_REC_COMPRESSED)) {
+        *len = r->vlen;
+        return HXQ_OK;
+    }
+    s = st_read(db, off + HXQ_RECORD_HEADER_SIZE + r->klen, b, sizeof b);
+    if (s != HXQ_OK)
+        return s;
+    *len = hxq__get_u32(b);
+    /* over this handle's limit: as a plain record over it is at open */
+    return *len > db->opt.max_value_len ? HXQ_E_TOO_LARGE : HXQ_OK;
+}
+
+/* A compressed value's stream, pulled through the store with its CRC. */
+typedef struct lz_pull
+{
+    hxq_db *db;
+    uint64_t at;
+    uint32_t *crc;
+} lz_pull;
+
+static hxq_status lz_fill(void *ctx, uint8_t *buf, size_t n)
+{
+    lz_pull *p = (lz_pull *)ctx;
+    hxq_status s = st_read(p->db, p->at, buf, n);
+    if (s != HXQ_OK)
+        return s;
+    *p->crc = hxq__crc32c(*p->crc, buf, n);
+    p->at += n;
+    return HXQ_OK;
+}
+
+/* Read the value into buf (its length as put: value_len), checking the
+ * record's CRC; a compressed one is decoded on the way, and must come to
+ * exactly its length. */
 static hxq_status read_value(hxq_db *db, uint64_t off,
                              const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
                              const hxq_record *r, void *buf)
@@ -1641,8 +1723,28 @@ static hxq_status read_value(hxq_db *db, uint64_t off,
     uint64_t kat = off + HXQ_RECORD_HEADER_SIZE;
     uint32_t crc = hxq__crc32c(0, hdr, 16);
     hxq_status s = crc_span(db, kat, r->klen, NULL, &crc);
-    if (s == HXQ_OK && r->vlen)
+    if (s == HXQ_OK && (r->flags & HXQ_REC_COMPRESSED)) {
+        uint8_t b[4];
+        uint32_t len;
+        hxq__lz_src src;
+        lz_pull pull;
+        s = crc_span(db, kat + r->klen, 4, b, &crc);
+        if (s != HXQ_OK)
+            return s;
+        len = hxq__get_u32(b);
+        if (len > db->opt.max_value_len)
+            return HXQ_E_TOO_LARGE;
+        pull.db = db;
+        pull.at = kat + r->klen + 4;
+        pull.crc = &crc;
+        memset(&src, 0, sizeof src);
+        src.fill = lz_fill;
+        src.ctx = &pull;
+        src.left = r->vlen - 4;
+        s = hxq__lz_decode(&src, (uint8_t *)buf, len);
+    } else if (s == HXQ_OK && r->vlen) {
         s = crc_span(db, kat + r->klen, r->vlen, (uint8_t *)buf, &crc);
+    }
     if (s == HXQ_OK && crc != r->crc)
         s = HXQ_E_CORRUPT;
     return s;
@@ -1654,12 +1756,15 @@ hxq_status hxq_get(hxq_db *db, const void *key, uint32_t klen, void *buf,
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
     uint64_t off;
+    uint32_t len = 0;
     hxq_status s = find_record(db, key, klen, &off, hdr, &r);
+    if (s == HXQ_OK)
+        s = value_len(db, off, &r, &len);
     if (s != HXQ_OK)
         return s;
     if (vlen)
-        *vlen = r.vlen;
-    if (r.vlen > cap || (r.vlen && !buf))
+        *vlen = len;
+    if (len > cap || (len && !buf))
         return HXQ_E_TOO_LARGE;
     return read_value(db, off, hdr, &r, buf);
 }
@@ -1671,26 +1776,29 @@ hxq_status hxq_get_alloc(hxq_db *db, const void *key, uint32_t klen,
     hxq_record r;
     uint64_t off;
     uint8_t *block;
+    uint32_t len = 0;
     hxq_status s;
 
     if (!val)
         return HXQ_E_INVALID;
     *val = NULL;
     s = find_record(db, key, klen, &off, hdr, &r);
+    if (s == HXQ_OK)
+        s = value_len(db, off, &r, &len);
     if (s != HXQ_OK)
         return s;
     if (vlen)
-        *vlen = r.vlen;
-    if (r.vlen == 0)
+        *vlen = len;
+    if (len == 0)
         return read_value(db, off, hdr, &r, NULL);
 
-    block = (uint8_t *)hxq__alloc(&db->mem, (size_t)r.vlen + ALLOC_PREFIX);
+    block = (uint8_t *)hxq__alloc(&db->mem, (size_t)len + ALLOC_PREFIX);
     if (!block)
         return HXQ_E_NOMEM;
-    hxq__put_u32(block, r.vlen);
+    hxq__put_u32(block, len);
     s = read_value(db, off, hdr, &r, block + ALLOC_PREFIX);
     if (s != HXQ_OK) {
-        hxq__free(&db->mem, block, (size_t)r.vlen + ALLOC_PREFIX);
+        hxq__free(&db->mem, block, (size_t)len + ALLOC_PREFIX);
         return s;
     }
     *val = block + ALLOC_PREFIX;
@@ -1737,6 +1845,8 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->checkpoint_at = db->ckpt;
     out->ordered_bytes = hxq__ord_bytes(db->ord);
     out->epoch = db->epoch;
+    out->compress_in = db->compress_in;
+    out->compress_out = db->compress_out;
     if (db->cp.on) {
         out->compact_copied = db->cp.copied;
         out->compact_left = db->end - db->cp.pos;
@@ -2132,6 +2242,8 @@ hxq_status hxq_iter_next(hxq_iter *it, const void **key, uint32_t *klen,
     if (it->db->failed)
         return HXQ_E_IO;
     s = iter_step(it);
+    if (s == HXQ_OK)
+        s = value_len(it->db, it->cur, &it->r, &it->len);
     if (s != HXQ_OK) {
         it->err = s;
         return s;
@@ -2142,7 +2254,7 @@ hxq_status hxq_iter_next(hxq_iter *it, const void **key, uint32_t *klen,
     if (klen)
         *klen = it->r.klen;
     if (vlen)
-        *vlen = it->r.vlen;
+        *vlen = it->len;
     return HXQ_OK;
 }
 
@@ -2151,8 +2263,8 @@ hxq_status hxq_iter_value(hxq_iter *it, void *buf, uint32_t cap, uint32_t *vlen)
     if (!it || !it->has_cur)
         return HXQ_E_INVALID;
     if (vlen)
-        *vlen = it->r.vlen;
-    if (it->r.vlen > cap || (it->r.vlen && !buf))
+        *vlen = it->len;
+    if (it->len > cap || (it->len && !buf))
         return HXQ_E_TOO_LARGE;
     return read_value(it->db, it->cur, it->hdr, &it->r, buf);
 }
@@ -2312,7 +2424,7 @@ static void take_index(hxq_db *db, hxq_index *nix, hxq_ordered *nord, uint64_t e
     nix->read_ctx = db;
     db->ix = nix;
     db->end = end;
-    db->major = HXQ_FORMAT_MAJOR;
+    db->major = db->cp.major ? db->cp.major : HXQ_FORMAT_MAJOR;
     db->dirty = 0;
     db->epoch++;     /* the copy's header has it */
     db->synced = end; /* the copy ends with its checkpoint's marker, synced */
@@ -2381,7 +2493,8 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
     c->how = how;
     s = new_index(db, &c->dst, &c->nix);
     if (s == HXQ_OK) {
-        hxq__header_encode_epoch(hdr, HXQ_FORMAT_MAJOR, db->epoch + 1); /* a new epoch */
+        c->major = db->major >= HXQ_FORMAT_COMPRESSED ? HXQ_FORMAT_COMPRESSED : HXQ_FORMAT_MAJOR;
+        hxq__header_encode_epoch(hdr, c->major, db->epoch + 1); /* a new epoch */
         s = dst_append(&c->dst, hdr, sizeof hdr, &c->at);
         if (s != HXQ_OK)
             drop_index(db, c->nix);
@@ -2475,8 +2588,8 @@ static hxq_status cp_finish(hxq_db *db)
         }
     }
     if (s == HXQ_OK) {
-        hxq__sync_encode_m(buf, HXQ_FORMAT_MAJOR, c->at, ck);
-        s = dst_append(&c->dst, buf, hxq__sync_size(HXQ_FORMAT_MAJOR), &c->at);
+        hxq__sync_encode_m(buf, c->major, c->at, ck);
+        s = dst_append(&c->dst, buf, hxq__sync_size(c->major), &c->at);
     }
     if (s == HXQ_OK)
         s = st_status(c->dst.sync(c->dst.ctx));
@@ -2796,7 +2909,7 @@ hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *kle
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
     uint64_t kat = off + HXQ_RECORD_HEADER_SIZE;
-    uint32_t crc;
+    uint32_t len = 0;
     hxq_status s;
     if (db->failed)
         return HXQ_E_IO;
@@ -2807,15 +2920,16 @@ hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *kle
         return s;
     if (r.op != HXQ_OP_PUT)
         return HXQ_E_CORRUPT;
-    *vlen = r.vlen;
-    if (r.vlen > cap || (r.vlen && !val))
+    s = value_len(db, off, &r, &len);
+    if (s != HXQ_OK)
+        return s;
+    *vlen = len;
+    if (len > cap || (len && !val))
         return HXQ_E_TOO_LARGE;
-    crc = hxq__crc32c(0, hdr, 16);
-    s = crc_span(db, kat, r.klen, key, &crc);
-    if (s == HXQ_OK && r.vlen)
-        s = crc_span(db, kat + r.klen, r.vlen, (uint8_t *)val, &crc);
-    if (s == HXQ_OK && crc != r.crc)
-        s = HXQ_E_CORRUPT;
+    if (key)
+        s = st_read(db, kat, key, r.klen);
+    if (s == HXQ_OK)
+        s = read_value(db, off, hdr, &r, val); /* (the key's CRC too) */
     if (s == HXQ_OK)
         *klen = r.klen;
     return s;
@@ -2843,6 +2957,17 @@ hxq_status hxq__db_feeds(hxq_db *db, int delta)
 uint16_t hxq__db_major(const hxq_db *db)
 {
     return db->major;
+}
+
+hxq_status hxq__db_value_len(hxq_db *db, uint64_t off, const hxq_record *r, uint32_t *len)
+{
+    return value_len(db, off, r, len);
+}
+
+hxq_status hxq__db_value(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                         const hxq_record *r, void *buf)
+{
+    return read_value(db, off, hdr, r, buf);
 }
 
 int hxq__db_ordered(const hxq_db *db)

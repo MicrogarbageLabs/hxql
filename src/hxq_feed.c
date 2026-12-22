@@ -37,6 +37,7 @@ struct hxq_feed
     uint64_t cur;    /* the current change's record */
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
+    uint32_t len;    /* the current change's value length, as put */
     int has_cur;
     hxq_status err;  /* sticky: an error (never HXQ_NOT_FOUND, which ends
                         only until more is synced) */
@@ -228,6 +229,9 @@ hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch)
         s = HXQ_E_STALE;
     if (s == HXQ_OK)
         s = step(f, synced, &last);
+    if (s == HXQ_OK)
+        s = f->r.op == HXQ_OP_PUT ? hxq__db_value_len(f->db, f->cur, &f->r, &f->len)
+                                  : (f->len = 0, HXQ_OK);
     if (s == HXQ_NOT_FOUND)
         return s; /* until more is synced */
     if (s != HXQ_OK) {
@@ -238,7 +242,7 @@ hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch)
     ch->op = f->r.op == HXQ_OP_PUT ? HXQ_CHANGE_PUT : HXQ_CHANGE_DELETE;
     ch->key = f->key;
     ch->klen = f->r.klen;
-    ch->vlen = f->r.vlen;
+    ch->vlen = f->len;
     ch->val = NULL; /* hxq_feed_value */
     ch->last = last;
     return HXQ_OK;
@@ -246,23 +250,15 @@ hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch)
 
 hxq_status hxq_feed_value(hxq_feed *f, void *buf, uint32_t cap, uint32_t *vlen)
 {
-    uint32_t crc;
-    hxq_status s;
-    uint64_t at;
     if (!f || !f->has_cur)
         return HXQ_E_INVALID;
     if (vlen)
-        *vlen = f->r.vlen;
-    if (f->r.vlen > cap || (f->r.vlen && !buf))
+        *vlen = f->len;
+    if (f->len > cap || (f->len && !buf))
         return HXQ_E_TOO_LARGE;
-    at = f->cur + HXQ_RECORD_HEADER_SIZE;
-    crc = hxq__crc32c(0, f->hdr, 16);
-    crc = hxq__crc32c(crc, f->key, f->r.klen);
-    s = f->r.vlen ? hxq__db_read_bytes(f->db, at + f->r.klen, buf, f->r.vlen) : HXQ_OK;
-    if (s != HXQ_OK)
-        return s;
-    crc = hxq__crc32c(crc, buf, f->r.vlen);
-    return crc == f->r.crc ? HXQ_OK : HXQ_E_CORRUPT;
+    /* read again, the record's CRC checked again (and a compressed value
+     * decoded) */
+    return hxq__db_value(f->db, f->cur, f->hdr, &f->r, buf);
 }
 
 hxq_status hxq_feed_pos(const hxq_feed *f, hxq_pos *pos)
