@@ -5,6 +5,8 @@
  * With an index on the grouped path the rows come in its order, one group
  * read at a time; with one on time, the newest reading is read from that
  * index's end; and count(*) of everything is the collection's count.
+ * having keeps some of the rows, count(distinct p) counts distinct values,
+ * and a select of plain paths gives a few fields of each document.
  *
  *     make examples && build/examples/doc_stats
  *
@@ -45,7 +47,15 @@ static int show(hxq_docs *docs, const char *text)
          * CBOR, a row's too, into JSON */
         if (!ok(hxq_doc_json(docs, doc, len, &json, NULL), "json"))
             break;
-        printf("  %s\n", json);
+        if (idlen) { /* a document, or a projection's row: its (number) id */
+            uint64_t n = 0;
+            uint32_t k;
+            for (k = 0; k < idlen; k++)
+                n = n << 8 | ((const unsigned char *)id)[k];
+            printf("  #%llu %s\n", (unsigned long long)n, json);
+        } else {
+            printf("  %s\n", json);
+        }
         hxq_doc_free(docs, json);
     }
     hxq_cursor_close(cur);
@@ -64,14 +74,16 @@ int main(void)
     if (!ok(hxq_open(NULL, &o, &db), "open") || !ok(hxq_docs_open(db, &docs), "docs"))
         return 1;
     if (!ok(hxq_index_create(docs, "readings", "sensor"), "index") ||
-        !ok(hxq_index_create(docs, "readings", "t"), "index"))
+        !ok(hxq_index_create(docs, "readings", "t"), "index") ||
+        !ok(hxq_index_create(docs, "readings", "hour"), "index"))
         return 1;
 
     /* a reading every 10 seconds for three hours, from five sensors */
     for (i = 0; i < 1080; i++) {
         char json[80];
-        snprintf(json, sizeof json, "{\"sensor\": \"s%d\", \"t\": %d, \"temp\": %.2f}",
-                 (i * 3) % 5, 10 * i, 18.0 + (double)((i * 7919) % 997) / 100.0);
+        snprintf(json, sizeof json,
+                 "{\"sensor\": \"s%d\", \"t\": %d, \"hour\": %d, \"temp\": %.2f}",
+                 (i * 3) % 5, 10 * i, i / 360, 18.0 + (double)((i * 7919) % 997) / 100.0);
         if (!ok(hxq_doc_insert_json(docs, "readings", json, strlen(json), NULL, NULL),
                 "insert"))
             return 1;
@@ -82,6 +94,17 @@ int main(void)
         return 1;
     /* the last hour, warmest mean first (every group, then sorted) */
     if (!show(docs, "t >= 7200 group by sensor select avg(temp) as mean order by mean desc"))
+        return 1;
+    /* the sensors warm on average, with the hours they reported in: a
+     * filter on the rows (having), before the order */
+    if (!show(docs, "group by sensor select sensor as s, count(distinct hour) as hours, "
+                    "avg(temp) as mean having mean > 23 order by mean desc"))
+        return 1;
+    /* how many hours, from the hour index a run of equal hours at a time */
+    if (!show(docs, "select count(distinct hour) as hours"))
+        return 1;
+    /* a few fields of the warmest readings, each with its id */
+    if (!show(docs, "temp > 27.9 select sensor, temp order by temp desc"))
         return 1;
     /* the newest time from the t index's end, and that reading itself */
     if (!show(docs, "select max(t) as newest") || !show(docs, "order by t desc limit 1"))

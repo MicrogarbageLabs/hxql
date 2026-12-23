@@ -512,6 +512,21 @@ HXTEST(aggregates_on_an_index)
         { "group by n, v select count(*)", "r", 3, -1, 3 },
         { "w = 1 group by v select count(*)", "r", 3, 1, 3 },
         { "w in [0, 2] group by v select count(*)", "r", 3, 2, 3 },
+        /* distinct values a run at a time (milestone 52) */
+        { "select count(distinct v)", "r", 7, 1, 7 },
+        { "select count(distinct v) as n order by n limit 1", "r", 7, 1, 7 },
+        { "v > 0 select count(distinct v)", "r", 7, 1, 7 },
+        { "v >= -5 and v <= 1 select count(distinct v)", "r", 7, 1, 7 },
+        { "v > 5 and v < 2 select count(distinct v)", "r", 7, 0, 7 },
+        { "v >= \"a\" select count(distinct v)", "r", 7, 1, 7 },
+        { "select count(distinct v)", "one", 7, 1, 7 },
+        { "select count(distinct v)", "none", 7, 1, 7 },
+        { "select count(distinct w)", "r", 7, 1, 7 },
+        { "w = 1 select count(distinct v)", "r", 3, 1, 3 },
+        { "select count(distinct v), count(*)", "r", 3, -1, 3 },
+        { "select count(distinct n)", "r", 3, -1, 3 },
+        { "group by w select count(distinct v)", "r", 5, 1, 5 },
+        { "group by v select count(distinct w) as d having d > 1", "r", 5, 1, 5 },
         /* the collection's count, without a clock */
         { "select count(*)", "r", 6, -1, 3 },
         { "select count(*), count(*) as n order by n", "r", 6, -1, 3 },
@@ -562,6 +577,10 @@ HXTEST(aggregates_on_an_index)
             HXCHECK_EQ_STR(rows(d1, "r", "v > 5 and v < 2 select min(v)", &mode, &nr),
                            "{\"min(v)\":null};");
             HXCHECK_EQ_STR(rows(d1, "none", "select min(v)", &mode, &nr), "{\"min(v)\":null};");
+            HXCHECK_EQ_STR(rows(d1, "r", "select count(distinct v)", &mode, &nr),
+                           "{\"count(distinct v)\":15};"); /* 1 and 1.0 one, NaN one */
+            HXCHECK_EQ_STR(rows(d1, "one", "select count(distinct v)", &mode, &nr),
+                           "{\"count(distinct v)\":1};");
             HXCHECK_EQ_STR(rows(d1, "r", "select count(*)", &mode, &nr),
                            clock ? "{\"count(*)\":21};" : "{\"count(*)\":21};");
             HXCHECK_EQ_STR(rows(d1, "one", "group by v select count(*), sum(n)", &mode, &nr),
@@ -636,6 +655,33 @@ HXTEST(rows_in_the_index_order_hold_one_run)
     hxtests_note("peak bytes: %zu in the index's order, %zu every group; allocations with a "
                  "limit: %ld in the index's order, %ld every document",
                  peak[0], peak[1], calls[2], calls[3]);
+    { /* count(distinct v) a run at a time, against every value in one set */
+        static const char *const dtext[2] = { "select count(distinct v)",
+                                              "n >= 0 select count(distinct v)" };
+        size_t dpeak[2];
+        for (k = 0; k < 2; k++) {
+            hxq_query *q = NULL;
+            hxq_cursor *cur = NULL;
+            const void *id, *doc;
+            uint32_t idlen;
+            size_t base, len;
+            int mode;
+            HXREQUIRE_EQ_INT(hxq_query_parse(d, dtext[k], strlen(dtext[k]), &q, NULL, NULL),
+                             HXQ_OK);
+            base = c.peak = c.bytes;
+            HXREQUIRE_EQ_INT(hxq_query_open(d, "r", q, &cur), HXQ_OK);
+            hxq__cursor_plan(cur, &mode, NULL);
+            HXCHECK_EQ_INT(mode, k ? 3 : 7);
+            HXREQUIRE_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_OK);
+            HXCHECK(len == 22 && memcmp((const uint8_t *)doc + 19, "\x19\x0b\xb8", 3) == 0); /* 3000 */
+            dpeak[k] = c.peak - base;
+            hxq_cursor_close(cur);
+            HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+        }
+        hxtests_note("count(distinct v) of 3000: peak bytes %zu a run at a time, %zu in one set",
+                     dpeak[0], dpeak[1]);
+        HXCHECK(dpeak[0] * 20 < dpeak[1]);
+    }
     HXCHECK(peak[0] * 20 < peak[1]);
     HXCHECK(calls[2] * 100 < calls[3]);
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);

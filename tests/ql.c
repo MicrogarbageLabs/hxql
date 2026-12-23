@@ -565,6 +565,40 @@ HXTEST(projections_and_having)
                    "{\"n\":5};");
     HXCHECK_EQ_STR(rows(d, "s", "having k = 1 group by k"), /* at the start: a path */
                    "syntax error at 7: expected an operator or 'in'");
+    /* count(distinct p) (milestone 52): 1 and -1.0 differ, null is a value */
+    HXCHECK_EQ_STR(rows(d, "s", "select count(distinct v), count(DISTINCT  k) as k"),
+                   "{\"k\":2,\"count(distinct v)\":5};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select count(distinct v) as d having d > 1"),
+                   "{\"d\":2,\"k\":\"a\"};{\"d\":2,\"k\":\"b\"};");
+    HXCHECK_EQ_STR(rows(d, "s", "select count(distinct), count(distinct.x), count(distinct "
+                                "distinct)"),
+                   "{\"count(distinct)\":0,\"count(distinct.x)\":0,"
+                   "\"count(distinct distinct)\":0};"); /* a field called distinct */
+    HXCHECK_EQ_STR(rows(d, "s", "distinct = 1 group by k"), "");
+    {
+        hxq_query *q = NULL;
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_COUNT_DISTINCT, NULL, NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, (hxq_agg)6, "v", NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_COUNT_DISTINCT, "v", NULL), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_COUNT_DISTINCT, "v", NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_COUNT_DISTINCT, "k", "d"), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_order(q, "\"count(distinct v)\"", 0), HXQ_OK);
+        {
+            hxq_cursor *cur = NULL;
+            const void *id, *doc;
+            uint32_t idlen;
+            size_t len;
+            char *json = NULL;
+            HXREQUIRE_EQ_INT(hxq_query_open(d, "s", q, &cur), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+            HXCHECK_EQ_STR(json, "{\"d\":2,\"count(distinct v)\":5}");
+            hxq_doc_free(d, json);
+            hxq_cursor_close(cur);
+        }
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
     /* the words stay names */
     HXCHECK_EQ_STR(ql(d, "s", "having = 1 or select = 3"), "1");
     HXCHECK_EQ_STR(ql(d, "s", "select.x = 1 or select = 3"), "1");
@@ -790,6 +824,11 @@ static const struct
     { "group by a having a = 1 having a = 2", 24, "a second 'having'" },
     { "group by a having a = ", 22, "expected a value" },
     { "group by a having (a = 1", 24, "expected ')'" },
+    { "select count(distinct *)", 22, "expected a path" },
+    { "select count(distinct a", 23, "expected ')'" },
+    { "select count(distinct a, b)", 23, "expected ')'" },
+    { "select sum(distinct a)", 20, "expected ')'" }, /* (only count's) */
+    { "select count(distinct a), count(distinct a)", 26, "name used twice" },
     { "group by a having a = 1 x", 24,
       "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
 };
@@ -869,7 +908,7 @@ HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
         "null", "nan", "-inf", "?", "?2", " ", "  ", "\t", "\"", "\\", "0", "[1]",
         "1e999", "\xff", "\xc3\xa9", ".", "..", "18446744073709551616",
         "group", "select", "count(", "sum(", "avg", "*", "as", "count(*)", "max(a)",
-        "having", "select a", "as x", "having a = 1",
+        "having", "select a", "as x", "having a = 1", "distinct", "count(distinct",
     };
     counting c;
     hxq_allocator al = counting_allocator(&c, -1);

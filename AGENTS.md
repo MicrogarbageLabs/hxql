@@ -61,7 +61,8 @@ its milestones in order, one commit each.
   and means (`src/hxq_agg.c`) against a big-integer model: every result
   the nearest double, whatever the order of the numbers. The plans that
   answer them from an index (an end for `min`/`max`, the index's order
-  for `group by`, the collection's count for `count(*)`) are checked in
+  for `group by`, a run at a time for `count(distinct p)`, the
+  collection's count for `count(*)`) are checked in
   `tests/dindex.c` (each chosen when it should be, the rows a full
   read's) and counted in `tests/query.c`. Projections (`select` of plain
   paths) must give the documents of the same query without the items,

@@ -793,7 +793,7 @@ hxq_status hxq_query_group(hxq_query *q, const char *path)
     return hxq__query_group_n(q, path, strlen(path), NULL);
 }
 
-static const char *const agg_word[] = { "count", "sum", "min", "max", "avg" };
+static const char *const agg_word[] = { "count", "sum", "min", "max", "avg", "count" };
 
 hxq_status hxq__query_agg_n(hxq_query *q, int kind, const char *path, size_t plen,
                             const char *name, size_t nlen, size_t *path_err)
@@ -802,7 +802,8 @@ hxq_status hxq__query_agg_n(hxq_query *q, int kind, const char *path, size_t ple
     size_t off;
     const char *w;
     hxq_status s;
-    if (!q || kind < 0 || kind > (int)HXQ_AGG_AVG || (!path && kind != HXQ_AGG_COUNT) ||
+    if (!q || kind < 0 || kind > (int)HXQ_AGG_COUNT_DISTINCT ||
+        (!path && kind != HXQ_AGG_COUNT) ||
         (!name && nlen))
         return HXQ_E_INVALID;
     if (q->cursors)
@@ -817,6 +818,8 @@ hxq_status hxq__query_agg_n(hxq_query *q, int kind, const char *path, size_t ple
     w = agg_word[kind];
     if (name)
         s = add_name(q, name, nlen, NULL, 0, NULL, 0, &off, &len);
+    else if (kind == HXQ_AGG_COUNT_DISTINCT)
+        s = add_name(q, "count(distinct ", 15, path, plen, ")", 1, &off, &len);
     else if (path) {
         char open[8];
         size_t wl = strlen(w);
@@ -1313,11 +1316,14 @@ static hxq_status make_entry(hxq_cursor *c, const uint8_t *id, uint32_t idlen,
  *                   come in order), so one run's groups are in memory and
  *                   its rows are the next ones;
  *            COUNT  count(*) of every document, with no clock to hide any:
- *                   the collection's count, nothing read.
+ *                   the collection's count, nothing read;
+ *            DISTINCT  count(distinct p) alone: the index of p, a run of
+ *                   equal keys at a time (runs hold disjoint values), each
+ *                   run's values in a set of their own, counted and freed.
  */
 enum { SRC_SCAN, SRC_INDEX };
 enum { M_STREAM, M_SORTED, M_GROUPED, M_AGG };
-enum { AP_ALL, AP_ENDS, AP_ROWS, AP_COUNT };
+enum { AP_ALL, AP_ENDS, AP_ROWS, AP_COUNT, AP_DISTINCT };
 
 
 static int key_cmp(const uint8_t *a, const uint8_t *b)
@@ -1635,9 +1641,24 @@ static hxq_status next_group(hxq_cursor *c)
  * MISSING when the path is missing) and a state for each aggregate. A row:
  * the same fields, then each aggregate's result as [u32 len][CBOR].
  */
+/* count(distinct p): the canonical values met, in an open-addressed set. */
+typedef struct dval
+{
+    uint64_t hash;
+    size_t n; /* the value's bytes follow */
+} dval;
+#define DVAL_DATA(v) ((uint8_t *)((v) + 1))
+
+typedef struct dset
+{
+    dval **slot;
+    size_t cap, count;
+} dset;
+
 typedef struct astate
 {
-    uint64_t count;
+    uint64_t count;   /* (count(distinct p): set.count) */
+    dset set;
     hxq_xsum x;   /* sum, avg */
     uint8_t *v;   /* min, max: the canonical value (NULL: none yet) */
     size_t vn;
@@ -1676,6 +1697,68 @@ static void put32(hxq_buf *b, uint32_t v)
     hxq__buf_put(b, &v, 4);
 }
 
+static void dset_free(hxq_mem *mem, dset *s)
+{
+    size_t i;
+    for (i = 0; i < s->cap; i++)
+        if (s->slot[i])
+            hxq__free(mem, s->slot[i], sizeof(dval) + s->slot[i]->n);
+    hxq__free(mem, s->slot, s->cap * sizeof *s->slot);
+    s->slot = NULL;
+    s->cap = s->count = 0;
+}
+
+/* Value p[0..n) into the set (nothing if it is there). A failure leaves
+ * the set's values as they were. */
+static hxq_status dset_add(hxq_mem *mem, dset *s, const uint8_t *p, size_t n)
+{
+    uint64_t h = fnv(p, n);
+    size_t i, mask;
+    dval *v;
+    if (s->cap) {
+        mask = s->cap - 1;
+        for (i = (size_t)h & mask; s->slot[i]; i = (i + 1) & mask)
+            if (s->slot[i]->hash == h && s->slot[i]->n == n &&
+                (n == 0 || memcmp(DVAL_DATA(s->slot[i]), p, n) == 0))
+                return HXQ_OK;
+    }
+    if (2 * (s->count + 1) > s->cap) { /* half full at most */
+        size_t nc = s->cap ? 2 * s->cap : 16, j;
+        dval **ns;
+        if (nc > (size_t)-1 / sizeof *ns)
+            return HXQ_E_NOMEM;
+        ns = (dval **)hxq__alloc(mem, nc * sizeof *ns);
+        if (!ns)
+            return HXQ_E_NOMEM;
+        memset(ns, 0, nc * sizeof *ns);
+        for (j = 0; j < s->cap; j++)
+            if (s->slot[j]) {
+                size_t at = (size_t)s->slot[j]->hash & (nc - 1);
+                while (ns[at])
+                    at = (at + 1) & (nc - 1);
+                ns[at] = s->slot[j];
+            }
+        hxq__free(mem, s->slot, s->cap * sizeof *s->slot);
+        s->slot = ns;
+        s->cap = nc;
+    }
+    if (n > (size_t)-1 - sizeof *v)
+        return HXQ_E_NOMEM;
+    v = (dval *)hxq__alloc(mem, sizeof *v + n);
+    if (!v)
+        return HXQ_E_NOMEM;
+    v->hash = h;
+    v->n = n;
+    if (n)
+        memcpy(DVAL_DATA(v), p, n);
+    mask = s->cap - 1;
+    for (i = (size_t)h & mask; s->slot[i]; i = (i + 1) & mask)
+        ;
+    s->slot[i] = v;
+    s->count++;
+    return HXQ_OK;
+}
+
 static void aggs_free(hxq_cursor *c, aggs *a)
 {
     hxq_mem *mem = c->d->mem;
@@ -1684,6 +1767,7 @@ static void aggs_free(hxq_cursor *c, aggs *a)
     for (i = 0; i < a->ng; i++) {
         agroup *g = a->g[i];
         for (k = 0; k < c->q->nagg; k++) {
+            dset_free(mem, &g->st[k].set);
             hxq__xsum_free(mem, &g->st[k].x);
             if (g->st[k].v)
                 hxq__free(mem, g->st[k].v, g->st[k].vn);
@@ -1822,6 +1906,15 @@ static hxq_status aggregate(hxq_cursor *c, aggs *a)
         case HXQ_AGG_COUNT:
             st->count++;
             break;
+        case HXQ_AGG_COUNT_DISTINCT:
+            a->tmp.n = 0;
+            s = hxq__cbor_canon_value(c->d->mem, doc + at, size, &a->tmp);
+            if (s == HXQ_OK)
+                s = dset_add(c->d->mem, &st->set, a->tmp.p, a->tmp.n);
+            if (s != HXQ_OK)
+                return s;
+            st->count = st->set.count;
+            break;
         case HXQ_AGG_SUM:
         case HXQ_AGG_AVG:
             s = hxq__xsum_add(c->d->mem, &st->x, doc + at, size);
@@ -1866,6 +1959,7 @@ static void agg_result(const qagg *ag, const astate *st, hxq_buf *b)
     int i;
     switch (ag->kind) {
     case HXQ_AGG_COUNT:
+    case HXQ_AGG_COUNT_DISTINCT:
         hxq__cbor_put_head(b, 0, st->count);
         return;
     case HXQ_AGG_SUM:
@@ -2069,6 +2163,26 @@ static hxq_status agg_collect(hxq_cursor *c)
         for (k = 0; k < q->nagg; k++)
             a.g[0]->st[k].count = c->total;
         s = HXQ_NOT_FOUND;
+    } else if (c->aplan == AP_DISTINCT) {
+        const uint8_t *key;
+        uint8_t run[HXQ_IKEY];
+        astate *st = &a.g[0]->st[0];
+        uint64_t total = 0;
+        s = HXQ_NOT_FOUND;
+        while ((key = ix_peek(c, NULL)) != NULL) {
+            memcpy(run, key, HXQ_IKEY);
+            while ((key = ix_peek(c, NULL)) != NULL && key_cmp(key, run) == 0) {
+                s = candidate(c, &id, &idlen);
+                if (s == HXQ_OK && id)
+                    s = agg_take(c, &a);
+                if (s != HXQ_OK)
+                    goto out;
+            }
+            total += st->set.count; /* this run's values; the next run's differ */
+            dset_free(c->d->mem, &st->set);
+            s = HXQ_NOT_FOUND;
+        }
+        st->count = total;
     } else if (c->aplan == AP_ENDS) {
         const uint8_t *key;
         uint8_t run[HXQ_IKEY];
@@ -2349,7 +2463,8 @@ static hxq_status agg_plan(hxq_cursor *c, hxq__collection *col, int *done)
     e.c = c;
     e.col = col;
     if (q->ngrp == 0 && q->nagg == 1 &&
-        (q->agg[0].kind == HXQ_AGG_MIN || q->agg[0].kind == HXQ_AGG_MAX)) {
+        (q->agg[0].kind == HXQ_AGG_MIN || q->agg[0].kind == HXQ_AGG_MAX ||
+         q->agg[0].kind == HXQ_AGG_COUNT_DISTINCT)) {
         path = q->agg[0].path;
         if (each_cond(q, not_range_on, &path))
             return HXQ_OK; /* another condition: some end may hold no match */
@@ -2368,7 +2483,7 @@ static hxq_status agg_plan(hxq_cursor *c, hxq__collection *col, int *done)
     s = path_range(c, path);
     if (s != HXQ_OK)
         return s;
-    if (!rows && c->r[0].lo[0] == 0) { /* min, max: not where it is missing */
+    if (!rows && c->r[0].lo[0] == 0) { /* min, max, distinct: not where it is missing */
         memset(c->r[0].lo, 0, HXQ_IKEY);
         c->r[0].lo[0] = 1;
     }
@@ -2380,7 +2495,9 @@ static hxq_status agg_plan(hxq_cursor *c, hxq__collection *col, int *done)
     c->src = SRC_INDEX;
     c->ix = col->ix[i].ix;
     c->ixtext = col->ix[i].text;
-    c->aplan = rows ? AP_ROWS : AP_ENDS;
+    c->aplan = rows                                       ? AP_ROWS
+               : q->agg[0].kind == HXQ_AGG_COUNT_DISTINCT ? AP_DISTINCT
+                                                          : AP_ENDS;
     c->rev = rows ? q->nord && q->ord[0].desc : q->agg[0].kind == HXQ_AGG_MAX;
     *done = 1;
     return HXQ_OK;

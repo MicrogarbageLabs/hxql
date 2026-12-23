@@ -29,12 +29,14 @@
 static int ag_ngrp, ag_grp[MAXG];
 static int ag_nagg, ag_kind[MAXA], ag_path[MAXA]; /* path -1: count(*) */
 static int ag_nord, ag_ocol[2], ag_odesc[2];
-static char ag_name[AG_MAXC][16]; /* each row field's name */
-static char ag_key[AG_MAXC][20];  /* ... as an order key (quoted when it must be) */
-static const char *const ag_word[5] = { "count", "sum", "min", "max", "avg" };
+static char ag_name[AG_MAXC][24]; /* each row field's name */
+static char ag_key[AG_MAXC][28];  /* ... as an order key (quoted when it must be) */
+static const char *const ag_word[6] = { "count", "sum", "min", "max", "avg", "count" };
 /* The next query's shape (then back to 0): 0 any; 1 min or max alone, of
  * paths[ag_shape_path]; 2 count(*) alone, once or more (milestone 50's
- * plans answer those from an index's end, or the collection's count). */
+ * plans answer those from an index's end, or the collection's count); 3
+ * count(distinct paths[ag_shape_path]) alone (milestone 52: a run of the
+ * index at a time). */
 static int ag_shape, ag_shape_path;
 /* Milestone 51: a group path named by a plain item (ag_gsel 1: as itself,
  * 2: as "gK"), and a having filter (when ag_having_ok) over the rows'
@@ -43,7 +45,7 @@ static int ag_shape, ag_shape_path;
 static int ag_gsel[MAXG], ag_having_ok, ag_hroot = -1, nhn;
 static mnode hn[256];
 static int hparam[256][3];
-static char hpath[256][24];
+static char hpath[256][32];
 
 typedef struct mrow
 {
@@ -237,7 +239,7 @@ static void gen_agg(hxq_query *q)
     } while (ag_ngrp + ag_nagg == 0);
     if (ag_shape) {
         ag_ngrp = 0;
-        ag_nagg = ag_shape == 1 ? 1 : 1 + (int)(rnd() % MAXA);
+        ag_nagg = ag_shape != 2 ? 1 : 1 + (int)(rnd() % MAXA);
     }
     for (k = 0; k < ag_ngrp; k++) {
         do
@@ -263,7 +265,7 @@ static void gen_agg(hxq_query *q)
         char *nm = ag_name[ag_ngrp + k];
         int alias, dup;
         do {
-            ag_kind[k] = (int)(rnd() % 5);
+            ag_kind[k] = (int)(rnd() % 6);
             ag_path[k] = ag_kind[k] == 0 && rnd() % 2 ? -1 : (int)(rnd() % NPATH);
             if (ag_shape == 1) {
                 ag_kind[k] = HXQ_AGG_MIN + (int)(rnd() % 2);
@@ -271,19 +273,24 @@ static void gen_agg(hxq_query *q)
             } else if (ag_shape == 2) {
                 ag_kind[k] = HXQ_AGG_COUNT;
                 ag_path[k] = -1;
+            } else if (ag_shape == 3) {
+                ag_kind[k] = HXQ_AGG_COUNT_DISTINCT;
+                ag_path[k] = ag_shape_path;
             }
             alias = rnd() % 3 == 0;
             if (alias)
-                snprintf(nm, 16, "x%d", k);
+                snprintf(nm, 24, "x%d", k);
             else if (ag_path[k] < 0)
-                snprintf(nm, 16, "count(*)");
+                snprintf(nm, 24, "count(*)");
+            else if (ag_kind[k] == HXQ_AGG_COUNT_DISTINCT)
+                snprintf(nm, 24, "count(distinct %s)", paths[ag_path[k]]);
             else
-                snprintf(nm, 16, "%s(%s)", ag_word[ag_kind[k]], paths[ag_path[k]]);
+                snprintf(nm, 24, "%s(%s)", ag_word[ag_kind[k]], paths[ag_path[k]]);
             dup = 0;
             for (j = 0; j < ag_ngrp + k; j++)
                 dup |= strcmp(ag_name[j], nm) == 0;
         } while (dup);
-        snprintf(ag_key[ag_ngrp + k], 20, alias ? "%s" : "\"%s\"", nm);
+        snprintf(ag_key[ag_ngrp + k], sizeof ag_key[0], alias ? "%s" : "\"%s\"", nm);
         HXREQUIRE_EQ_INT(hxq_query_agg(q, (hxq_agg)ag_kind[k],
                                        ag_path[k] < 0 ? NULL : paths[ag_path[k]],
                                        alias ? nm : NULL),
@@ -336,7 +343,10 @@ static void render_agg(char *out, size_t cap, size_t *at)
                 if (ag_path[k] < 0)
                     APUT("%s(*)", rnd() % 2 ? "count" : "COUNT");
                 else
-                    APUT("%s( %s )", ag_word[ag_kind[k]], paths[ag_path[k]]);
+                    APUT(ag_kind[k] == HXQ_AGG_COUNT_DISTINCT
+                             ? (rnd() % 2 ? "%s(distinct %s)" : "%s( DISTINCT\t%s )")
+                             : "%s( %s )",
+                         ag_word[ag_kind[k]], paths[ag_path[k]]);
                 if (nm[0] == 'x')
                     APUT(" as %s", nm);
             }
@@ -424,6 +434,7 @@ static int m_agg(const mdoc *ms, int m)
     static hxq_xsum xs[MAXROWS][MAXA];
     static uint64_t cnt[MAXROWS][MAXA];
     static int best[MAXROWS][MAXA];
+    static unsigned char seen[MAXROWS][MAXA][256]; /* count(distinct): ranks met */
     int ng = 0, i, k, g, j;
     if (ag_ngrp == 0) {
         ng = 1;
@@ -434,6 +445,7 @@ static int m_agg(const mdoc *ms, int m)
             hxq__xsum_init(&xs[g][k]);
             cnt[g][k] = 0;
             best[g][k] = -1;
+            memset(seen[g][k], 0, sizeof seen[g][k]);
         }
     for (i = 0; i < NDOC; i++) {
         const mdoc *d = &ms[i];
@@ -464,6 +476,11 @@ static int m_agg(const mdoc *ms, int m)
                 continue;
             if (ag_kind[k] == 0)
                 cnt[g][k]++;
+            else if (ag_kind[k] == HXQ_AGG_COUNT_DISTINCT) {
+                HXREQUIRE(pool[f].rank >= 0 && pool[f].rank < 256);
+                if (!seen[g][k][pool[f].rank]++)
+                    cnt[g][k]++;
+            }
             else if (ag_kind[k] == 1 || ag_kind[k] == 4) {
                 wbuf w;
                 hxq_status s;
@@ -487,7 +504,7 @@ static int m_agg(const mdoc *ms, int m)
             uint8_t *o = row->col[c];
             size_t *on = &row->coln[c];
             row->miss[c] = 0;
-            if (ag_kind[k] == 0) {
+            if (ag_kind[k] == 0 || ag_kind[k] == HXQ_AGG_COUNT_DISTINCT) {
                 put_uint_head(o, on, 0, cnt[g][k]);
             } else if (ag_kind[k] == 1) {
                 int64_t si;

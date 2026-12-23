@@ -709,8 +709,19 @@ static hxq_status select_(ql *p)
             star = 1;
             p->i++;
         } else {
+            /* count(distinct path); distinct alone, or followed by . or [,
+             * is a field's name */
+            if (kind == HXQ_AGG_COUNT && word_at(p, p->i, "distinct")) {
+                size_t j = after_word(p, p->i, 8);
+                uint8_t nx = p->i + 8 < p->n ? p->s[p->i + 8] : 0;
+                if (nx != '.' && nx != '[' && j < p->n && p->s[j] != ')') {
+                    kind = HXQ_AGG_COUNT_DISTINCT;
+                    p->i = j;
+                }
+            }
             if (p->i < p->n && p->s[p->i] == '*')
-                return bad(p, p->i, "only count takes '*'");
+                return bad(p, p->i, kind == HXQ_AGG_COUNT_DISTINCT ? "expected a path"
+                                                                   : "only count takes '*'");
             s = path_span(p, &pstart, &plen);
             if (s != HXQ_OK)
                 return s;

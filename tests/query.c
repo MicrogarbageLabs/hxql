@@ -1570,7 +1570,7 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
 {
     static char text[16384];
     int round, t, i, queries = 0, rows = 0, multi = 0, on_index = 0;
-    int plans[7] = { 0 }, havings = 0, named = 0;
+    int plans[8] = { 0 }, havings = 0, named = 0, distinct = 0;
     for (round = 0; round < 6; round++) {
         hxq_db *db1, *db2;
         hxq_docs *d[2];
@@ -1614,9 +1614,9 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
             q1 = nq(d[0]);
             nmn = 0;
             nbind = 0;
-            ag_shape = rnd() % 5 == 0 ? 1 + (int)(rnd() % 2) : 0;
+            ag_shape = rnd() % 5 == 0 ? 1 + (int)(rnd() % 3) : 0;
             ag_shape_path = (int)(rnd() % 3); /* (an indexed one) */
-            if (ag_shape == 1 && rnd() % 2) {
+            if ((ag_shape == 1 || ag_shape == 3) && rnd() % 2) {
                 f = gen_ranges(q1, ag_shape_path, &m);
                 HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
                 render(m, text, sizeof text, &at);
@@ -1668,7 +1668,7 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
             {
                 int mode = -1;
                 on_index += hxq__cursor_plan(cur, &mode, NULL) != NULL;
-                HXREQUIRE(mode >= 3 && mode <= 6);
+                HXREQUIRE(mode >= 3 && mode <= 7);
                 plans[mode]++;
             }
             hxq_cursor_close(cur);
@@ -1676,6 +1676,8 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
             rows += n;
             multi += ng > 1;
             havings += ag_hroot >= 0;
+            for (i = 0; i < ag_nagg; i++)
+                distinct += ag_kind[i] == HXQ_AGG_COUNT_DISTINCT;
             for (i = 0; i < ag_ngrp; i++)
                 named += ag_gsel[i] == 2;
             HXCHECK_EQ_INT(hxq_query_free(q1), HXQ_OK);
@@ -1690,10 +1692,13 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
     hxtests_note("%d aggregate queries, %d rows, %d with several groups, %d on an index",
                  queries, rows, multi, on_index);
     hxtests_note("plans: %d read everything, %d an index's end, %d rows in an index's order, "
-                 "%d the collection's count", plans[3], plans[4], plans[5], plans[6]);
+                 "%d the collection's count, %d distinct values a run at a time", plans[3],
+                 plans[4], plans[5], plans[6], plans[7]);
+    hxtests_note("%d count(distinct p)", distinct);
     hxtests_note("%d with having, %d group paths named by an item", havings, named);
     HXCHECK(queries == 1800 && multi > 450 && on_index > 100 && havings > 300 && named > 300);
-    HXCHECK(plans[4] > 50 && plans[5] > 200 && plans[6] > 30);
+    HXCHECK(plans[4] > 50 && plans[5] > 200 && plans[6] > 30 && plans[7] > 50);
+    HXCHECK(distinct > 400);
 }
 
 /* ---- allocation failure ------------------------------------------------------------------------ */
@@ -1955,8 +1960,8 @@ static int qscript(long fail, int once, int record)
     { /* a projection, and having (milestone 51) */
         static const char *const texts[2] = {
             "a >= 2 select b, n.x as x, pad order by pad desc limit 6 offset 1",
-            "group by b select b as k, count(*) as n, sum(a) as s having n > 5 and s >= 10 "
-            "or not exists(k) order by s"
+            "group by b select b as k, count(*) as n, sum(a) as s, count(distinct n.x) as d "
+            "having n > 5 and s >= 10 and d > 1 or not exists(k) order by s"
         };
         static char rows[2048];
         int k;

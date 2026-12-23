@@ -63,8 +63,10 @@ reserved**: `group` begins a clause only when `by` follows it; `select`
 begins one where a clause may begin, and at the very start of a query
 unless an operator, `in`, `.` or `[` follows it, or nothing does;
 `having` begins one where a clause may begin except at the very start
-(there it is a path); `as` is a word only after a `select` item, and the
-aggregates' names only before `(` inside `select`. Anywhere else each
+(there it is a path); `as` is a word only after a `select` item, the
+aggregates' names only before `(` inside `select`, and `distinct` only
+right after `count(` with a path after it (`count(distinct)` and
+`count(distinct.x)` count a field called `distinct`). Anywhere else each
 is a name (`group = 1`, `select > 2`, `having = 1` and `count = 3`
 compare fields). A query whose only clause would be a `having` at the
 start writes another clause first, as their order is free.
@@ -85,6 +87,7 @@ clause     = "order" "by" key { "," key }
 key        = path [ "asc" | "desc" ]
 item       = agg [ "as" name ] | path [ "as" name ]
 agg        = "count" "(" "*" ")"
+           | "count" "(" "distinct" path ")"
            | ( "count" | "sum" | "min" | "max" | "avg" ) "(" path ")"
 name       = one path segment: a name, or quoted
 
@@ -278,6 +281,7 @@ inside arrays and maps. (`1.0` shows as `1`, `-0.0` as `0`.)
 | `avg(p)`      | their mean; `null` when there are none                                      |
 | `min(p)`      | the least value at `p`, of any class, in the order above; `null` if none     |
 | `max(p)`      | the greatest                                                                |
+| `count(distinct p)` | how many distinct values `p` has, by `=` above (`1` and `1.0` are one, so is every NaN; `null` is one); `0` if none |
 
 Sums and means are **exact**: the total is computed exactly, whatever the
 order the documents come in, and rounded once, so an index never changes
@@ -306,9 +310,10 @@ row of a query without `order by`, go by their group values (in
 `group by` order, missing first), so the rows' order is always defined.
 
 **Memory**: every group is held in memory while the rows are computed
-(`HXQ_E_NOMEM` if they do not fit), as an order's matches are, except
-when the groups come in an index's order (section 5): then one group's
-values at a time.
+(`HXQ_E_NOMEM` if they do not fit), as an order's matches are, with a
+`count(distinct p)`'s set of the distinct values it met, except when the
+groups come in an index's order (section 5): then one group's values at
+a time.
 
 ### Nesting
 
@@ -375,6 +380,10 @@ it more directly:
   and no `order by` or one whose first key is `p`: documents are read in
   the index's order, a run of equal keys at a time, so only that run's
   groups are in memory, and a `limit` stops the reading early;
+* `count(distinct p)` alone, with `p` indexed and no condition other
+  than ranges on `p`: the index is read a run of equal keys at a time,
+  each run's distinct values counted in a set of its own and dropped, so
+  only one run's values are in memory (runs hold different values);
 * `count(*)` alone (once or more), with no filter and no `group by`, on a
   database without a clock (none can be hidden): the collection's count,
   with nothing read. With a clock, its count holds expired documents,
@@ -416,6 +425,7 @@ identical results (the tests check this on random queries):
 | `limit 10 offset 20`                | `hxq_query_limit(q, 10); hxq_query_offset(q, 20)`          |
 | `group by a, b.c`                   | `hxq_query_group(q, "a"); hxq_query_group(q, "b.c")`       |
 | `select count(*), sum(x) as t`      | `hxq_query_agg(q, HXQ_AGG_COUNT, NULL, NULL); hxq_query_agg(q, HXQ_AGG_SUM, "x", "t")` |
+| `count(distinct x)`                 | `hxq_query_agg(q, HXQ_AGG_COUNT_DISTINCT, "x", NULL)`      |
 | `select a, b.c as c`                | `hxq_query_field(q, "a", NULL); hxq_query_field(q, "b.c", "c")` |
 | `having n > 1`                      | `hxq_query_having(q, hxq_q_cmp(q, "n", HXQ_GT, hxq_v_int(1)))` |
 

@@ -433,13 +433,17 @@ hxq_status hxq_query_offset(hxq_query *q, uint64_t offset);
  *   HXQ_AGG_AVG    their exact mean, rounded once to a double; null over none
  *   HXQ_AGG_MIN, HXQ_AGG_MAX  the least, greatest value there of any class,
  *                  in the query order; null when none has one
+ *   HXQ_AGG_COUNT_DISTINCT  how many distinct values are there, by the
+ *                  query's equality (1 and 1.0 are one, so is every NaN);
+ *                  its default name "count(distinct a.b)"
  * Group values, min and max are written in a canonical form: a number that
  * is integral and fits int64 or uint64 as an integer, any other as a
  * double, inside arrays and maps too (so 1 and 1.0 are one group, "1").
  */
 typedef enum hxq_agg
 {
-    HXQ_AGG_COUNT, HXQ_AGG_SUM, HXQ_AGG_MIN, HXQ_AGG_MAX, HXQ_AGG_AVG
+    HXQ_AGG_COUNT, HXQ_AGG_SUM, HXQ_AGG_MIN, HXQ_AGG_MAX, HXQ_AGG_AVG,
+    HXQ_AGG_COUNT_DISTINCT
 } hxq_agg;
 
 hxq_status hxq_query_group(hxq_query *q, const char *path);
