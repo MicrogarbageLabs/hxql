@@ -55,7 +55,11 @@ its milestones in order, one commit each.
   the QL, and again on a database with indexes; `tests/ql.c` checks the
   grammar and the errors, `tests/dindex.c` the indexes and the planner.
   A change to the rules changes QUERY.md, the model and the code
-  together. An index must never change a query's results.
+  together. An index must never change a query's results. Aggregate
+  queries (`group by`, `select`) are checked the same way against
+  `tests/agg_model.h`, row for row; `tests/agg.c` checks the exact sums
+  and means (`src/hxq_agg.c`) against a big-integer model: every result
+  the nearest double, whatever the order of the numbers.
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`

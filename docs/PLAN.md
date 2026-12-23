@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1712,3 +1712,81 @@ Decided (2026-12-23): Phase 19 is **document expiry**: a document written with a
     Mutation checks: 11 of 15 planted bugs caught, one (a purge that leaves an emptied collection behind) only after a test was added for it, and one (a purge's delete that does not mark its collection written) only by `tests/doctxn.c`, since it is `hxq_doc_delete`'s too. The four that survive cannot change a result: counting a document the layer did not find (every document key has its collection), and three checks that another check makes anyway (a cursor open, or a transaction, makes the walk busy by itself; a key step inside a document write, besides the layer's after it, only walks again).
 
 Not in this phase: expiry for a whole collection (a default TTL), relative expiry, exact counts of the visible documents, and an index of expiry times (a purge still walks the log).
+
+## 26. Phase 20: aggregates
+
+Decided (2026-12-23): Phase 20 is **aggregates**: a query that, instead of its documents, gives rows computed from them: `count`, `sum`, `min`, `max` and `avg`, over the whole match or per group (`group by`). For "how many sessions are open", "the hour's mean per sensor" or "the newest reading", answered in the store rather than by draining a cursor in the caller. It is a query like any other (a filter, the same planner, snapshots, shared readers, expired documents left out), with rows where the documents were. The choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### No format step
+
+Aggregates read documents; nothing new is written. Every database, from 1.0 on, can be asked.
+
+### The language (`docs/QUERY.md` changes with it)
+
+```
+temp > 20 group by sensor select count(*), avg(temp) as mean, max(t) order by mean desc limit 3
+```
+
+* **Two clauses**, each at most once and in any order among the others: `group by path {, path}` and `select item {, item}`, where `item = agg [ "as" name ]` and `agg = "count" "(" "*" ")" | ("count" | "sum" | "min" | "max" | "avg") "(" path ")"`.
+* **No new reserved words** *(default)*: `group` begins a clause only when `by` follows it, `select` only where a clause may begin, `as` only after an aggregate, and the five names only before `(` inside `select`. A filter can never contain those sequences, so every query that parses today means what it meant (`group = 1` still compares the field `group`). The other way, reserving them, would break unquoted fields of those names.
+* **Either clause makes an aggregate query.** `group by` without `select` gives the distinct groups; `select` without `group by` gives one row over the whole match (also when nothing matched).
+* **The C builders**: `hxq_query_group(q, path)` and `hxq_query_agg(q, kind, path, name)` (`HXQ_AGG_COUNT`, `_SUM`, `_MIN`, `_MAX`, `_AVG`; path NULL for `count(*)`; name NULL for the default name), each in the order of the QL text; the QL and the builders give identical rows, as for filters.
+
+### The meaning
+
+* **Rows are documents**: each row is a canonical CBOR map, through the same cursor (`hxq_cursor_next` gives it, with `idlen` 0: a row has no id) *(default)*. A row holds each group path under its text (`"sensor"`, `"a.b"`; absent from the row when the group is the documents where the path is missing), then each aggregate under its name: the `as` name, else its text as written canonically (`"count(*)"`, `"avg(temp)"`). Two fields of a row with the same name are an error (`HXQ_E_SYNTAX`, "name used twice"; `HXQ_E_INVALID` from the builders).
+* **Groups**: documents whose values at every group path are equal by the query's rules (`1` and `1.0` are one group, so are `0` and `-0.0`, and all NaNs), and the documents where a path is missing make their own group. A group's value in the row is the canonical form of that class of equal values: a number that is integral and fits int64 or uint64 is written as an integer, any other as a double, inside arrays and maps too *(default)*, so the row never depends on which document was read first.
+* **The aggregates** (over a group's documents, or the whole match):
+  * `count(*)`: the documents; `count(path)`: those where the path is present (null included, as `exists`).
+  * `sum(path)`: the numbers at the path (other classes are passed over). **Exact**: the total is computed exactly whatever the order the documents come in, and rounded once, so an index never changes it. An integer when every value summed is an integer and the total fits int64 (or uint64); else the exact total rounded to the nearest double (ties to even), infinite past the largest. Any NaN, or +inf with -inf, gives NaN. 0 over no numbers.
+  * `avg(path)`: the exact mean of the numbers, rounded once to a double; null over no numbers.
+  * `min(path)`, `max(path)`: the least and greatest value present at the path, of any class, by the query's total order (`docs/QUERY.md`), in its canonical form (as a group's value, so a tie never depends on which document came first); null when no document has one.
+  * The exact sum is a fixed accumulator wide enough for any total of doubles (about 2,100 bits, the integers exactly too), kept only by groups that meet a double: an integer sum stays two 64-bit words *(default; the other way, a compensated double sum, depends on the order)*.
+* **Order, limit, offset apply to the rows.** `order by` names fields of the rows (a group path or an aggregate's name; anything else is an error); ties, and a query without `order by`, go by the group values in `group by` order, missing first, so the rows' order is always defined.
+* **Everything else is a query's**: the filter selects the documents first (on an index or not); expired documents are not in their collection; a document snapshot's query and a shared reader's give the rows of their state; while the cursor is open, writes are busy.
+* **Memory**: the groups are in memory (a tree, keyed by their values), `HXQ_E_NOMEM` if they do not fit, as an order's matches are today.
+
+### The planner
+
+* **The filter's index as before.** The rows are computed from what it reads.
+* **Answers from an index** (milestone 50):
+  * `min(p)` or `max(p)` alone, with `p` indexed and no filter but ranges on `p`: read from that end of the index (its range) until a live document, instead of every document;
+  * `group by p` with `p` indexed (and no `=` or `in` index chosen): documents read in the index's order, a group at a time, so only one group is in memory, and a `limit` without an order stops early;
+  * `count(*)` with no filter, no group, and a database without a clock (nothing can be hidden): the collection's count, reading nothing.
+* `hxq__cursor_plan` says which (for the tests and the tool); **an index must never change a row**.
+
+### The tool
+
+* `find COLL QUERY` with an aggregate query prints each row as a JSON line (without `"id"`).
+
+### Milestones (each a separate commit)
+
+49. **Aggregates**: the two clauses and the builders, groups and their canonical values, the five aggregates with exact sums and means, rows through the cursor, order, limit and offset on rows, document snapshots, `QUERY.md`, the tool's `find`. Tests:
+    * `tests/agg.c` (new): the exact accumulator against a slow model (a plain big integer in the test) on random integers and doubles of every magnitude, subnormals, infinities and NaN, in every order: always the same double, the nearest; integer sums at int64's and uint64's edges; means;
+    * `tests/query.c`: random aggregate queries (random filters, one or two group paths, random aggregates, orders, limits and offsets on rows) against `tests/query_model.h`, which learns them (its sums and means through the accumulator `tests/agg.c` checks), in the QL too, with and without indexes, and in its expiring rounds; its allocation sweep;
+    * `tests/ql.c`: the grammar and its errors, the contextual words (`group`, `select`, `as`, `count` still fields elsewhere), every name used twice;
+    * `tests/docsnap.c`: a snapshot's aggregates against its moment; `tests/tool.c`: `find` with rows.
+
+    Done. The arithmetic is `src/hxq_agg.c` (new: the exact sum and mean, the canonical form of a value); the builders, the groups and the rows are in `src/hxq_query.c` (a fourth cursor mode, `M_AGG`), the clauses in `src/hxq_ql.c`. Changes and findings:
+    * **The exact sum is two totals.** Integers go into 192 bits of two's complement, finite doubles into 36 words of fixed point in units of 2^-1074 (made at a group's first double); a result adds them and rounds once, by its own rounding (no `math.h`: the bits are put together by hand). A mean divides the exact total by the count a bit at a time, keeping where the remainder falls (under, at or over half a unit) for the rounding.
+    * **A row's keys are in the deterministic encoding's order**, as every document's are (shorter names first): the plan said group paths, then aggregates, but a row is a document, so it is canonical. `QUERY.md` says so.
+    * **`hxq_doc_json`** (new): any document in CBOR as JSON. A row has no id to fetch it by, so neither the tool nor a caller could turn one into text with the public API; the tool's `find` now prints rows with it.
+    * **An order key names a row field** two ways: a group path by path equality (so `"n".x` is `n.x`), an aggregate by its name written as one name (`order by mean`, or quoted: `order by "count(*)"`); the C builders take the same text. A key that names nothing is refused when the query is parsed (at the key) or opened (`HXQ_E_INVALID`).
+    * **No new reserved words**: `group` is a clause only before `by`, `select` only before an aggregate and `(` at the start (anywhere a clause may begin after a filter), so `group = 1`, `select > 1 group by group select count(count)` and `count = 7` work. `select` alone, or `group x`, are paths, and the errors say so.
+    * **The planner ignores an aggregate query's order** (it orders rows, not documents): the filter's index is chosen as before, and every candidate is taken when the cursor opens.
+    * Two test expectations were wrong, not the code: `select count(*) as select group by select` uses one name twice, and documents with no number at a summed path sum to 0.
+
+    Tests:
+    * `tests/agg.c` (new, 4): 6,000 random sets of up to 40 numbers (doubles of any bit pattern, close magnitudes that cancel, magnitudes near overflow; int64 and uint64 of every size; infinities and NaN), each summed in 4 orders that must give the same bits, every sum and mean the nearest double to the model's exact value (a 2,560-bit integer in the test; its neighbours compared exactly, ties to even), 1,465 integer totals exact, 584 infinite; the edges (int64 and uint64 overflowing into each other and into doubles, cancellation, overflow and back, subnormals, -0.0); means; canonical values.
+    * `tests/query.c`: `random_aggregates_against_a_model`, 1,800 random aggregate queries (782 with several groups, 15,254 rows), each built in C on a database without indexes and written in the QL on one with three indexes (457 of them on an index), through writes, rounds with the ordered index and expiring rounds, every row byte for byte the model's (`tests/agg_model.h`, new); the allocation sweep runs two aggregate queries, parsed and built, and `hxq_doc_json` (427 points).
+    * `tests/ql.c`: `aggregate_clauses` (one row over everything and over nothing, groups with missing values and equal numbers, order, limit and offset on rows, names, the words as fields, the builders' refusals, `hxq_doc_json`), 29 new errors, and the new words in the token soup.
+    * `tests/docsnap.c`: 336 aggregate queries on held snapshots against their moments, half of them again in the QL.
+    * `tests/tool.c`: `aggregate_rows`.
+
+    Mutation checks: 18 of 20 planted bugs caught, three only after tests were added for them (a tie half the smallest subnormal from zero in a mean, an exact mean on a halfway point, and an order key `t.u` taken for the aggregate `t`). The two that survive cannot change a result: the integer total's third word checked for int64 (it differs only after 2^63 additions), and the planner choosing a source by an aggregate query's order (which changes where documents come from, not the rows).
+50. **Aggregates on indexes**: `min`/`max` from an index's ends, `group by` in an index's order with one group in memory, `count(*)` from the collection's count; the tool. Tests:
+    * `tests/dindex.c`: each plan chosen when it should be, and not otherwise, with the rows those plans give equal to a full read's (expired documents at the index's ends, empty ranges, a group spanning a whole collection);
+    * `tests/query.c`: its random aggregate queries on databases with indexes now take these plans too (counted);
+    * README, AGENTS.md, an example (`examples/doc_stats.c`: readings counted and averaged per sensor, in the sensor index's order, and the newest reading from the time index's end).
+
+Not in this phase: conditions on the rows (`having`), projecting documents (`select` of plain paths), expressions inside aggregates (`sum(a * b)`), `count(distinct p)`, and aggregates kept up to date as documents are written (materialized views).

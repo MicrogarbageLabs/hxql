@@ -163,6 +163,44 @@ int hxq__cbor_class(const uint8_t *p);
  * by element, maps entry by entry, then by count). */
 int hxq__cbor_cmp(const uint8_t *a, size_t an, const uint8_t *b, size_t bn);
 
+/* ---- aggregates' arithmetic (hxq_agg.c) ----------------------------------------- */
+
+/*
+ * An exact sum of numbers (CBOR items), whatever their order: integers in
+ * a 192-bit two's complement total, finite doubles in a fixed point one
+ * (made at the first double) of HXQ_XSUM_WORDS words in units of 2^-1074.
+ */
+#define HXQ_XSUM_WORDS 36
+
+typedef struct hxq_xsum
+{
+    uint64_t i[3];   /* the integers' total */
+    uint64_t *big;   /* the doubles' total (NULL: none yet) */
+    uint64_t n;      /* numbers added */
+    uint8_t flt;     /* a double among them */
+    uint8_t nan, pinf, ninf;
+} hxq_xsum;
+
+void hxq__xsum_init(hxq_xsum *x);
+void hxq__xsum_free(hxq_mem *mem, hxq_xsum *x);
+/* Add the item if it is a number (HXQ_NOT_FOUND if not); HXQ_E_NOMEM
+ * leaves x as it was. */
+hxq_status hxq__xsum_add(hxq_mem *mem, hxq_xsum *x, const uint8_t *item, size_t n);
+/* The sum: 0 and *si (an integer total that fits int64), 1 and *ui (one
+ * that fits uint64), or 2 and *d: the exact total rounded once, to
+ * nearest, ties to even (NaN for any NaN or both infinities). */
+int hxq__xsum_result(const hxq_xsum *x, int64_t *si, uint64_t *ui, double *d);
+/* The exact mean, rounded once (x->n > 0). */
+double hxq__xsum_mean(const hxq_xsum *x);
+
+/* d as hxql writes a number it computed: an integer when it is integral
+ * and fits int64 or uint64, else a double. */
+void hxq__put_number(hxq_buf *b, double d);
+/* The canonical form of a value: every number as hxq__put_number writes
+ * it, inside arrays and maps too, in the deterministic encoding; equal
+ * values (as hxq__cbor_cmp compares them) have the same bytes. */
+hxq_status hxq__cbor_canon_value(hxq_mem *mem, const uint8_t *item, size_t n, hxq_buf *out);
+
 /* ---- the docs handle's insides (hxq_doc.c), for queries (hxq_query.c) ------------ */
 
 #ifdef HXQ_ENABLE_DOCS /* hxq_doc.h declares hxq_docs only then */
@@ -358,6 +396,14 @@ hxq_qn hxq__q_leaf(hxq_query *q, int kind, hxq_op op, const char *path,
                   size_t plen, const hxq_value *v, uint32_t n, size_t *path_err);
 
 /* hxq_query_order with the path as text[0..plen). */
+/* Aggregates, for the QL: paths and names with lengths (*path_err
+ * (size_t)-1: the name was refused, not the path); is a name taken; the
+ * first order key that names no field of the rows (0xFFFFFFFF: none). */
+hxq_status hxq__query_group_n(hxq_query *q, const char *path, size_t plen, size_t *path_err);
+hxq_status hxq__query_agg_n(hxq_query *q, int kind, const char *path, size_t plen,
+                            const char *name, size_t nlen, size_t *path_err);
+int hxq__query_has_name(const hxq_query *q, const char *name, size_t n);
+uint32_t hxq__query_bad_order(const hxq_query *q);
 hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,
                               int desc, size_t *path_err);
 

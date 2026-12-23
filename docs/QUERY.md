@@ -12,6 +12,13 @@ takes a slice of them:
 age >= 30 and (name = ? or tags[0] in ["a", "b"]) order by age desc limit 10
 ```
 
+or, with `group by` or `select`, gives rows computed from them instead
+(section 3, "Aggregates"):
+
+```
+temp > 20 group by sensor select count(*), avg(temp) as mean order by mean desc limit 3
+```
+
 ```c
 hxq_query *q;
 hxq_cursor *cur;
@@ -44,7 +51,12 @@ and  or  not  in  exists  order  by  asc  desc  limit  offset
 
 The value words `true`, `false`, `null`, `nan`, `inf` are keywords only
 where a value is expected; elsewhere they are names (`null = 1` compares
-the field called `null`).
+the field called `null`). So are the aggregates' words, which are **not
+reserved**: `group` begins a clause only when `by` follows it, `select`
+only before an aggregate (`count`, `sum`, `min`, `max` or `avg` and
+`(`) or where a clause may begin, `as` only after an aggregate; anywhere
+else each is a name (`group = 1`, `select > 2` and `count = 3` compare
+fields).
 
 A **name byte** is an ASCII letter or digit, `_`, `$`, `-`, or any byte
 from 0x80 up.
@@ -56,7 +68,13 @@ query      = blanks [ filter ] { clause }                      (each clause at m
 clause     = "order" "by" key { "," key }
            | "limit" count
            | "offset" count
+           | "group" "by" path { "," path }
+           | "select" item { "," item }
 key        = path [ "asc" | "desc" ]
+item       = agg [ "as" name ]
+agg        = "count" "(" "*" ")"
+           | ( "count" | "sum" | "min" | "max" | "avg" ) "(" path ")"
+name       = one path segment: a name, or quoted
 
 filter     = and-expr { "or" and-expr }
 and-expr   = not-expr { "and" not-expr }
@@ -184,6 +202,70 @@ ties in ascending order.
 the rest. They apply after ordering; without an order they apply to the
 unordered results.
 
+### Aggregates
+
+A query with `group by` or `select` (or, in C, `hxq_query_group` or
+`hxq_query_agg`) is an **aggregate query**: its filter selects documents
+as any query's does (expired documents are not among them), and it gives
+**rows** computed from them instead.
+
+**Groups.** The matching documents are grouped by their values at the
+`group by` paths: two documents are in one group when, at every group
+path, both values are equal (`=` above: `1` and `1.0` are one group, so
+are `0` and `-0.0`, and every NaN) or both are missing. Without
+`group by` there is one group, of every matching document, and it gives
+a row even when nothing matched; with it, a group per distinct key, and
+no rows when nothing matched.
+
+**Rows.** A row is a document: a map (in the deterministic encoding, its
+keys in that order) with
+
+* for each group path, its text as written (`sensor`, `a.b`) and the
+  group's value there; the field is absent from the row when the group is
+  the documents where that path is missing;
+* for each aggregate, its name (the `as` name, else its text as written:
+  `count(*)`, `avg(temp)`, `sum(a.b)`) and its result.
+
+Two fields of a row may not have the same name (`name used twice`). A
+cursor gives each row with an empty id.
+
+**Canonical values.** A group's value, and a `min` or `max`, is written
+in one form for all the values equal to it, so that a row never depends
+on which document was read first: a number that is integral and fits
+int64 or uint64 is an integer, any other number a double, and so on
+inside arrays and maps. (`1.0` shows as `1`, `-0.0` as `0`.)
+
+**The aggregates**, over a group's documents:
+
+| aggregate     | result                                                                      |
+|---------------|-----------------------------------------------------------------------------|
+| `count(*)`    | how many documents                                                          |
+| `count(p)`    | how many have `p` present (with any value, `null` too, as `exists(p)`)       |
+| `sum(p)`      | the total of the numbers at `p` (values of other classes are passed over)    |
+| `avg(p)`      | their mean; `null` when there are none                                      |
+| `min(p)`      | the least value at `p`, of any class, in the order above; `null` if none     |
+| `max(p)`      | the greatest                                                                |
+
+Sums and means are **exact**: the total is computed exactly, whatever the
+order the documents come in, and rounded once, so an index never changes
+it. `sum` is an integer when every number summed is an integer and the
+total fits int64 (or uint64); otherwise it is the exact total rounded to
+the nearest double (ties to even), infinite beyond the largest. `avg` is
+the exact mean rounded to the nearest double. Either is NaN when a NaN
+was among the numbers, or both infinities; infinite when one infinity
+was. `sum` over no numbers is `0`.
+
+**Order, limit, offset** apply to the rows. `order by` names a field of
+the rows: a group path (the same path, however written), or an
+aggregate's name written as one name (`order by mean`, `order by
+"count(*)"`); anything else is an error ("not a field of the rows"). A
+missing field comes first, as for documents. Rows that tie, and every
+row of a query without `order by`, go by their group values (in
+`group by` order, missing first), so the rows' order is always defined.
+
+**Memory**: every group is held in memory while the rows are computed
+(`HXQ_E_NOMEM` if they do not fit), as an order's matches are.
+
 ### Nesting
 
 A filter is a tree. A comparison, `in` or `exists` is one level; each `not`
@@ -267,6 +349,8 @@ identical results (the tests check this on random queries):
 | *(the whole filter)*                | `hxq_query_where(q, node)`                                 |
 | `order by a desc, b`                | `hxq_query_order(q, "a", 1); hxq_query_order(q, "b", 0)`   |
 | `limit 10 offset 20`                | `hxq_query_limit(q, 10); hxq_query_offset(q, 20)`          |
+| `group by a, b.c`                   | `hxq_query_group(q, "a"); hxq_query_group(q, "b.c")`       |
+| `select count(*), sum(x) as t`      | `hxq_query_agg(q, HXQ_AGG_COUNT, NULL, NULL); hxq_query_agg(q, HXQ_AGG_SUM, "x", "t")` |
 
 The builders also have `hxq_q_all` / `hxq_q_any` (an and / or of a list,
 true / false when it is empty), which the QL writes as a chain.

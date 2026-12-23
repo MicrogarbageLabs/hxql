@@ -1746,6 +1746,38 @@ static hxq_status remove_doc(hxq_docs *d, uint32_t idx, uint32_t klen)
     return HXQ_OK;
 }
 
+hxq_status hxq_doc_json(hxq_docs *docs, const void *doc, size_t n, char **json, size_t *len)
+{
+    hxq_buf c, j;
+    uint8_t *b = NULL;
+    hxq_status s;
+    if (!docs || !json || (!doc && n))
+        return HXQ_E_INVALID;
+    *json = NULL;
+    hxq__buf_init(&c, docs->mem);
+    hxq__buf_init(&j, docs->mem);
+    s = hxq__cbor_canon(docs->mem, (const uint8_t *)doc, n, 2 * HXQ_DOC_MAX_DEPTH + 1, &c, NULL);
+    if (s == HXQ_OK && (c.n == 0 || (c.p[0] >> 5) != 5))
+        s = HXQ_E_INVALID; /* not a map */
+    if (s == HXQ_OK)
+        s = hxq__cbor_to_json(docs->mem, c.p, c.n, 2 * HXQ_DOC_MAX_DEPTH + 1, &j);
+    if (s == HXQ_OK) {
+        b = block_alloc(docs, j.n + 1);
+        if (!b)
+            s = HXQ_E_NOMEM;
+    }
+    if (s == HXQ_OK) {
+        memcpy(b, j.p, j.n);
+        b[j.n] = 0;
+        *json = (char *)b;
+        if (len)
+            *len = j.n;
+    }
+    hxq__buf_free(&c);
+    hxq__buf_free(&j);
+    return s;
+}
+
 hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
                           uint32_t idlen)
 {

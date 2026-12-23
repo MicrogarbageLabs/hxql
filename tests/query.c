@@ -15,6 +15,7 @@
 #include "hxq_doc_internal.h"
 #include "test_alloc.h"
 #include "query_model.h"
+#include "agg_model.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1199,9 +1200,206 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
     HXCHECK(grouped > queries / 20);
 }
 
+/* ---- aggregates (milestone 49) --------------------------------------------------------------- */
+
+static uint8_t got_rows[MAXROWS][512];
+static size_t got_n[MAXROWS];
+
+/* Run an aggregate query: its rows into got_rows, how many (-1: a failure). */
+static int rows_of(hxq_docs *d, hxq_query *q)
+{
+    hxq_cursor *cur = NULL;
+    const void *id, *doc;
+    uint32_t idlen = 99;
+    size_t len;
+    hxq_status s;
+    int n = 0;
+    if (hxq_query_open(d, "r", q, &cur) != HXQ_OK)
+        return -1;
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        if (n == MAXROWS || len > sizeof got_rows[0] || idlen != 0 || id != NULL) {
+            hxq_cursor_close(cur);
+            return -1;
+        }
+        memcpy(got_rows[n], doc, len);
+        got_n[n++] = len;
+    }
+    hxq_cursor_close(cur);
+    return s == HXQ_NOT_FOUND ? n : -1;
+}
+
+/* Do the rows got equal the model's rows [from, to)? */
+static int rows_equal(int n, int from, int to, const char *text)
+{
+    int k;
+    if (n != to - from) {
+        hxtests_note("%d rows, the model %d: %s", n, to - from, text);
+        return 0;
+    }
+    for (k = 0; k < n; k++)
+        if (got_n[k] != ag_rows[from + k].n ||
+            memcmp(got_rows[k], ag_rows[from + k].b, got_n[k]) != 0) {
+            hxtests_note("row %d: %s", k, hexof(got_rows[k], got_n[k]));
+            hxtests_note("model:  %s (%s)", hexof(ag_rows[from + k].b, ag_rows[from + k].n),
+                         text);
+            return 0;
+        }
+    return 1;
+}
+
+/*
+ * Random aggregate queries (random filters, group paths, aggregates,
+ * orders, limits and offsets) against the model, built in C on a database
+ * without indexes and written in the QL on one with indexes on a, b and
+ * n.x, through writes; rounds 4 and 5 expiring.
+ */
+HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
+{
+    static char text[16384];
+    int round, t, i, queries = 0, rows = 0, multi = 0, on_index = 0;
+    for (round = 0; round < 6; round++) {
+        hxq_db *db1, *db2;
+        hxq_docs *d[2];
+        expiring = round >= 4;
+        qm_now = 200;
+        db1 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0);
+        db2 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0);
+        d[0] = docs_of(db1);
+        d[1] = docs_of(db2);
+        rng = 0xA66A66u ^ (uint32_t)round * 7877u;
+        for (i = 0; i < 3; i++)
+            HXREQUIRE_EQ_INT(hxq_index_create(d[1], "r", paths[i]), HXQ_OK);
+        make_docs_in(d, 2);
+        for (t = 0; t < 300; t++) {
+            hxq_query *q1, *q2 = NULL;
+            hxq_qn f;
+            hxq_cursor *cur;
+            size_t at = 0, err = 0;
+            const char *msg = NULL;
+            int m = -1, n, ng, from, to, has_limit = 0;
+            uint64_t limit = 0, offset = 0;
+            if (t % 30 == 29)
+                clock_moves();
+            if (t % 20 == 19) /* writes: the indexes follow */
+                for (i = 0; i < 6; i++) {
+                    int k = (int)(rnd() % NDOC), j;
+                    if (!model[k].idlen)
+                        continue;
+                    if (!model[k].dead && rnd() % 3 == 0) {
+                        model[k].dead = 1;
+                        for (j = 0; j < 2; j++)
+                            HXREQUIRE_EQ_INT(hxq_doc_delete(d[j], "r", model[k].id,
+                                                            model[k].idlen), HXQ_OK);
+                    } else {
+                        model[k].dead = 0;
+                        fill_doc(k);
+                        for (j = 0; j < 2; j++)
+                            write_doc(d[j], k);
+                    }
+                }
+            q1 = nq(d[0]);
+            nmn = 0;
+            nbind = 0;
+            if (rnd() % 4) {
+                f = gen_filter(q1, 3, &m);
+                HXREQUIRE(f >= 0);
+                HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+                render(m, text, sizeof text, &at);
+            }
+            for (i = 1; i <= nbind; i++)
+                HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+            gen_agg(q1);
+            render_agg(text, sizeof text, &at);
+            if (rnd() % 3 == 0) {
+                has_limit = 1;
+                limit = rnd() % 6;
+                HXREQUIRE_EQ_INT(hxq_query_limit(q1, limit), HXQ_OK);
+                at += (size_t)snprintf(text + at, sizeof text - at, " limit %d", (int)limit);
+            }
+            if (rnd() % 4 == 0) {
+                offset = rnd() % 6;
+                HXREQUIRE_EQ_INT(hxq_query_offset(q1, offset), HXQ_OK);
+                at += (size_t)snprintf(text + at, sizeof text - at, " offset %d", (int)offset);
+            }
+            ng = m_agg(model, m);
+            from = offset < (uint64_t)ng ? (int)offset : ng;
+            to = has_limit && limit < (uint64_t)(ng - from) ? from + (int)limit : ng;
+            n = rows_of(d[0], q1);
+            if (!rows_equal(n, from, to, text)) {
+                HXCHECK(0);
+                break;
+            }
+            /* the same in the QL, on the indexes */
+            if (hxq_query_parse(d[1], text, at, &q2, &err, &msg) != HXQ_OK) {
+                hxtests_note("%s at %zu: %s", msg ? msg : "?", err, text);
+                HXCHECK(0);
+                break;
+            }
+            for (i = 1; i <= nbind; i++)
+                HXREQUIRE_EQ_INT(hxq_query_bind(q2, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+            n = rows_of(d[1], q2);
+            if (!rows_equal(n, from, to, text)) {
+                HXCHECK(0);
+                break;
+            }
+            HXREQUIRE_EQ_INT(hxq_query_open(d[1], "r", q2, &cur), HXQ_OK);
+            on_index += hxq__cursor_plan(cur, NULL, NULL) != NULL;
+            hxq_cursor_close(cur);
+            queries++;
+            rows += n;
+            multi += ng > 1;
+            HXCHECK_EQ_INT(hxq_query_free(q1), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_query_free(q2), HXQ_OK);
+        }
+        HXCHECK_EQ_INT(hxq_docs_close(d[0]), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_docs_close(d[1]), HXQ_OK);
+        hxq_close(db1);
+        hxq_close(db2);
+    }
+    expiring = 0;
+    hxtests_note("%d aggregate queries, %d rows, %d with several groups, %d on an index",
+                 queries, rows, multi, on_index);
+    HXCHECK(queries == 1800 && multi > 600 && on_index > 100);
+}
+
 /* ---- allocation failure ------------------------------------------------------------------------ */
 
-static char exp_sorted[512], exp_plain[512], exp_scan[512];
+static char exp_sorted[512], exp_plain[512], exp_scan[512], exp_rows[2048], exp_rows2[2048];
+
+/* An aggregate cursor's rows, as JSON (hxq_doc_json), one after another;
+ * a next or a conversion that ran out of memory is retried as drain does. */
+static int drain_rows(hxq_docs *d, hxq_cursor *cur, char *out, size_t cap, int once,
+                      int *nomems)
+{
+    const void *id, *doc;
+    uint32_t idlen;
+    size_t at = 0, len;
+    hxq_status s;
+    out[0] = 0;
+    for (;;) {
+        char *json = NULL;
+        s = hxq_cursor_next(cur, &id, &idlen, &doc, &len);
+        if (s == HXQ_E_NOMEM) {
+            (*nomems)++;
+            if (!once)
+                return 0;
+            continue;
+        }
+        if (s != HXQ_OK)
+            break;
+        HXCHECK_EQ_UINT(idlen, 0);
+        while ((s = hxq_doc_json(d, doc, len, &json, NULL)) == HXQ_E_NOMEM) {
+            (*nomems)++;
+            if (!once)
+                return 0;
+        }
+        HXREQUIRE_EQ_INT(s, HXQ_OK);
+        at += (size_t)snprintf(out + at, cap - at, "%s;", json);
+        hxq_doc_free(d, json);
+    }
+    HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+    return s == HXQ_NOT_FOUND;
+}
 
 /* All of a cursor's ids, retrying a next that ran out of memory once (in
  * once mode the retry must work). NULL out on another failure. */
@@ -1345,6 +1543,46 @@ static int qscript(long fail, int once, int record)
         }
         hxq_cursor_close(cur);
     }
+    { /* aggregates (milestone 49): parsed, and built */
+        static const char text[] =
+            "a >= 1 group by b, n.x select count(*), sum(a), avg(n.x) as m, min(pad), "
+            "max(b) order by m desc, \"count(*)\"";
+        static char rows[2048];
+        hxq_query *q3 = NULL;
+        STEP(hxq_query_parse(d, text, sizeof text - 1, &q3, NULL, NULL));
+        if (s == HXQ_OK) {
+            STEP(hxq_query_open(d, "c", q3, &cur));
+            if (s == HXQ_OK) {
+                if (drain_rows(d, cur, rows, sizeof rows, once, &nomems)) {
+                    if (record)
+                        snprintf(exp_rows, sizeof exp_rows, "%s", rows);
+                    else if (once || c.failures == 0)
+                        HXCHECK_EQ_STR(rows, exp_rows);
+                }
+                hxq_cursor_close(cur);
+            }
+            HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
+        }
+        STEP(hxq_query_new(d, &q3));
+        if (s == HXQ_OK) {
+            STEP(hxq_query_group(q3, "b"));
+            STEP(hxq_query_agg(q3, HXQ_AGG_SUM, "a", NULL));
+            STEP(hxq_query_agg(q3, HXQ_AGG_MAX, "pad", "p"));
+            STEP(hxq_query_agg(q3, HXQ_AGG_COUNT, NULL, NULL));
+            STEP(hxq_query_order(q3, "p", 1));
+            STEP(hxq_query_open(d, "c", q3, &cur));
+            if (s == HXQ_OK) {
+                if (drain_rows(d, cur, rows, sizeof rows, once, &nomems)) {
+                    if (record)
+                        snprintf(exp_rows2, sizeof exp_rows2, "%s", rows);
+                    else if (once || c.failures == 0)
+                        HXCHECK_EQ_STR(rows, exp_rows2);
+                }
+                hxq_cursor_close(cur);
+            }
+            HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
+        }
+    }
 #undef STEP
     (void)spoiled;
     c.paused = 1;
@@ -1366,6 +1604,9 @@ HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
     HXREQUIRE(qscript(-1, 0, 1));
     HXCHECK(strlen(exp_sorted) > 0 && strlen(exp_plain) > 0 && strlen(exp_scan) > 0);
     hxtests_note("sorted: %s; plain: %s", exp_sorted, exp_plain);
+    hxtests_note("rows: %s", exp_rows);
+    hxtests_note("rows: %s", exp_rows2);
+    HXCHECK(strlen(exp_rows) > 100 && strlen(exp_rows2) > 50);
     for (once = 0; once < 2; once++) {
         for (fail = 0; fail < 5000; fail++)
             if (qscript(fail, once, 0))

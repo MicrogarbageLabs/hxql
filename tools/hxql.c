@@ -43,7 +43,8 @@
 #ifdef HXQ_ENABLE_DOCS
 #  define USAGE_DOCS                                                                   \
     "  collections           collections, their documents and indexes\n"              \
-    "  find COLL [QUERY]     documents matching a query, as JSON lines\n"             \
+    "  find COLL [QUERY]     documents matching a query, as JSON lines (an aggregate\n"  \
+    "                        query's rows: group by ... select count(*), avg(x) ...)\n" \
     "  doc-get COLL ID       print a document as JSON\n"                              \
     "  doc-put COLL ID JSON  store a document\n"                                      \
     "  doc-insert COLL JSON  store a document under the next number id\n"            \
@@ -1401,9 +1402,22 @@ static int cmd_find(cli *c, const char *coll, const char *text)
         hxq_query_free(q);
         return fail(c, c->cmd, s);
     }
-    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK)
-        if ((r = put_doc_line(c, coll, id, idlen)) != 0)
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        if (idlen == 0) { /* an aggregate query's row */
+            char *json = NULL;
+            size_t jl = 0;
+            s = hxq_doc_json(c->docs, doc, len, &json, &jl);
+            if (s != HXQ_OK) {
+                r = fail(c, c->cmd, s);
+                break;
+            }
+            fwrite(json, 1, jl, c->out);
+            fputc('\n', c->out);
+            hxq_doc_free(c->docs, json);
+        } else if ((r = put_doc_line(c, coll, id, idlen)) != 0) {
             break;
+        }
+    }
     hxq_cursor_close(cur);
     hxq_query_free(q);
     if (!r && s != HXQ_NOT_FOUND)

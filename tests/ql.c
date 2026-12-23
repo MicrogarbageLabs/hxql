@@ -344,6 +344,144 @@ HXTEST(parameters)
     hxq_close(db);
 }
 
+/* ---- aggregates (milestone 49) -------------------------------------------------------------- */
+
+/* Parse text and run it: its rows as JSON, ';' after each; or the error. */
+static const char *rows(hxq_docs *d, const char *coll, const char *text)
+{
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    size_t at = 99999, len, n = 0;
+    const char *msg = "?";
+    const void *id, *doc;
+    uint32_t idlen;
+    hxq_status s = hxq_query_parse(d, text, strlen(text), &q, &at, &msg);
+    result[0] = 0;
+    if (s == HXQ_E_SYNTAX) {
+        snprintf(result, sizeof result, "syntax error at %zu: %s", at, msg);
+        return result;
+    }
+    if (s == HXQ_OK)
+        s = hxq_query_open(d, coll, q, &cur);
+    while (s == HXQ_OK && (s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        char *json = NULL;
+        HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+        n += (size_t)snprintf(result + n, sizeof result - n, "%s;", json);
+        hxq_doc_free(d, json);
+    }
+    if (cur)
+        hxq_cursor_close(cur);
+    if (s != HXQ_NOT_FOUND)
+        snprintf(result, sizeof result, "<%s>", hxq_status_str(s));
+    hxq_query_free(q);
+    return result;
+}
+
+HXTEST(aggregate_clauses)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    putj(d, "s", "1", "{\"k\": \"a\", \"v\": 1, \"group\": 1, \"count\": 7}");
+    putj(d, "s", "2", "{\"k\": \"a\", \"v\": 2.5}");
+    putj(d, "s", "3", "{\"k\": \"b\", \"v\": -1, \"select\": 2}");
+    putj(d, "s", "4", "{\"k\": \"b\", \"v\": \"text\", \"n\": {\"x\": 1.0}}");
+    putj(d, "s", "5", "{\"v\": null, \"n\": {\"x\": 1}}");
+    /* one row over the whole match, also over nothing */
+    HXCHECK_EQ_STR(rows(d, "s", "select count(*), count(v), sum(v), avg(v), min(v), max(v)"),
+                   "{\"avg(v)\":0.8333333333333334,\"max(v)\":\"text\",\"min(v)\":null,"
+                   "\"sum(v)\":2.5,\"count(*)\":5,\"count(v)\":5};");
+    HXCHECK_EQ_STR(rows(d, "s", "k = \"zzz\" select count(*), sum(v), avg(v), max(v)"),
+                   "{\"avg(v)\":null,\"max(v)\":null,\"sum(v)\":0,\"count(*)\":0};");
+    /* groups, missing a group of its own (first), 1 and 1.0 one group */
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select count(*)"),
+                   "{\"count(*)\":1};{\"k\":\"a\",\"count(*)\":2};{\"k\":\"b\",\"count(*)\":2};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by n.x"), "{};{\"n.x\":1};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k, n.x select sum(v) as t"),
+                   "{\"t\":0,\"n.x\":1};{\"k\":\"a\",\"t\":3.5};{\"k\":\"b\",\"t\":-1};"
+                   "{\"k\":\"b\",\"t\":0,\"n.x\":1};"); /* (no numbers: 0) */
+    HXCHECK_EQ_STR(rows(d, "s", "group by k, n.x select sum(v) as t"),
+                   rows(d, "s", "select sum(v) as t group by k, n.x")); /* any order */
+    /* no group without matches */
+    HXCHECK_EQ_STR(rows(d, "s", "k = \"zzz\" group by k select count(*)"), "");
+    /* order, limit, offset on the rows; names: as, quoted, case */
+    HXCHECK_EQ_STR(rows(d, "s", "exists(k) group by k select SUM(v) AS t ORDER BY t DESC"),
+                   "{\"k\":\"a\",\"t\":3.5};{\"k\":\"b\",\"t\":-1};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select count(*) order by \"count(*)\" desc, k "
+                                "limit 1 offset 1"),
+                   "{\"k\":\"b\",\"count(*)\":2};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select max(v) as \"the max\" order by \"the max\""),
+                   "{\"the max\":null};{\"k\":\"a\",\"the max\":2.5};"
+                   "{\"k\":\"b\",\"the max\":\"text\"};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by n.x order by n.x desc"), "{\"n.x\":1};{};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by n.x order by \"n\".x desc"), "{\"n.x\":1};{};");
+    /* the words stay names elsewhere */
+    HXCHECK_EQ_STR(ql(d, "s", "group = 1 or select = 2 or count = 7"), "1,3");
+    HXCHECK_EQ_STR(rows(d, "s", "group = 1 select count(*) as as"), "{\"as\":1};");
+    HXCHECK_EQ_STR(rows(d, "s", "select > 1 group by group select count(count)"),
+                   "{\"count(count)\":0};");
+    HXCHECK_EQ_STR(rows(d, "s", "select count(*) as n group by select"),
+                   "{\"n\":4};{\"n\":1,\"select\":2};");
+    HXCHECK_EQ_STR(rows(d, "s", "select count(*) as select group by select"),
+                   "syntax error at 35: name used twice");
+    HXCHECK_EQ_STR(rows(d, "s", "count (*) = 1"),
+                   "syntax error at 6: expected an operator or 'in'");
+    /* the builders: the same; names refused */
+    {
+        hxq_query *q = NULL;
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_group(q, "k"), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_group(q, "k"), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_group(q, "a..b"), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_group(q, NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_SUM, NULL, NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, (hxq_agg)9, "v", NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_SUM, "v", "k"), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_SUM, "v", ""), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_SUM, "v", "\xff"), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_SUM, "v", NULL), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_SUM, "v", NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_COUNT, NULL, "n"), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_order(q, "nope", 0), HXQ_OK);
+        HXCHECK_EQ_STR(run(d, "s", q, 0), "<invalid argument>");
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_group(q, "k"), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_SUM, "v", NULL), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_order(q, "\"sum(v)\"", 1), HXQ_OK);
+        {
+            hxq_cursor *cur = NULL;
+            const void *id = (const void *)q, *doc;
+            uint32_t idlen = 9;
+            size_t len;
+            char *json = NULL;
+            HXREQUIRE_EQ_INT(hxq_query_open(d, "s", q, &cur), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_query_group(q, "x"), HXQ_E_BUSY); /* while it is open */
+            HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_MIN, "x", NULL), HXQ_E_BUSY);
+            HXREQUIRE_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_OK);
+            HXCHECK(id == NULL && idlen == 0);
+            HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+            HXCHECK_EQ_STR(json, "{\"k\":\"a\",\"sum(v)\":3.5}");
+            hxq_doc_free(d, json);
+            hxq_cursor_close(cur);
+        }
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
+    /* hxq_doc_json refuses what is not a document */
+    {
+        char *json = (char *)d;
+        HXCHECK_EQ_INT(hxq_doc_json(d, "\x01", 1, &json, NULL), HXQ_E_INVALID);
+        HXCHECK(json == NULL);
+        HXCHECK_EQ_INT(hxq_doc_json(d, "\xa1\x61", 2, &json, NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_doc_json(d, NULL, 0, &json, NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_doc_json(NULL, "\xa0", 1, &json, NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_doc_json(d, "\xa0", 1, &json, NULL), HXQ_OK);
+        HXCHECK_EQ_STR(json, "{}");
+        hxq_doc_free(d, json);
+    }
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* ---- errors ------------------------------------------------------------------------------- */
 
 static const struct
@@ -364,8 +502,8 @@ static const struct
     { "a = 1 or ", 9, "expected a path" },
     { "not", 3, "expected a path" },
     { "a = 1 and not", 13, "expected a path" },
-    { "a = 1 b = 2", 6, "expected 'and', 'or', 'order by', 'limit' or 'offset'" },
-    { "a = 1)", 5, "expected 'and', 'or', 'order by', 'limit' or 'offset'" },
+    { "a = 1 b = 2", 6, "expected 'and', 'or', 'order by', 'group by', 'select', 'limit' or 'offset'" },
+    { "a = 1)", 5, "expected 'and', 'or', 'order by', 'group by', 'select', 'limit' or 'offset'" },
     { "(a = 1", 6, "expected ')'" },
     { "(a = 1 or (b = 2)", 17, "expected ')'" },
     { "a in 1", 5, "expected '['" },
@@ -405,7 +543,7 @@ static const struct
     { "order by", 8, "expected a path" },
     { "order by a,", 11, "expected a path" },
     { "order by a.. desc", 11, "bad path" },
-    { "order by a sideways", 11, "expected 'order by', 'limit' or 'offset'" },
+    { "order by a sideways", 11, "expected 'order by', 'group by', 'select', 'limit' or 'offset'" },
     { "order by a order by b", 11, "a second 'order by'" },
     { "limit", 5, "expected a count" },
     { "limit x", 6, "expected a count" },
@@ -414,8 +552,41 @@ static const struct
     { "limit 18446744073709551616", 6, "count too large" },
     { "limit 1 limit 2", 8, "a second 'limit'" },
     { "offset 1 offset 2", 9, "a second 'offset'" },
-    { "limit 1 a = 1", 8, "expected 'order by', 'limit' or 'offset'" },
-    { "a = 1 limit 1 and b = 2", 14, "expected 'order by', 'limit' or 'offset'" },
+    { "limit 1 a = 1", 8, "expected 'order by', 'group by', 'select', 'limit' or 'offset'" },
+    { "a = 1 limit 1 and b = 2", 14, "expected 'order by', 'group by', 'select', 'limit' or 'offset'" },
+    /* aggregates (milestone 49) */
+    { "group x", 6, "expected an operator or 'in'" }, /* "group" alone is a path */
+    { "a = 1 group x", 12, "expected 'by'" },
+    { "group by", 8, "expected a path" },
+    { "group by a,", 11, "expected a path" },
+    { "group by a..b", 11, "bad path" },
+    { "group by a, a", 12, "name used twice" },
+    { "group by a group by b", 11, "a second 'group by'" },
+    { "select", 6, "expected an operator or 'in'" }, /* a path again */
+    { "a = 1 select", 12, "expected count, sum, min, max or avg and '('" },
+    { "a = 1 select a", 13, "expected count, sum, min, max or avg and '('" },
+    { "select median(a)", 7, "expected an operator or 'in'" }, /* not one: a path */
+    { "select count(*) select sum(a)", 16, "a second 'select'" },
+    { "select count(*), ", 17, "expected count, sum, min, max or avg and '('" },
+    { "select sum(*)", 11, "only count takes '*'" },
+    { "select count(a", 14, "expected ')'" },
+    { "select count()", 13, "expected a path" },
+    { "select count(a..b)", 15, "bad path" },
+    { "select count(*), count(*)", 17, "name used twice" },
+    { "select sum(a) as x, max(b) as x", 20, "name used twice" },
+    { "group by a select max(b) as a", 18, "name used twice" },
+    { "select sum(a) as", 16, "expected a path" },
+    { "select sum(a) as order", 17, "a keyword is not a field name: quote it" },
+    { "select sum(a) as x.y", 17, "a name is one word, or quoted" },
+    { "select sum(a) as \"\"", 17, "a name must be UTF-8, and not empty" },
+    { "select sum(a) as \"\xff\"", 19, "bad name" },
+    { "select count(*) order by c", 25, "not a field of the rows: a group path or an aggregate's name" },
+    { "order by b, sum group by b select sum(x)", 12,
+      "not a field of the rows: a group path or an aggregate's name" },
+    { "select sum(v) as t order by t.u", 28,
+      "not a field of the rows: a group path or an aggregate's name" },
+    { "select count(*) as n order by \"count(*)\"", 30,
+      "not a field of the rows: a group path or an aggregate's name" },
 };
 
 HXTEST(errors_say_where)
@@ -492,6 +663,7 @@ HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
         "limit", "offset", "1", "-2.5e3", "\"s\"", "\"\\u00e9\"", "h\"00ff\"", "true",
         "null", "nan", "-inf", "?", "?2", " ", "  ", "\t", "\"", "\\", "0", "[1]",
         "1e999", "\xff", "\xc3\xa9", ".", "..", "18446744073709551616",
+        "group", "select", "count(", "sum(", "avg", "*", "as", "count(*)", "max(a)",
     };
     counting c;
     hxq_allocator al = counting_allocator(&c, -1);

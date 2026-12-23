@@ -286,6 +286,12 @@ hxq_status hxq_doc_get(hxq_docs *docs, const char *coll, const void *id,
 hxq_status hxq_doc_get_json(hxq_docs *docs, const char *coll, const void *id,
                             uint32_t idlen, char **json, size_t *len);
 
+/* A document in CBOR (as a cursor gives it, or an aggregate query's row)
+ * as JSON, as hxq_doc_get_json writes it, NUL-terminated, in a block for
+ * hxq_doc_free; *len (if not NULL) its length. HXQ_E_INVALID if doc is
+ * not a document (one CBOR map of the subset). */
+hxq_status hxq_doc_json(hxq_docs *docs, const void *doc, size_t n, char **json, size_t *len);
+
 /* HXQ_NOT_FOUND if absent. A collection made only by its documents goes
  * with its last one. */
 hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
@@ -406,6 +412,38 @@ hxq_status hxq_query_order(hxq_query *q, const char *path, int desc);
 /* At most limit results, after skipping offset of them. */
 hxq_status hxq_query_limit(hxq_query *q, uint64_t limit);
 hxq_status hxq_query_offset(hxq_query *q, uint64_t offset);
+
+/*
+ * Aggregates (docs/QUERY.md, "Aggregates"): a query with a group path or
+ * an aggregate gives rows instead of documents, one for each group of the
+ * matching documents whose values at the group paths are equal (one row
+ * over all of them without a group path, also when none match). A row is
+ * a canonical CBOR map: each group path's value under the path as written
+ * (absent where the path is missing), then each aggregate's result under
+ * its name (NULL: "count(*)", "sum(a.b)", ... with the path as written).
+ * hxq_cursor_next gives it with *idlen 0 (a row has no id). order by names
+ * fields of the rows (a group path, or an aggregate's name written as one
+ * name: HXQ_E_INVALID at the open if one is neither); ties, and rows
+ * without an order, go by the group values. A name used twice, empty or
+ * not UTF-8: HXQ_E_INVALID.
+ *   HXQ_AGG_COUNT  path NULL: the documents; else those where it is present
+ *   HXQ_AGG_SUM    the numbers there, exactly: an integer while every one is
+ *                  and the total fits int64 or uint64, else the exact total
+ *                  rounded once to a double; 0 over none
+ *   HXQ_AGG_AVG    their exact mean, rounded once to a double; null over none
+ *   HXQ_AGG_MIN, HXQ_AGG_MAX  the least, greatest value there of any class,
+ *                  in the query order; null when none has one
+ * Group values, min and max are written in a canonical form: a number that
+ * is integral and fits int64 or uint64 as an integer, any other as a
+ * double, inside arrays and maps too (so 1 and 1.0 are one group, "1").
+ */
+typedef enum hxq_agg
+{
+    HXQ_AGG_COUNT, HXQ_AGG_SUM, HXQ_AGG_MIN, HXQ_AGG_MAX, HXQ_AGG_AVG
+} hxq_agg;
+
+hxq_status hxq_query_group(hxq_query *q, const char *path);
+hxq_status hxq_query_agg(hxq_query *q, hxq_agg kind, const char *path, const char *name);
 
 /* Give parameter i (as in hxq_v_param(i)) a value; HXQ_E_INVALID if no
  * node uses it, or v is itself a parameter. Rebinding is fine. */

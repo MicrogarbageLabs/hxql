@@ -15,6 +15,7 @@
 #include "hxq_doc_internal.h"
 #include "test_alloc.h"
 #include "query_model.h"
+#include "agg_model.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -453,6 +454,77 @@ static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
     return checked;
 }
 
+/* Random aggregate queries (milestone 49) on the snapshot against the
+ * model of its moment: its rows, exactly. */
+static int check_aggs(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
+{
+    static uint8_t got[MAXROWS][512];
+    static size_t gn[MAXROWS];
+    int t, checked = 0;
+    for (t = 0; t < nq; t++) {
+        hxq_query *q = NULL;
+        hxq_cursor *cur = NULL;
+        const void *id, *doc;
+        uint32_t idlen;
+        size_t len;
+        int m = -1, i, n = 0, ng;
+        hxq_status s;
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        nmn = 0;
+        nbind = 0;
+        if (rnd() % 3) {
+            hxq_qn f = gen_filter(q, 2, &m);
+            HXREQUIRE(f >= 0);
+            HXREQUIRE_EQ_INT(hxq_query_where(q, f), HXQ_OK);
+        }
+        for (i = 1; i <= nbind; i++)
+            HXREQUIRE_EQ_INT(hxq_query_bind(q, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+        gen_agg(q);
+        ng = m_agg(w->r, m);
+        HXREQUIRE_EQ_INT(hxq_dsnap_query_open(ds, "r", q, &cur), HXQ_OK);
+        ix_plans += hxq__cursor_plan(cur, NULL, NULL) != NULL;
+        while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+            HXREQUIRE(n < MAXROWS && len <= sizeof got[0] && idlen == 0);
+            memcpy(got[n], doc, len);
+            gn[n++] = len;
+        }
+        HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+        hxq_cursor_close(cur);
+        HXCHECK_EQ_INT(n, ng);
+        for (i = 0; i < n && i < ng; i++)
+            if (gn[i] != ag_rows[i].n || memcmp(got[i], ag_rows[i].b, gn[i]) != 0) {
+                hxtests_note("row %d: %s", i, hexof(got[i], gn[i]));
+                hxtests_note("model:  %s", hexof(ag_rows[i].b, ag_rows[i].n));
+                HXCHECK(0);
+                break;
+            }
+        if (t % 2 == 0) { /* the same in the QL: the same rows */
+            static char text[16384];
+            size_t at = 0;
+            hxq_query *q2 = NULL;
+            int k = 0;
+            if (m >= 0)
+                render(m, text, sizeof text, &at);
+            render_agg(text, sizeof text, &at);
+            HXREQUIRE_EQ_INT(hxq_query_parse(d, text, at, &q2, NULL, NULL), HXQ_OK);
+            for (i = 1; i <= nbind; i++)
+                HXREQUIRE_EQ_INT(hxq_query_bind(q2, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_dsnap_query_open(ds, "r", q2, &cur), HXQ_OK);
+            while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+                HXCHECK(k < n && len == gn[k] && memcmp(doc, got[k], len) == 0);
+                k++;
+            }
+            HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+            HXCHECK_EQ_INT(k, n);
+            hxq_cursor_close(cur);
+            HXREQUIRE_EQ_INT(hxq_query_free(q2), HXQ_OK);
+        }
+        HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
+        checked++;
+    }
+    return checked;
+}
+
 /* ---- the tests ------------------------------------------------------------------------- */
 
 static hxq_db *open_ram(const hxq_allocator *a)
@@ -501,7 +573,7 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
     hxq_db *db;
     hxq_docs *d;
     hxq_dsnap *ds[NDS] = { NULL, NULL, NULL };
-    int round, i, taken = 0, queries = 0;
+    int round, i, taken = 0, queries = 0, aggs = 0;
     rng = 0x2545F491u;
     start(&db, &d, NULL);
     for (round = 0; round < 40; round++) {
@@ -525,12 +597,15 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
             if (ds[i]) {
                 check_contents(d, ds[i], &snap_w[i]);
                 queries += check_queries(d, ds[i], &snap_w[i], 6);
+                aggs += check_aggs(d, ds[i], &snap_w[i], 3);
             }
     }
     for (i = 0; i < NDS; i++)
         HXREQUIRE_EQ_INT(hxq_dsnap_close(ds[i]), HXQ_OK);
-    hxtests_note("%d snapshots taken, %d queries checked, %d of them on an index", taken,
-                 queries, ix_plans);
+    hxtests_note("%d snapshots taken, %d queries checked (and %d aggregate ones), %d of them "
+                 "on an index",
+                 taken, queries, aggs, ix_plans);
+    HXCHECK(aggs > 200);
     HXCHECK(taken >= 15);
     HXCHECK(ix_plans > queries / 4);
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);

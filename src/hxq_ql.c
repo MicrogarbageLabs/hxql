@@ -4,6 +4,9 @@
  * meaning are in docs/QUERY.md.
  *
  * A recursive-descent parser straight over the bytes (no token list).
+ * The aggregate clauses' words (group, select, as, count...) are not
+ * reserved: each is one only where a filter could not go on, so every
+ * query that parsed before they came means what it meant.
  * String and number literals are JSON's, read by the JSON reader, so they
  * mean in a query exactly what they mean in a document. Nesting (brackets
  * and `not`) is limited to HXQ_QUERY_MAX_DEPTH, which bounds the
@@ -38,6 +41,7 @@ typedef struct ql
     hxq_buf lit;     /* literals, as CBOR */
     hxq_buf ops;     /* operands of the leaf being read */
     hxq_buf vals;    /* the same as hxq_values */
+    hxq_buf ord_at;  /* where each order key began (size_t each) */
 } ql;
 
 /* ---- errors ------------------------------------------------------------------------- */
@@ -112,6 +116,43 @@ static int punct(ql *p, char c)
         p->i++;
         return 1;
     }
+    return 0;
+}
+
+/* The offset of the next token after the word at i (len bytes). */
+static size_t after_word(const ql *p, size_t i, size_t len)
+{
+    i += len;
+    while (i < p->n && (p->s[i] == ' ' || p->s[i] == '\t' || p->s[i] == '\n' ||
+                        p->s[i] == '\r'))
+        i++;
+    return i;
+}
+
+static const char *const agg_words[] = { "count", "sum", "min", "max", "avg", NULL };
+
+/* An aggregate's word at i, followed by '(': which (-1: none). */
+static int agg_at(const ql *p, size_t i)
+{
+    int k;
+    for (k = 0; agg_words[k]; k++)
+        if (word_at(p, i, agg_words[k])) {
+            size_t j = after_word(p, i, strlen(agg_words[k]));
+            return j < p->n && p->s[j] == '(' ? k : -1;
+        }
+    return -1;
+}
+
+/* Does a clause begin at i? order, limit, offset; group by; select and an
+ * aggregate (which no filter can begin with). */
+static int clause_at(const ql *p, size_t i)
+{
+    if (word_at(p, i, "order") || word_at(p, i, "limit") || word_at(p, i, "offset"))
+        return 1;
+    if (word_at(p, i, "group"))
+        return word_at(p, after_word(p, i, 5), "by");
+    if (word_at(p, i, "select"))
+        return agg_at(p, after_word(p, i, 6)) >= 0;
     return 0;
 }
 
@@ -542,6 +583,8 @@ static hxq_status order(ql *p)
         s = path_span(p, &pstart, &plen);
         if (s != HXQ_OK)
             return s;
+        if (hxq__buf_put(&p->ord_at, &pstart, sizeof pstart) != 0)
+            return HXQ_E_NOMEM;
         if (keyword(p, "desc"))
             desc = 1;
         else
@@ -555,14 +598,110 @@ static hxq_status order(ql *p)
     return HXQ_OK;
 }
 
+/* group by path {, path} ("group" taken) */
+static hxq_status group(ql *p)
+{
+    hxq_status s;
+    if (!keyword(p, "by"))
+        return bad(p, p->i, "expected 'by'");
+    do {
+        size_t pstart, plen, perr = 0;
+        s = path_span(p, &pstart, &plen);
+        if (s != HXQ_OK)
+            return s;
+        s = hxq__query_group_n(p->q, (const char *)p->s + pstart, plen, &perr);
+        if (s == HXQ_E_INVALID)
+            return perr == (size_t)-1 ? bad(p, pstart, "name used twice")
+                                      : bad(p, pstart + perr, "bad path");
+        if (s != HXQ_OK)
+            return s;
+    } while (punct(p, ','));
+    return HXQ_OK;
+}
+
+/* A name after "as": one path segment, unquoted or quoted; its bytes in
+ * *name (allocated: *path to free). */
+static hxq_status as_name(ql *p, hxq_path **path, const char **name, size_t *nlen)
+{
+    size_t start, len, err = 0;
+    hxq_status s = path_span(p, &start, &len);
+    if (s != HXQ_OK)
+        return s;
+    s = hxq__path_parse(p->mem, (const char *)p->s + start, len, path, &err);
+    if (s == HXQ_E_INVALID)
+        return bad(p, start + err, "bad name");
+    if (s != HXQ_OK)
+        return s;
+    if ((*path)->nseg != 1 || !(*path)->seg[0].name) {
+        hxq__path_free(p->mem, *path);
+        *path = NULL;
+        return bad(p, start, "a name is one word, or quoted");
+    }
+    *name = (const char *)(*path)->seg[0].name;
+    *nlen = (*path)->seg[0].len;
+    if (*nlen == 0 || hxq__utf8_bad((const uint8_t *)*name, *nlen) != *nlen) {
+        hxq__path_free(p->mem, *path);
+        *path = NULL;
+        return bad(p, start, "a name must be UTF-8, and not empty");
+    }
+    return HXQ_OK;
+}
+
+/* select item {, item} ("select" taken): agg ( * | path ) [ as name ] */
+static hxq_status select_(ql *p)
+{
+    hxq_status s;
+    do {
+        size_t at, pstart = 0, plen = 0, perr = 0, nlen = 0;
+        const char *name = NULL;
+        hxq_path *np = NULL;
+        int kind, star = 0;
+        ws(p);
+        at = p->i;
+        kind = agg_at(p, at);
+        if (kind < 0)
+            return bad(p, at, "expected count, sum, min, max or avg and '('");
+        p->i = after_word(p, at, strlen(agg_words[kind])) + 1; /* past '(' */
+        ws(p);
+        if (kind == HXQ_AGG_COUNT && p->i < p->n && p->s[p->i] == '*') {
+            star = 1;
+            p->i++;
+        } else {
+            if (p->i < p->n && p->s[p->i] == '*')
+                return bad(p, p->i, "only count takes '*'");
+            s = path_span(p, &pstart, &plen);
+            if (s != HXQ_OK)
+                return s;
+        }
+        if (!punct(p, ')'))
+            return bad(p, p->i, "expected ')'");
+        ws(p);
+        if (word_at(p, p->i, "as")) {
+            p->i += 2;
+            s = as_name(p, &np, &name, &nlen);
+            if (s != HXQ_OK)
+                return s;
+        }
+        s = hxq__query_agg_n(p->q, kind, star ? NULL : (const char *)p->s + pstart, plen, name,
+                             nlen, &perr);
+        if (np)
+            hxq__path_free(p->mem, np);
+        if (s == HXQ_E_INVALID)
+            return perr == (size_t)-1 ? bad(p, at, "name used twice")
+                                      : bad(p, pstart + perr, "bad path");
+        if (s != HXQ_OK)
+            return s;
+    } while (punct(p, ','));
+    return HXQ_OK;
+}
+
 static hxq_status query(ql *p)
 {
     hxq_status s = HXQ_OK;
-    int had_order = 0, had_limit = 0, had_offset = 0;
+    int had_order = 0, had_limit = 0, had_offset = 0, had_group = 0, had_select = 0;
     uint64_t v;
     ws(p);
-    if (p->i < p->n && !word_at(p, p->i, "order") && !word_at(p, p->i, "limit") &&
-        !word_at(p, p->i, "offset")) {
+    if (p->i < p->n && !clause_at(p, p->i)) {
         hxq_qn root;
         s = expr_or(p, &root);
         if (s == HXQ_OK)
@@ -590,10 +729,28 @@ static hxq_status query(ql *p)
             s = count(p, &v);
             if (s == HXQ_OK)
                 s = hxq_query_offset(p->q, v);
+        } else if (keyword(p, "group")) {
+            if (had_group++)
+                return bad(p, at, "a second 'group by'");
+            s = group(p);
+        } else if (keyword(p, "select")) {
+            if (had_select++)
+                return bad(p, at, "a second 'select'");
+            s = select_(p);
         } else {
-            return bad(p, at, had_order || had_limit || had_offset
-                                  ? "expected 'order by', 'limit' or 'offset'"
-                                  : "expected 'and', 'or', 'order by', 'limit' or 'offset'");
+            return bad(p, at, had_order || had_limit || had_offset || had_group || had_select
+                                  ? "expected 'order by', 'group by', 'select', 'limit' or "
+                                    "'offset'"
+                                  : "expected 'and', 'or', 'order by', 'group by', 'select', "
+                                    "'limit' or 'offset'");
+        }
+    }
+    if (s == HXQ_OK) { /* an aggregate query orders its rows: by their fields */
+        uint32_t k = hxq__query_bad_order(p->q);
+        if (k != 0xFFFFFFFFu) {
+            size_t kat;
+            memcpy(&kat, p->ord_at.p + (size_t)k * sizeof kat, sizeof kat);
+            return bad(p, kat, "not a field of the rows: a group path or an aggregate's name");
         }
     }
     return s;
@@ -623,10 +780,12 @@ hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
     hxq__buf_init(&p.lit, p.mem);
     hxq__buf_init(&p.ops, p.mem);
     hxq__buf_init(&p.vals, p.mem);
+    hxq__buf_init(&p.ord_at, p.mem);
     s = query(&p);
     hxq__buf_free(&p.lit);
     hxq__buf_free(&p.ops);
     hxq__buf_free(&p.vals);
+    hxq__buf_free(&p.ord_at);
     if (s != HXQ_OK) {
         hxq_query_free(p.q);
         if (s == HXQ_E_SYNTAX) {

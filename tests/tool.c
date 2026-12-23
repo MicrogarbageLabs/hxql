@@ -1540,6 +1540,30 @@ HXTEST(backup_of_documents)
  * with --ttl and --expires; doc-get, find and export hide them by the clock;
  * collections counts them and those that expire; export writes the expiry
  * and import keeps it; an older database says to compact it first. */
+/* find with an aggregate query (milestone 49): each row a JSON line. */
+HXTEST(aggregate_rows)
+{
+    fresh("ag.db");
+    HXREQUIRE_EQ_INT(run("{\"id\": 1, \"doc\": {\"s\": \"a\", \"t\": 20.5}}\n"
+                         "{\"id\": 2, \"doc\": {\"s\": \"b\", \"t\": 22}}\n"
+                         "{\"id\": 3, \"doc\": {\"s\": \"a\", \"t\": 19.5}}\n"
+                         "{\"id\": 4, \"doc\": {\"t\": 1.0}}\n",
+                         DB("ag.db"), "import", "r", NULL),
+                     0);
+    HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r",
+                       "t > 5 group by s select count(*) as n, avg(t), max(t) order by n desc",
+                       NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "{\"n\":2,\"s\":\"a\",\"avg(t)\":20.0,\"max(t)\":20.5}\n"
+                            "{\"n\":1,\"s\":\"b\",\"avg(t)\":22.0,\"max(t)\":22}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r", "select sum(t), count(s)", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"sum(t)\":63.0,\"count(s)\":3}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r", "group by s order by x", NULL), 1);
+    HXCHECK(strstr(err_buf, "not a field of the rows") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);
+    HXCHECK(strstr(out_buf, "group by") != NULL);
+}
+
 HXTEST(expiring_documents)
 {
     static char exported[4096];
