@@ -467,6 +467,9 @@ void hxq__db_notes_drop(hxq_db *db);
 
 /* The section of the checkpoint the open loaded: 1 if there is one. */
 int hxq__db_section(const hxq_db *db, uint64_t *off, uint32_t *len);
+/* Its bytes, as the open read them (kept with the notes, and freed with
+ * them), or NULL: read them at its offset. */
+const uint8_t *hxq__db_section_bytes(const hxq_db *db);
 hxq_status hxq__db_read_bytes(hxq_db *db, uint64_t off, void *buf, size_t n);
 
 /* The PUT or DELETE record at off, CRC-checked: its op, its key into key

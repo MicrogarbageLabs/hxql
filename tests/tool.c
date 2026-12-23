@@ -1531,7 +1531,8 @@ HXTEST(backup_of_documents)
 /* --save-indexes (format 7.0): checkpoints keep the built indexes, which
  * the tool's own checkpoint builds first; info and collections say which
  * were loaded from the checkpoint, check compares each with a build from
- * the documents; a compaction's checkpoint saves none. */
+ * the documents; a compaction keeps the indexes the open loaded, whole or
+ * in steps, and its copy's checkpoint saves them. */
 HXTEST(saved_indexes)
 {
     fresh("si.db");
@@ -1579,6 +1580,21 @@ HXTEST(saved_indexes)
     HXCHECK(strstr(out_buf, "\nok: 3 indexes from the checkpoint") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--shared", DB("si.db"), "collections", NULL), 0);
     HXCHECK(strstr(out_buf, "  index a (from the checkpoint, 4 entries)\n") != NULL);
+    /* in steps, after a write the open's indexes follow (milestone 46) */
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "doc-put", "p", "#5", "{\"b\": \"z\"}", NULL), 0);
+    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "compact", "64", NULL), 0);
+    HXCHECK(strstr(out_buf, "step 2: ") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 5\n"
+                            "  index a (from the checkpoint, 5 entries)\n"
+                            "  index b (from the checkpoint, 5 entries)\n"
+                            "q 0\n"
+                            "  index c (from the checkpoint, 0 entries)\n");
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "check", NULL), 0);
+    HXCHECK(strstr(out_buf, "\nok: 3 indexes from the checkpoint") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "find", "p", "b >= \"y\" order by b", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 3, \"doc\": {\"b\":\"y\"}}\n"
+                            "{\"id\": 5, \"doc\": {\"b\":\"z\"}}\n");
 
     /* without it: format 4, nothing saved, no such line from check; a
      * compaction with it converts */

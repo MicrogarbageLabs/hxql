@@ -524,15 +524,18 @@ static hxq_status section_load(hxq_docs *d, uint64_t off, uint32_t len)
     uint64_t n, k;
     hxq_status s;
 
-    d->buf.n = 0;
-    if (hxq__buf_reserve(&d->buf, len ? len : 1) != 0) {
-        d->buf.nomem = 0;
-        return HXQ_E_NOMEM;
+    p = hxq__db_section_bytes(d->db); /* read once, by the store's open */
+    if (!p) {
+        d->buf.n = 0;
+        if (hxq__buf_reserve(&d->buf, len ? len : 1) != 0) {
+            d->buf.nomem = 0;
+            return HXQ_E_NOMEM;
+        }
+        s = hxq__db_read_bytes(d->db, off, d->buf.p, len);
+        if (s != HXQ_OK)
+            return s;
+        p = d->buf.p;
     }
-    s = hxq__db_read_bytes(d->db, off, d->buf.p, len);
-    if (s != HXQ_OK)
-        return s;
-    p = d->buf.p;
     s = sec_head(p, len, &at, 4, &n);
     for (k = 0; s == HXQ_OK && k < n; k++) {
         const uint8_t *name;

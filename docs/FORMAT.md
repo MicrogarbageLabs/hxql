@@ -560,7 +560,9 @@ path has that key. A reader that starts from the checkpoint may build the
 index from them, reading no document, and then apply the records after
 the checkpoint as for the rest. A reader before 7.0 refuses a sixth
 element. hxql saves the indexes built in the checkpoints of the stream
-itself, never in a copy's (a compaction's), whose offsets differ.
+itself, and in a compaction's copy, whose checkpoint has each entry's
+offset in the copy (the record of the same key there); never in a
+snapshot's copy.
 
 For example, the section of one collection `c` of two documents, `a`
 `{"n": 2}` at offset 67 and `b` `{"n": 1}` at offset 96, its index on `n`

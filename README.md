@@ -147,11 +147,13 @@ one.
 * **Indexes can come back at open.** With `HXQ_OPEN_SAVE_INDEXES` (format
   7.0) a checkpoint saves the documents' built indexes, and a docs open
   from it loads them without reading the documents: the first query is
-  as fast as the rest. So does a shared reader's refresh after the writer
-  compacted. A compaction keeps them too: it maps each entry to its
-  record's new place, reading keys, not documents. `hxq_index_state` says which were loaded, `hxq_index_build`
-  builds them before a checkpoint, and `hxq_index_check` compares one with
-  a build from the documents.
+  as fast as the rest. A compaction keeps them too: it maps each entry to
+  its record's new place, reading keys, not documents, and its copy's
+  checkpoint saves them, so a shared reader's refresh after it loads them
+  at once. The open reads the checkpoint once, keeping its documents' part
+  for the docs open (until a first write). `hxq_index_state` says which
+  were loaded, `hxq_index_build` builds them before a checkpoint, and
+  `hxq_index_check` compares one with a build from the documents.
 * **Namespaces keep keys apart.** `hxq_ns_open(db, "sessions", &ns)` gives
   a keyspace of its own, with the key-value API (`hxq_ns_put`, `_get`,
   `_delete`, `_count`, iteration in key order, `hxq_ns_drop`): one log,
@@ -314,7 +316,8 @@ hxql my.db doc-get people '#1'       # #N: a number id
 hxql my.db index-create people age
 hxql my.db find people 'age >= 30 order by age desc limit 10'
 hxql my.db collections               # names, counts, indexes
-hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0)
+hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0),
+                                     # and compactions
 hxql my.db checkpoint                # (builds them first, for it to save)
 hxql my.db export people > people.jsonl   # {"id": ..., "doc": {...}} lines
 hxql other.db import people < people.jsonl

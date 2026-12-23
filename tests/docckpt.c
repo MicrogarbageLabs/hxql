@@ -351,11 +351,15 @@ typedef struct counted
 {
     hxq_storage in;
     uint64_t read_bytes;
+    uint64_t lo, hi, in_range; /* bytes read of [lo, hi) */
 } counted;
 static int cn_read(void *ctx, uint64_t at, void *buf, size_t n)
 {
     counted *c = (counted *)ctx;
+    uint64_t a = at > c->lo ? at : c->lo, b = at + n < c->hi ? at + n : c->hi;
     c->read_bytes += n;
+    if (a < b)
+        c->in_range += b - a;
     return c->in.read(c->in.ctx, at, buf, n);
 }
 static int cn_append(void *ctx, const void *buf, size_t n, uint64_t *off)
@@ -421,8 +425,8 @@ static uint64_t open_and_query(uint32_t flags, uint64_t *size)
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &copy), HXQ_OK);
     HXREQUIRE_EQ_INT(copy.append(copy.ctx, img, (size_t)*size, &off), 0);
+    memset(&cn, 0, sizeof cn);
     cn.in = copy;
-    cn.read_bytes = 0;
     wrapped.read = cn_read;
     wrapped.append = cn_append;
     wrapped.size = cn_size;
@@ -452,6 +456,168 @@ HXTEST(a_saved_index_spares_the_documents)
                  (unsigned long long)plain, (unsigned long long)size_plain);
     HXCHECK(plain > size_plain); /* (the build reads every document) */
     HXCHECK(saved * 2 < plain);      /* the checkpoint, and two documents */
+}
+
+/* The open reads the checkpoint's section once: the store keeps the bytes
+ * it checked, and the documents layer parses those, reading none of them.
+ * With no memory to keep them, it reads them again, to the same collections
+ * and indexes. */
+static uint8_t once_img[1 << 18];
+static uint64_t once_size;
+
+static void once_wrap(counted *cn, hxq_storage *w)
+{
+    uint64_t off = 0;
+    hxq_storage copy;
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &copy), HXQ_OK);
+    HXREQUIRE_EQ_INT(copy.append(copy.ctx, once_img, (size_t)once_size, &off), 0);
+    cn->in = copy;
+    cn->read_bytes = cn->in_range = 0;
+    w->read = cn_read;
+    w->append = cn_append;
+    w->size = cn_size;
+    w->sync = cn_sync;
+    w->truncate = cn_truncate;
+    w->close = cn_close;
+    w->ctx = cn;
+}
+
+HXTEST(the_open_reads_the_section_once)
+{
+    hxq_storage ram, w;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    counted cn;
+    char want[1 << 12];
+    uint64_t so;
+    uint32_t sl;
+    uint64_t last = 1;
+    long k;
+    int twice = 0, i;
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &ram;
+    o.flags = HXQ_OPEN_SAVE_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "e", "s"), HXQ_OK);
+    for (i = 0; i < 400; i++) {
+        char id[16], j[48];
+        sprintf(id, "x%d", i);
+        sprintf(j, "{\"n\":%d,\"s\":\"%c\"}", i % 23, (char)('a' + i % 7));
+        HXREQUIRE_EQ_INT(put(d, i % 3 ? "c" : "e", id, j), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "e"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+    strcpy(want, view(d));
+    HXREQUIRE_EQ_INT(ram.size(ram.ctx, &once_size), 0);
+    HXREQUIRE(once_size <= sizeof once_img);
+    HXREQUIRE_EQ_INT(ram.read(ram.ctx, 0, once_img, (size_t)once_size), 0);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+
+    memset(&cn, 0, sizeof cn);
+    once_wrap(&cn, &w);
+    o.storage = &w;
+    o.flags = HXQ_OPEN_READONLY;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq__db_section(db, &so, &sl), 1);
+    HXREQUIRE(hxq__db_section_bytes(db) != NULL);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK(sl > 400 * 24); /* (the saved entries) */
+
+    /* a write first: the store lets the bytes go, and the docs open reads
+     * them again */
+    memset(&cn, 0, sizeof cn);
+    once_wrap(&cn, &w);
+    o.flags = 0;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE(hxq__db_section_bytes(db) != NULL);
+    HXREQUIRE_EQ_INT(hxq_put(db, "k", 1, "v", 1), HXQ_OK);
+    HXCHECK(hxq__db_section_bytes(db) == NULL);
+    cn.lo = so;
+    cn.hi = so + sl;
+    cn.in_range = 0;
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXCHECK_EQ_UINT(cn.in_range, sl);
+    HXCHECK_EQ_STR(view(d), want);
+    HXCHECK_EQ_INT(built_now(d), 2);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    o.flags = HXQ_OPEN_READONLY;
+
+    /* a plain compaction, the bytes still kept: they go with the old log */
+    {
+        counting c;
+        hxq_allocator a = counting_allocator(&c, -1);
+        memset(&cn, 0, sizeof cn);
+        once_wrap(&cn, &w);
+        o.flags = 0;
+        o.alloc = &a;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+        HXREQUIRE(hxq__db_section_bytes(db) != NULL);
+        {
+            hxq_storage dst;
+            HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &dst), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_compact_to(db, &dst), HXQ_OK);
+        }
+        HXCHECK(hxq__db_section_bytes(db) == NULL);
+        HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+        HXCHECK_EQ_UINT(c.live, 0);
+        HXCHECK_EQ_UINT(c.bytes, 0);
+        o.alloc = NULL;
+        o.flags = HXQ_OPEN_READONLY;
+    }
+
+    /* every allocation of the open and the docs open failing once: each
+     * docs open that succeeds reads none of the section, or all of it if
+     * keeping it failed, and gives the same collections and indexes */
+    for (k = 0;; k++) {
+        counting c;
+        hxq_allocator a = counting_allocator(&c, k);
+        hxq_status s;
+        c.fail_once = 1;
+        memset(&cn, 0, sizeof cn);
+        once_wrap(&cn, &w);
+        cn.lo = so;
+        cn.hi = so + sl;
+        o.alloc = &a;
+        s = hxq_open(NULL, &o, &db);
+        if (s == HXQ_OK) {
+            uint64_t by_open = cn.in_range;
+            HXCHECK(by_open >= sl); /* (its CRC) */
+            s = hxq_docs_open(db, &d);
+            if (s == HXQ_OK) {
+                HXCHECK(hxq__db_section_bytes(db) == NULL); /* used, and let go */
+                c.paused = 1;
+                HXCHECK_EQ_STR(view(d), want);
+                HXCHECK_EQ_INT(built_now(d), 2);
+                HXCHECK(cn.in_range == by_open || cn.in_range == by_open + sl);
+                twice += cn.in_range == by_open + sl;
+                last = cn.in_range - by_open;
+                c.paused = 0;
+                HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+            } else {
+                HXCHECK_EQ_INT(s, HXQ_E_NOMEM);
+            }
+            HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+        } else {
+            HXCHECK_EQ_INT(s, HXQ_E_NOMEM);
+            w.close(w.ctx); /* (still ours) */
+        }
+        HXCHECK_EQ_UINT(c.live, 0);
+        if (c.failures == 0) {
+            HXCHECK_EQ_UINT(last, 0); /* nothing failed: read once */
+            break;
+        }
+        HXREQUIRE(k < 100000);
+    }
+    hxtests_note("section %u bytes; %ld allocation points, %d opens read it twice", sl, k,
+                 twice);
+    HXCHECK_EQ_INT(twice, 1); /* only keeping it failed */
 }
 
 /* The section's second form, pinned (docs/FORMAT.md shows it): one

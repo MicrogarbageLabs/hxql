@@ -94,6 +94,8 @@ struct hxq_db
      * true of the store) */
     uint64_t sec_off;
     uint32_t sec_len;
+    uint8_t *sec_bytes; /* the section as the open read it, kept with the
+                           notes (NULL: not kept, read it at sec_off) */
     hxq__note *notes;
     size_t nnotes, notes_cap;
     int notes_on, notes_ok;
@@ -387,11 +389,21 @@ static hxq_status note(hxq_db *db, uint64_t rec, uint32_t klen)
     return HXQ_OK;
 }
 
+/* The section's bytes the open kept: a documents open reads them at
+ * sec_off instead. */
+static void sec_bytes_drop(hxq_db *db)
+{
+    if (db->sec_bytes)
+        hxq__free(&db->mem, db->sec_bytes, db->sec_len);
+    db->sec_bytes = NULL;
+}
+
 static void notes_drop(hxq_db *db)
 {
     hxq__free(&db->mem, db->notes, db->notes_cap * sizeof *db->notes);
     db->notes = NULL;
     db->nnotes = db->notes_cap = 0;
+    sec_bytes_drop(db);
     db->notes_on = db->notes_ok = 0;
 }
 
@@ -412,17 +424,22 @@ typedef struct ckpt_info
     uint64_t count, live, last_txn;
     uint64_t sec_off; /* the section's offset in the log */
     uint32_t sec_len;
+    uint8_t *sec_bytes; /* asked for (keep): its bytes, or NULL if there is
+                           none or no memory for them */
 } ckpt_info;
 
 /*
  * Check the checkpoint record at off (its header decoded in *r) whole: its
  * magic, its own offset, its lengths, its CRC; and with `into`, load its
- * entries into that (empty) index as they are read. HXQ_E_CORRUPT for any
- * fault: the record is damaged.
+ * entries into that (empty) index as they are read. With `keep`, keep the
+ * section's bytes as they are read (info->sec_bytes), if there is memory
+ * for them: the documents layer then does not read them again. HXQ_E_CORRUPT
+ * for any fault: the record is damaged.
  */
 static hxq_status ckpt_read(hxq_db *db, uint64_t off, const hxq_record *r,
-                            hxq_index *into, ckpt_info *info)
+                            hxq_index *into, int keep, ckpt_info *info)
 {
+    uint8_t *sec = NULL;
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE], fixed[HXQ_CKPT_FIXED];
     uint64_t at = off + HXQ_RECORD_HEADER_SIZE, count, left;
     uint32_t crc, seclen;
@@ -467,14 +484,20 @@ static hxq_status ckpt_read(hxq_db *db, uint64_t off, const hxq_record *r,
         at += n;
         left -= n;
     }
-    s = crc_span(db, at, seclen, NULL, &crc);
-    if (s != HXQ_OK)
+    if (keep && seclen)
+        sec = (uint8_t *)hxq__alloc(&db->mem, seclen); /* none: read it again */
+    s = crc_span(db, at, seclen, sec, &crc);
+    if (s == HXQ_OK && crc != r->crc)
+        s = HXQ_E_CORRUPT;
+    if (s == HXQ_OK && into && hxq__index_live_bytes(into) != hxq__get_u64(fixed + 24))
+        s = HXQ_E_CORRUPT;
+    if (s != HXQ_OK || !info) {
+        if (sec)
+            hxq__free(&db->mem, sec, seclen);
         return s;
-    if (crc != r->crc)
-        return HXQ_E_CORRUPT;
-    if (into && hxq__index_live_bytes(into) != hxq__get_u64(fixed + 24))
-        return HXQ_E_CORRUPT;
-    if (info) {
+    }
+    {
+        info->sec_bytes = sec;
         info->sec_off = at;
         info->sec_len = seclen;
         info->count = count;
@@ -603,7 +626,7 @@ static hxq_status ckpt_open(hxq_db *db, uint64_t c, uint64_t mend, uint64_t *fro
         s = hxq__record_decode(hdr, db->major, db->opt.max_key_len,
                                db->opt.max_value_len, mend - c, &r);
     if (s == HXQ_OK)
-        s = ckpt_read(db, c, &r, db->ix, &info);
+        s = ckpt_read(db, c, &r, db->ix, 1, &info);
     if (s != HXQ_OK)
         return s;
     db->ckpt = c;
@@ -611,9 +634,10 @@ static hxq_status ckpt_open(hxq_db *db, uint64_t c, uint64_t mend, uint64_t *fro
     db->ckpt_end = c + db->ckpt_size + msize(db);
     db->last_txn = info.last_txn;
     db->dirty = 0;
+    notes_start(db); /* what follows it, for the documents layer */
     db->sec_off = info.sec_off;
     db->sec_len = info.sec_len;
-    notes_start(db); /* what follows it, for the documents layer */
+    db->sec_bytes = info.sec_bytes; /* kept with the notes */
     *from = c + db->ckpt_size;
     return HXQ_OK;
 }
@@ -664,7 +688,7 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
         return HXQ_OK;
     }
     if (r.op == HXQ_OP_CHECKPOINT) { /* checked whole; the scan needs no more */
-        s = ckpt_read(db, off, &r, NULL, NULL);
+        s = ckpt_read(db, off, &r, NULL, 0, NULL);
         if (s != HXQ_OK)
             return s;
         *next = kat + r.vlen;
@@ -1045,6 +1069,8 @@ static void db_free(hxq_db *db)
     hxq__free(&mem, db->scratch, SCRATCH);
     hxq__free(&mem, db->undo, db->undo_cap * sizeof *db->undo);
     hxq__free(&mem, db->notes, db->notes_cap * sizeof *db->notes);
+    if (db->sec_bytes)
+        hxq__free(&mem, db->sec_bytes, db->sec_len);
     hxq__free(&mem, db, sizeof *db);
 }
 
@@ -1717,6 +1743,7 @@ hxq_status hxq__put_raw_exp(hxq_db *db, const void *key, uint32_t klen, const vo
     }
     if (db->notes)
         notes_drop(db); /* the store moves on without them */
+    sec_bytes_drop(db); /* kept for a documents open: read again if one comes */
     if (vlen && !val)
         return HXQ_E_INVALID;
     if (vlen > db->opt.max_value_len)
@@ -1778,6 +1805,7 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
         return s;
     if (db->notes)
         notes_drop(db);
+    sec_bytes_drop(db);
     if (db->readonly)
         return HXQ_E_READONLY;
     if (db->iters)
@@ -2121,11 +2149,15 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
          it (the old ones are the old file's, and go with n) */
         hxq__note *notes = db->notes;
         size_t nn = db->nnotes, cap = db->notes_cap;
+        uint8_t *sb = db->sec_bytes;
+        uint32_t sl = db->sec_len;
         db->notes = n->notes, db->nnotes = n->nnotes, db->notes_cap = n->notes_cap;
         n->notes = notes, n->nnotes = nn, n->notes_cap = cap;
         db->notes_ok = n->notes_ok && n->sec_len != 0;
         db->sec_off = n->sec_off;
         db->sec_len = n->sec_len;
+        db->sec_bytes = n->sec_bytes;
+        n->sec_bytes = sb, n->sec_len = sl; /* freed with n */
     }
     db->ix->read_ctx = db; /* the index's callbacks and allocator are its handle's */
     db->ix->mem = &db->mem;
@@ -4148,6 +4180,11 @@ int hxq__db_section(const hxq_db *db, uint64_t *off, uint32_t *len)
     *off = db->sec_off;
     *len = db->sec_len;
     return db->sec_len != 0;
+}
+
+const uint8_t *hxq__db_section_bytes(const hxq_db *db)
+{
+    return db->sec_len ? db->sec_bytes : NULL;
 }
 
 hxq_status hxq__db_read_bytes(hxq_db *db, uint64_t off, void *buf, size_t n)

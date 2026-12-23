@@ -66,7 +66,8 @@ its milestones in order, one commit each.
   under ThreadSanitizer, POSIX only, outside `make test`. `tests/docshared.c`
   does the same for documents: a reader's collections and queries are the
   writer's at its last sync, and after the writer compacted, the indexes
-  its checkpoint saved are loaded, entry for entry the writer's.
+  its checkpoint saved are loaded, entry for entry the writer's (right
+  after a compaction, every index it kept).
 - `tests/ckpt.c` covers checkpoints (format 4): an open from the last one
   must give exactly what `HXQ_OPEN_CHECK_ALL` (reading every record) gives.
   `tests/docckpt.c` does the same for documents: a docs open from a
@@ -75,7 +76,9 @@ its milestones in order, one commit each.
   7.0) the indexes loaded must be, entry for entry, those a build from the
   documents gives, and so must those a compaction keeps (mapped into its
   copy, whole or in steps, with writes between) and its copy's
-  checkpoint saves.
+  checkpoint saves. A docs open parses the section the store's open read
+  and kept, reading none of it again (unless that memory failed, or a
+  write let it go).
 - `tests/ordered.c` covers ordered iteration (ranges, prefixes, seeks)
   against a sorted model, through reopens, compactions, transactions,
   shared readers, reads that fail inside the tree, and every allocation

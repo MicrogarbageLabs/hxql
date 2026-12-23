@@ -41,9 +41,11 @@ typedef struct hxq_cursor hxq_cursor;
  * Attach a docs handle to an open database: it learns the collections, from
  * the checkpoint the database opened from and the keys written after it
  * (format 4; the checkpoint carries them while one docs handle is attached
- * to the writer), or else by reading every key once. While it is attached, hxq_close and hxq_compact
- * on the database are HXQ_E_BUSY (use hxq_docs_compact, and close the
- * docs handle first). Plain key-value use of other keys goes on as before.
+ * to the writer), or else by reading every key once. The checkpoint's part
+ * is the bytes hxq_open read and kept for it, until a first write (then it
+ * is read again). While it is attached, hxq_close and hxq_compact on the
+ * database are HXQ_E_BUSY (use hxq_docs_compact, and close the docs handle
+ * first). Plain key-value use of other keys goes on as before.
  */
 hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out);
 
@@ -112,8 +114,8 @@ hxq_status hxq_docs_rollback(hxq_docs *docs);
  * indexes follow each document and metadata record read, in time
  * proportional to what was written. If the writer compacted, they are
  * learned as at an open: from the new file's checkpoint and what follows
- * it, with the indexes it saved (7.0), the rest built again when next
- * wanted. If that cannot be done (memory), the collections are learned
+ * it, with the indexes it saved (7.0: the ones the writer's compaction
+ * kept, or a later checkpoint's), the rest built again when next wanted. If that cannot be done (memory), the collections are learned
  * again from the whole store. Use it,
  * not hxq_refresh, while a docs handle is attached (hxq_refresh is
  * HXQ_E_BUSY then).
