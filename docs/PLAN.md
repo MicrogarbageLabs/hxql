@@ -1547,3 +1547,66 @@ Decided (2026-12-22): Phase 17 is **secondary indexes saved in checkpoints**. A 
     * the refresh's fallback when the section does not load: the section is under its checkpoint's CRC, so only a writer's bug could reach it.
 
 Not in this phase: mapping offsets through a compaction, saving indexes in a snapshot's copy, and saving the ordered index of keys (Phase 9's, which is built from the key index without reading values).
+
+## 24. Phase 18: indexes kept through compactions
+
+Decided (2026-12-22): Phase 18 is **saved indexes kept by compactions**. Since Phase 17, a checkpoint keeps the documents' built indexes, but a compaction throws them away: its copy moves every record, the indexes' offsets are the old log's, and its own checkpoint saves none (`null`). After every compaction the first query of each indexed collection reads and parses all of its documents again, and so does a shared reader's after its refresh. This phase maps the indexes through the compaction instead. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### No format step
+
+* The copy's checkpoint uses the section's second form (7.0) as any checkpoint does, with offsets in the copy. Nothing new is written, and older 7.0 readers read it.
+
+### Mapping
+
+* **When**: as the compaction finishes (`cp_finish`), the old log, its key index and the copy's key index all exist. For each built index, each entry (value key, old offset) is mapped to the new offset:
+  * read the key of the record at the old offset (its header and key only, never the document);
+  * find that key in the copy's index.
+  
+  This is the same in whole and stepped compactions: writes between steps keep the indexes up to date on the old log, and the copy catches up with them before it finishes.
+* **Order**: entries order by value key, then offset. Within one value key, new offsets may not keep the old order, so each mapped index is built anew (inserts into a fresh index), not rewritten in place.
+* **The copy's checkpoint saves the mapped entries** (the section function writes them when the store marks the section a copy's, where it writes `null` now). After the switch, the docs handle keeps the mapped indexes, built, instead of unbuilding them. `hxq_index_state` says built, not loaded.
+* **Nothing goes wrong for an index**:
+  * a key that is not in the copy, or a record that is not a document of its collection, leaves that index unbuilt and saved as `null` (a bug's trace, never a wrong index);
+  * running out of memory while mapping does the same for that index *(default)*. The compaction itself never fails for an index.
+  * A compaction that fails, or is aborted, frees the mapped indexes and leaves the old ones as they were.
+* **Every compaction**: `hxq_docs_compact`, `_compact_to` (the flash image's other bank), and the stepped `_begin`, `_begin_to` and `_step`; on a file, RAM and a custom storage.
+  * A copy that saves no indexes (before 7.0) maps nothing: its indexes are unbuilt as now *(default)*. A compaction that converts a database to 7.0 maps them, and its copy's checkpoint is the first to save them.
+* **Cost**: a key read (header and key) per entry, against reading and parsing every document of each indexed collection; memory for the mapped copy of each index until the switch.
+
+### Milestones (each a separate commit)
+
+45. **Mapping indexes through compactions**: the mapping, saved in the copy's checkpoint, kept by the docs handle; every compaction path. Tests:
+    * `tests/docckpt.c`: random runs as `saved_indexes_are_what_a_build_gives`, with compactions (whole and in steps of random budgets, writes and transactions between steps) where each index kept after a compaction, and each one loaded from the copy's checkpoint, is entry for entry the one a build from the documents gives;
+    * a compaction reads no document: the bytes it reads, counted, stay under the documents' size plus the keys;
+    * every allocation failing in a compaction with built indexes: the compaction succeeds or fails as before, and each index is either kept right or unbuilt;
+    * a damaged mapping (a key the copy lacks, planted in a test) leaves that index unbuilt;
+    * `tests/compact.c` and `tests/crash.c`: power cuts in the middle of a compaction with saved indexes, after which the open's indexes must be the build's.
+
+    Done. The mapping is in `src/hxq_dindex.c` (`hxq__docs_ix_map`), and the store's part in `src/hxq_db.c` (`hxq__db_copy_offset`, `hxq__db_section_major`). Changes and findings:
+    * **No CRC per entry.** `hxq__db_record_key` checks a record's CRC, which reads its value, so the mapping uses a new call instead. It reads the header and key, then requires the old key index to name that very record as its key's live one. A stale entry, a DELETE or garbage fails that check, and its index is not kept.
+    * **Each index on its own.** Out of memory, or an entry that does not map, leaves only that index unbuilt, and saved as `null` (the plan had memory stop every index after it; no test could tell the two apart, and this is simpler).
+    * **The section knows the copy's format** (`hxq__db_section_major`), so a compaction that converts a database to 7.0 saves its mapped indexes in its very first checkpoint. Before, a converted copy's section had the older form.
+    * **Mapped indexes live only inside the call that finishes the compaction.** The docs layer keeps them if that call switched to the copy, and frees them otherwise, so nothing mapped outlives a failed, unfinished or aborted step.
+    * **Cost, measured**: 2,000 documents, one index. A compaction read 194 KB without keeping the index and 282 KB keeping it: 44 bytes an entry (the header, the key, and the key again when the key index confirms a match), where the documents are 119 KB.
+    * `tests/compact.c` was not changed: its model is of keys. The compaction paths are covered by `tests/docckpt.c` (a file, whole and in steps), the bytes test (a custom storage, `hxq_docs_compact_to`), the allocation sweep (RAM) and `tests/crash.c` (a custom storage, in steps).
+
+    Tests:
+    * `tests/docckpt.c` (now 21):
+      * six random runs with 137 compactions, 61 of them in several steps with writes between. Every index built before a compaction is kept on 7.0 and none on 4.1. Each kept index (166) and each loaded again from the copy's checkpoint is checked against a build.
+      * the bytes read;
+      * every allocation failing in a compaction with six built indexes: it fails with all six as they were, or succeeds with each kept right or unbuilt (18 runs kept some);
+      * indexes that do not map (two holding each other's entries, one with a stale offset) are neither kept nor saved, and the right one is both;
+      * a conversion by compaction keeps and saves the index.
+    * `tests/crash.c`: the writer's index after each stepped compaction is checked against a build (82). After each power cut, a loaded index is checked too (584, 76 of them on a compaction's copy).
+    * `tests/tool.c`: `compact` now keeps the indexes it loaded.
+
+    Mutation checks: 11 of 13 planted bugs caught. Two survive, both equivalent:
+    * accepting a DELETE record at an entry's offset: the key index never names one as a key's live record;
+    * keeping a mapping after a step that did not finish: the step that finishes maps everything again first.
+46. **Kept indexes through the rest**:
+    * a shared reader's refresh after a compaction loads the indexes from the copy's checkpoint at once (`tests/docshared.c`: every compaction now gives the reader its indexes);
+    * the tool's `compact` keeps the indexes it loaded (`tests/tool.c`: `collections` after `compact` still says they are there);
+    * the open reads the section once: the store hands the docs layer the bytes it already read, not their offset *(default; left for later in Phase 17)*;
+    * README, FORMAT.md's note on the copy's checkpoint, AGENTS.md.
+
+Not in this phase: saving indexes in a snapshot's copy (it has no indexes of its own to map), and saving the ordered index of keys.

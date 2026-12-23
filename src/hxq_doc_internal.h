@@ -209,6 +209,8 @@ typedef struct hxq__cindex
     hxq_path *path;
     hxq__dix *ix;     /* NULL until built */
     int loaded;       /* ix came from a checkpoint's saved entries */
+    hxq__dix *mapped; /* ix at the offsets of a compaction's copy, while
+                         it finishes (NULL: none) */
 } hxq__cindex;
 
 typedef struct hxq__collection
@@ -274,6 +276,15 @@ void hxq__docs_ix_unbuild(hxq_docs *d);
 void hxq__docs_ix_unbuild_one(hxq_docs *d, hxq__cindex *x);
 /* Build c's declared indexes that are not built. */
 hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c);
+/* Through a compaction (milestone 45): while the store writes the copy's
+ * checkpoint, x->mapped is x->ix at the copy's offsets (replacing any
+ * there), or NULL if an entry does not map (HXQ_OK still) or memory ran
+ * out (HXQ_E_NOMEM). Mapped indexes exist only within the call that
+ * finishes a compaction: take: after the switch, each index becomes its
+ * mapped one (unbuilt if none); drop: the mapped ones go. */
+hxq_status hxq__docs_ix_map(hxq_docs *d, const hxq__collection *c, hxq__cindex *x);
+void hxq__docs_ix_take_mapped(hxq_docs *d);
+void hxq__docs_ix_drop_mapped(hxq_docs *d);
 /* c's i-th index (built) against one built from the documents now:
  * HXQ_E_CORRUPT if they differ. */
 hxq_status hxq__docs_ix_check(hxq_docs *d, hxq__collection *c, uint32_t i);

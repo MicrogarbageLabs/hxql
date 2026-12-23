@@ -51,7 +51,15 @@ hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out);
  * is open. NULL is HXQ_OK. */
 hxq_status hxq_docs_close(hxq_docs *docs);
 
-/* hxq_compact for a database with a docs handle attached. */
+/*
+ * hxq_compact for a database with a docs handle attached. Records move,
+ * so the built indexes go with them: on a database that saves indexes
+ * (format 7.0, HXQ_OPEN_SAVE_INDEXES) each is mapped into the copy, by
+ * reading each entry's record header and key (not its document), kept
+ * built and saved in the copy's checkpoint. An index that cannot be
+ * mapped (memory) is built again when next wanted, as every index is on
+ * an older database. A compaction never fails for an index.
+ */
 hxq_status hxq_docs_compact(hxq_docs *docs);
 /* hxq_compact_to for a database with a docs handle attached (its storage
  * a custom one: flash, say). */
@@ -60,9 +68,8 @@ hxq_status hxq_docs_compact_to(hxq_docs *docs, const hxq_storage *dst);
 /*
  * hxq_compact_begin, _begin_to, _step and _abort (hxql.h) for a database
  * with a docs handle attached: document writes go on between steps, and
- * the step that switches to the copy drops the built indexes (records
- * moved; they are built again when next wanted), as hxq_docs_compact
- * does. A step is HXQ_E_BUSY while a cursor or a documents transaction is
+ * the step that switches to the copy keeps or drops the built indexes as
+ * hxq_docs_compact does. A step is HXQ_E_BUSY while a cursor or a documents transaction is
  * open. hxql.h's automatic steps do not run while a docs handle is
  * attached: call hxq_docs_compact_step after writes instead.
  */
@@ -151,8 +158,8 @@ hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
  * document goes). An index lives in memory: it is built from the
  * documents when a query first wants it (or loaded at open from a
  * checkpoint that saved it, with HXQ_OPEN_SAVE_INDEXES: hxq_index_state),
- * kept up to date by every write after that, and built again after
- * hxq_docs_compact. Queries use an index on their own (docs/QUERY.md);
+ * kept up to date by every write after that, and through
+ * hxq_docs_compact (7.0; else built again when next wanted). Queries use an index on their own (docs/QUERY.md);
  * results never depend on it. Already declared: HXQ_OK. HXQ_E_INVALID
  * for a bad name or path, HXQ_E_TOO_LARGE past 32 indexes in a
  * collection. The collection is made if it does not exist.

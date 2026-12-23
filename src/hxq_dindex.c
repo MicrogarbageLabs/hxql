@@ -255,6 +255,7 @@ void hxq__docs_ix_free(hxq_docs *d, hxq__collection *c)
     for (i = 0; i < c->nix; i++) {
         hxq__cindex *x = &c->ix[i];
         dix_free(d->mem, x->ix);
+        dix_free(d->mem, x->mapped);
         hxq__path_free(d->mem, x->path);
         hxq__free(d->mem, x->text, x->tlen + 1);
     }
@@ -570,6 +571,69 @@ hxq_status hxq__docs_ix_check(hxq_docs *d, hxq__collection *c, uint32_t i)
     }
     dix_free(d->mem, fresh[i]);
     return s;
+}
+
+/* ---- through compactions ------------------------------------------------------------ */
+
+hxq_status hxq__docs_ix_map(hxq_docs *d, const hxq__collection *c, hxq__cindex *x)
+{
+    static const uint8_t first[HXQ_IKEY] = { 0 };
+    hxq__dix *m;
+    hxq__ixpos p;
+    uint8_t k[HXQ_IKEY];
+    uint64_t off, noff;
+    uint32_t kl;
+    hxq_status s = HXQ_OK;
+    dix_free(d->mem, x->mapped);
+    x->mapped = NULL;
+    if (!x->ix)
+        return HXQ_OK;
+    m = dix_new(d->mem);
+    if (!m)
+        return HXQ_E_NOMEM;
+    /* each entry's record, by its key, where the copy has it; the order
+     * within one value key may change, so into a new index */
+    p = hxq__dix_lower(x->ix, first);
+    while (s == HXQ_OK && hxq__dix_at(x->ix, p, k, &off)) {
+        s = hxq__db_copy_offset(d->db, off, d->key, &kl, &noff);
+        if (s == HXQ_OK && !hxq__docs_in_coll(d->key, kl, c->name, c->len))
+            s = HXQ_E_CORRUPT;
+        if (s == HXQ_OK)
+            s = dix_reserve(d->mem, m);
+        if (s == HXQ_OK)
+            dix_insert(m, k, noff);
+        hxq__dix_next(x->ix, &p);
+    }
+    if (s != HXQ_OK) {
+        dix_free(d->mem, m);
+        return s == HXQ_E_NOMEM ? s : HXQ_OK; /* not mapped: built when wanted */
+    }
+    x->mapped = m;
+    return HXQ_OK;
+}
+
+void hxq__docs_ix_take_mapped(hxq_docs *d)
+{
+    uint32_t i, j;
+    for (i = 0; i < d->n; i++)
+        for (j = 0; j < d->c[i].nix; j++) {
+            hxq__cindex *x = &d->c[i].ix[j];
+            hxq__dix *m = x->mapped;
+            x->mapped = NULL;
+            hxq__docs_ix_unbuild_one(d, x);
+            x->ix = m;
+        }
+}
+
+void hxq__docs_ix_drop_mapped(hxq_docs *d)
+{
+    uint32_t i, j;
+    for (i = 0; i < d->n; i++)
+        for (j = 0; j < d->c[i].nix; j++) {
+            hxq__cindex *x = &d->c[i].ix[j];
+            dix_free(d->mem, x->mapped);
+            x->mapped = NULL;
+        }
 }
 
 /* ---- saved in checkpoints (7.0) ---------------------------------------------------- */

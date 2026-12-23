@@ -73,7 +73,9 @@ its milestones in order, one commit each.
   checkpoint's collections, and a refresh that follows the notes, must
   give what learning everything again gives. With saved indexes (format
   7.0) the indexes loaded must be, entry for entry, those a build from the
-  documents gives.
+  documents gives, and so must those a compaction keeps (mapped into its
+  copy, whole or in steps, with writes between) and its copy's
+  checkpoint saves.
 - `tests/ordered.c` covers ordered iteration (ranges, prefixes, seeks)
   against a sorted model, through reopens, compactions, transactions,
   shared readers, reads that fail inside the tree, and every allocation

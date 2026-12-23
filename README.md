@@ -148,7 +148,8 @@ one.
   7.0) a checkpoint saves the documents' built indexes, and a docs open
   from it loads them without reading the documents: the first query is
   as fast as the rest. So does a shared reader's refresh after the writer
-  compacted. `hxq_index_state` says which were loaded, `hxq_index_build`
+  compacted. A compaction keeps them too: it maps each entry to its
+  record's new place, reading keys, not documents. `hxq_index_state` says which were loaded, `hxq_index_build`
   builds them before a checkpoint, and `hxq_index_check` compares one with
   a build from the documents.
 * **Namespaces keep keys apart.** `hxq_ns_open(db, "sessions", &ns)` gives

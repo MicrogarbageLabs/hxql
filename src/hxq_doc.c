@@ -275,6 +275,7 @@ static hxq_status coll_copy(hxq_docs *d, const collection *c, collection *o)
         x->tlen = c->ix[i].tlen;
         x->ix = NULL;
         x->loaded = 0;
+        x->mapped = NULL;
         x->path = NULL;
         x->text = (char *)hxq__alloc(d->mem, x->tlen + 1);
         if (!x->text)
@@ -418,6 +419,8 @@ hxq_status hxq_docs_rollback(hxq_docs *docs)
  */
 /* The section: the collections cs[0..n), each with its built indexes'
  * entries when `save` (7.0: a sixth element). */
+/* save: 0, the indexes' declarations only (before 7.0); 1, their entries
+ * too; 2, the entries mapped into a compaction's copy. */
 static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n, int save,
                                  const uint8_t **bytes, size_t *len)
 {
@@ -441,12 +444,13 @@ static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n, 
         if (save) { /* each index's entries, or null: not built */
             hxq__cbor_put_head(b, 4, c->nix);
             for (j = 0; j < c->nix; j++) {
-                if (!c->ix[j].ix) {
+                const hxq__dix *x = save == 2 ? c->ix[j].mapped : c->ix[j].ix;
+                if (!x) {
                     hxq__buf_byte(b, 0xF6);
                     continue;
                 }
-                hxq__cbor_put_head(b, 2, (uint64_t)hxq__dix_count(c->ix[j].ix) * (HXQ_IKEY + 8));
-                hxq__docs_ix_save(c->ix[j].ix, b);
+                hxq__cbor_put_head(b, 2, (uint64_t)hxq__dix_count(x) * (HXQ_IKEY + 8));
+                hxq__docs_ix_save(x, b);
             }
         }
     }
@@ -462,14 +466,19 @@ static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n, 
 static hxq_status section_make(void *ctx, const uint8_t **bytes, size_t *len)
 {
     hxq_docs *d = (hxq_docs *)ctx;
+    int copy = hxq__db_section_is_copy(d->db);
     if (d->stale)
         return HXQ_E_INVALID; /* not the store's: no section */
-    /* 7.0: the built indexes too, but not into a compaction's copy, whose
-     * records are elsewhere */
-    return section_encode(d, d->c, d->n,
-                          hxq__db_major(d->db) >= HXQ_FORMAT_SAVED_IX &&
-                              !hxq__db_section_is_copy(d->db),
-                          bytes, len);
+    if (hxq__db_section_major(d->db) < HXQ_FORMAT_SAVED_IX)
+        return section_encode(d, d->c, d->n, 0, bytes, len);
+    if (copy) { /* 7.0, a compaction's copy: the built indexes at its offsets
+                   (one that does not map, for memory too, is saved as none) */
+        uint32_t i, j;
+        for (i = 0; i < d->n; i++)
+            for (j = 0; j < d->c[i].nix; j++)
+                hxq__docs_ix_map(d, &d->c[i], &d->c[i].ix[j]);
+    }
+    return section_encode(d, d->c, d->n, copy ? 2 : 1, bytes, len);
 }
 
 /* A document snapshot's copy: its collections as they were. */
@@ -916,6 +925,17 @@ hxq_status hxq_docs_close(hxq_docs *docs)
     return HXQ_OK;
 }
 
+/* After a compaction's call: if it finished (records moved), each index
+ * is the one mapped into the copy as its checkpoint was written, or is
+ * built again when next wanted; else nothing mapped is kept. */
+static void compacted(hxq_docs *docs, hxq_status s, int done)
+{
+    if (s == HXQ_OK && done)
+        hxq__docs_ix_take_mapped(docs);
+    else
+        hxq__docs_ix_drop_mapped(docs);
+}
+
 hxq_status hxq_docs_compact_to(hxq_docs *docs, const hxq_storage *dst)
 {
     hxq_status s;
@@ -924,8 +944,7 @@ hxq_status hxq_docs_compact_to(hxq_docs *docs, const hxq_storage *dst)
     if (docs->cursors)
         return HXQ_E_BUSY;
     s = hxq__compact_to_raw(docs->db, dst);
-    if (s == HXQ_OK) /* records moved: indexes are built again when needed */
-        hxq__docs_ix_unbuild(docs);
+    compacted(docs, s, 1);
     return s;
 }
 
@@ -937,8 +956,7 @@ hxq_status hxq_docs_compact(hxq_docs *docs)
         return HXQ_E_BUSY;
     {
         hxq_status s = hxq__compact_raw(docs->db);
-        if (s == HXQ_OK) /* records moved: indexes are built again when needed */
-            hxq__docs_ix_unbuild(docs);
+        compacted(docs, s, 1);
         return s;
     }
 }
@@ -975,8 +993,7 @@ hxq_status hxq_docs_compact_step(hxq_docs *docs, uint64_t budget, int *done)
     if (s != HXQ_OK)
         return s;
     s = hxq__compact_step_raw(docs->db, budget, &d);
-    if (s == HXQ_OK && d) /* records moved: indexes are built again when needed */
-        hxq__docs_ix_unbuild(docs);
+    compacted(docs, s, d);
     if (done)
         *done = d;
     return s;
@@ -984,7 +1001,9 @@ hxq_status hxq_docs_compact_step(hxq_docs *docs, uint64_t budget, int *done)
 
 hxq_status hxq_docs_compact_abort(hxq_docs *docs)
 {
-    return docs ? hxq__compact_abort_raw(docs->db) : HXQ_E_INVALID;
+    if (!docs)
+        return HXQ_E_INVALID;
+    return hxq__compact_abort_raw(docs->db); /* (nothing mapped: see compacted) */
 }
 
 /* ---- collections ------------------------------------------------------------------- */
@@ -1272,6 +1291,7 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path)
     x->path = p;
     x->ix = NULL; /* built when a query first wants it */
     x->loaded = 0;
+    x->mapped = NULL;
     c->has_meta = 1;
     return HXQ_OK;
 

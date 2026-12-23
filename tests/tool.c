@@ -1566,13 +1566,15 @@ HXTEST(saved_indexes)
     HXCHECK_EQ_INT(run(NULL, DB("si.db"), "find", "p", "a > 1 order by a", NULL), 0);
     HXCHECK_EQ_STR(out_buf, "{\"id\": 4, \"doc\": {\"a\":2}}\n"
                             "{\"id\": 1, \"doc\": {\"a\":3,\"b\":\"x\"}}\n");
-    /* a compaction's checkpoint saves none; the next one does again */
+    /* a compaction keeps the indexes it loaded: its copy's checkpoint
+     * saves them, mapped (milestone 45) */
     HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "compact", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("si.db"), "collections", NULL), 0);
-    HXCHECK(strstr(out_buf, "from the checkpoint") == NULL);
-    HXCHECK_EQ_INT(run(NULL, DB("si.db"), "check", NULL), 0);
-    HXCHECK(strstr(out_buf, "\nok: 0 indexes from the checkpoint") != NULL);
-    HXREQUIRE_EQ_INT(run(NULL, DB("si.db"), "checkpoint", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 4\n"
+                            "  index a (from the checkpoint, 4 entries)\n"
+                            "  index b (from the checkpoint, 4 entries)\n"
+                            "q 0\n"
+                            "  index c (from the checkpoint, 0 entries)\n");
     HXCHECK_EQ_INT(run(NULL, DB("si.db"), "check", NULL), 0);
     HXCHECK(strstr(out_buf, "\nok: 3 indexes from the checkpoint") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--shared", DB("si.db"), "collections", NULL), 0);

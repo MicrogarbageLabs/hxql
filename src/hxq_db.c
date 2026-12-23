@@ -4263,6 +4263,40 @@ int hxq__db_section_is_copy(const hxq_db *db)
     return db->section_copy;
 }
 
+uint16_t hxq__db_section_major(const hxq_db *db)
+{
+    return db->section_copy ? db->cp.major : db->major;
+}
+
+hxq_status hxq__db_copy_offset(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
+                               uint64_t *noff)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    uint64_t live;
+    hxq_status s;
+    if (!db->section_copy)
+        return HXQ_E_INVALID;
+    if (off < HXQ_HEADER_SIZE || off >= db->end)
+        return HXQ_E_CORRUPT;
+    s = read_header(db, off, hdr, &r); /* (its key and value bounded by the log) */
+    if (s == HXQ_OK && r.op != HXQ_OP_PUT)
+        s = HXQ_E_CORRUPT;
+    if (s == HXQ_OK)
+        s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, key, r.klen);
+    if (s != HXQ_OK)
+        return s;
+    *klen = r.klen;
+    /* no CRC (that would read the value): the key index must say this is
+     * the key's live record, which the copy then has */
+    s = hxq__index_find(db->ix, key, r.klen, &live);
+    if (s == HXQ_OK && live != off)
+        s = HXQ_E_CORRUPT;
+    if (s == HXQ_OK)
+        s = hxq__index_find(db->cp.nix, key, r.klen, noff);
+    return s == HXQ_NOT_FOUND ? HXQ_E_CORRUPT : s;
+}
+
 uint16_t hxq__db_major(const hxq_db *db)
 {
     return db->major;

@@ -598,6 +598,7 @@ static doc_write dw[DOC_MAXW];
 static char dallowed[DOC_MAXW + 1]; /* prefixes that end outside a transaction */
 static int dtxn_commits, dtxn_rollbacks, dtxn_open, doc_checkpoints, doc_from_ckpt;
 static int doc_compactions, doc_compaction_cut; /* in steps; cut in the middle */
+static int doc_kept, doc_loaded, doc_loaded_compacted; /* indexes (milestone 45) */
 static const char *const dcoll[2] = { "c", "cc" };
 
 /* The state after the first n writes: json[coll][id], "" if absent. */
@@ -727,7 +728,7 @@ static void doc_trial(uint32_t seed)
     hxq_db *db = NULL;
     hxq_docs *d = NULL;
     int nw = 0, synced = 0, steps, i, j, found = -1;
-    int in_txn = 0, txn_from = 0;
+    int in_txn = 0, txn_from = 0, compacted = 0;
     uint64_t next[2] = { 1, 1 }, next_saved[2] = { 1, 1 };
     medium *cur = &live_m, *inc = NULL; /* inc: a compaction in steps' copy */
 
@@ -789,17 +790,31 @@ static void doc_trial(uint32_t seed)
         }
         if (inc && t >= 6) { /* a step of the documents' compaction */
             int done = 0;
-            hxq_status cs = hxq_docs_compact_step(d, 1 + rnd() % 400, &done);
+            uint32_t before = 0;
+            hxq_status cs;
+            HXREQUIRE_EQ_INT(hxq_index_state(d, "c", 0, &before, NULL), HXQ_OK);
+            cs = hxq_docs_compact_step(d, 1 + rnd() % 400, &done);
             if (in_txn) {
                 HXREQUIRE_EQ_INT(cs, HXQ_E_BUSY);
                 continue;
             }
             HXREQUIRE_EQ_INT(cs, HXQ_OK);
             if (done) {
+                uint32_t flags = 0;
                 cur = inc;
                 inc = NULL;
                 synced = nw; /* the copy is synced, with every write so far */
                 doc_compactions++;
+                compacted = 1;
+                /* a built index is kept (7.0), mapped into the copy */
+                HXREQUIRE_EQ_INT(hxq_index_state(d, "c", 0, &flags, NULL), HXQ_OK);
+                if (seed % 2 && before) {
+                    HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
+                    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+                    doc_kept++;
+                } else {
+                    HXCHECK_EQ_UINT(flags, 0);
+                }
             }
             continue;
         }
@@ -888,6 +903,13 @@ static void doc_trial(uint32_t seed)
         const char *p = NULL;
         HXCHECK_EQ_INT(hxq_index_at(d, "c", 0, &p), HXQ_OK);
         HXCHECK(p && strcmp(p, "n") == 0);
+        uint32_t flags = 0;
+        HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, NULL), HXQ_OK);
+        if (flags & HXQ_INDEX_LOADED) { /* from the checkpoint: as built */
+            HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+            doc_loaded++;
+            doc_loaded_compacted += compacted;
+        }
         if (!index_order_matches(d, model))
             hxtests_note("seed %u: the index order is wrong", seed);
         HXCHECK(index_order_matches(d, model));
@@ -908,6 +930,10 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
     hxtests_note("%d documents' compactions in steps, %d cut in the middle",
                  doc_compactions, doc_compaction_cut);
     HXCHECK(doc_compactions > 50 && doc_compaction_cut > 50);
+    hxtests_note("indexes: %d kept by compactions; %d loaded after a cut, %d of them on a "
+                 "compaction's copy",
+                 doc_kept, doc_loaded, doc_loaded_compacted);
+    HXCHECK(doc_kept > 20 && doc_loaded > 50 && doc_loaded_compacted > 10);
     free(alt_m.data);
     hxtests_note("document transactions: %d committed, %d rolled back, %d open at the crash",
                  dtxn_commits, dtxn_rollbacks, dtxn_open);

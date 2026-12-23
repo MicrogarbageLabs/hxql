@@ -508,6 +508,16 @@ uint16_t hxq__db_major(const hxq_db *db);
 /* Is the store's section being written into a compaction's copy (whose
  * record offsets are not this log's)? */
 int hxq__db_section_is_copy(const hxq_db *db);
+/* The format of the log the section is written into: the copy's while
+ * hxq__db_section_is_copy, else this log's. */
+uint16_t hxq__db_section_major(const hxq_db *db);
+/* While hxq__db_section_is_copy: the PUT record at this log's offset off,
+ * its key into key (max_key bytes) and *klen, and where the copy has it,
+ * *noff. Reads the record's header and key only; HXQ_E_CORRUPT unless it
+ * is its key's live record (the key index says so) and the copy has the
+ * key. HXQ_E_INVALID at any other time. */
+hxq_status hxq__db_copy_offset(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
+                               uint64_t *noff);
 
 /* A PUT record's value: its length as put (a compressed one's stored
  * prefix), and the value itself into buf (that many bytes), its record's

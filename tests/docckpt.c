@@ -508,13 +508,14 @@ HXTEST(saved_section_golden)
  * (its copy's offsets are not the log's). */
 HXTEST(a_compaction_converts)
 {
-    const char *p = test_path("docckpt10.db");
+    char p[1024];
     hxq_db *db = NULL;
     hxq_docs *d = NULL;
     hxq_stats st;
     char out[256];
     size_t at = 0;
     int i;
+    strcpy(p, test_path("docckpt10.db"));
     HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, 0, NULL, &db, &d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
     for (i = 0; i < 20; i++) {
@@ -534,13 +535,35 @@ HXTEST(a_compaction_converts)
     HXCHECK_EQ_INT(built_now(d), 0); /* 4.1: not saved */
     close_both(db, d);
     HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SAVE_INDEXES, 0, NULL, &db, &d), HXQ_OK);
-    HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK); /* (nothing built: none kept) */
     HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
     HXCHECK_EQ_UINT(st.format_major, 7);
     close_both(db, d);
     HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_READONLY, 0, NULL, &db, &d), HXQ_OK);
     HXCHECK_EQ_INT(built_now(d), 0); /* the compaction's checkpoint: none saved */
     close_both(db, d);
+    { /* one converted with the index built: kept, and saved by the copy */
+        const char *q = test_path("docckpt10b.db");
+        HXREQUIRE_EQ_INT(open_both(q, HXQ_OPEN_CREATE, 0, NULL, &db, &d), HXQ_OK);
+        for (i = 0; i < 20; i++) {
+            char id[16], j[32];
+            sprintf(id, "d%02d", i);
+            sprintf(j, "{\"n\":%d}", i);
+            HXREQUIRE_EQ_INT(put(d, "c", id, j), HXQ_OK);
+        }
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+        close_both(db, d);
+        HXREQUIRE_EQ_INT(open_both(q, HXQ_OPEN_SAVE_INDEXES, 0, NULL, &db, &d), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+        HXCHECK_EQ_INT(built_now(d), 1);
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+        close_both(db, d);
+        HXREQUIRE_EQ_INT(open_both(q, HXQ_OPEN_READONLY, 0, NULL, &db, &d), HXQ_OK);
+        HXCHECK_EQ_INT(built_now(d), 1);
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+        close_both(db, d);
+    }
     HXREQUIRE_EQ_INT(open_both(p, 0, 0, NULL, &db, &d), HXQ_OK); /* (no flag: 7.0 saves) */
     at = 0;
     run(d, "c", "n = 3", out, &at, sizeof out);
@@ -667,7 +690,7 @@ HXTEST(saved_index_open_allocation_failures, .timeout_ms = 120000)
  * writes, unbuilt by a compaction; a check that finds a wrong index. */
 HXTEST(index_state_build_and_check)
 {
-    const char *p = test_path("docckpt10.db");
+    const char *p = test_path("docckpt11.db");
     hxq_db *db = NULL;
     hxq_docs *d = NULL;
     uint32_t flags = 99;
@@ -748,11 +771,19 @@ HXTEST(index_state_build_and_check)
         c->ix[0].ix = t;
         HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
     }
-    HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK); /* unbuilt */
+    /* a compaction keeps them, mapped: built, no longer loaded */
+    HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, &entries), HXQ_OK);
+    HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
+    HXCHECK_EQ_UINT(entries, 30);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    /* one unbuilt, loaded no more; built again, from the documents */
+    hxq__docs_ix_unbuild_one(d, &d->c[0].ix[0]);
+    d->c[0].ix[0].loaded = 1; /* (as if) */
     HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, &entries), HXQ_OK);
     HXCHECK_EQ_UINT(flags, 0);
     HXCHECK_EQ_UINT(entries, 0);
-    HXCHECK_EQ_INT(hxq_index_build(d, "c"), HXQ_OK); /* from the documents now */
+    HXCHECK_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
     HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, NULL), HXQ_OK);
     HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
     close_both(db, d);
@@ -878,6 +909,296 @@ HXTEST(index_build_and_check_allocation_failures)
                          once ? "once" : "from each", k);
             HXCHECK(k > 3 && nomems > 3);
         }
+}
+
+/* ---- indexes kept through compactions (milestone 45) ------------------------------ */
+
+/* Every built index of d checked against a build from the documents;
+ * returns how many are built. */
+static int checked_built(hxq_docs *d)
+{
+    const char *name;
+    uint64_t count;
+    uint32_t i, j, flags;
+    int n = 0;
+    for (i = 0; hxq_coll_at(d, i, &name, &count) == HXQ_OK; i++) {
+        char nm[300];
+        strcpy(nm, name);
+        for (j = 0; hxq_index_state(d, nm, j, &flags, NULL) == HXQ_OK; j++)
+            if (flags & HXQ_INDEX_BUILT) {
+                HXCHECK_EQ_INT(hxq_index_check(d, nm, j), HXQ_OK);
+                n++;
+            }
+    }
+    return n;
+}
+
+/* A write of documents only (for between a compaction's steps). */
+static void doc_write(hxq_docs *w)
+{
+    const char *c = colls[rnd() % 3];
+    char id[8], j[64];
+    sprintf(id, "i%u", rnd() % 12);
+    if (rnd() % 4) {
+        sprintf(j, "{\"n\":%u,\"s\":\"%c\"}", rnd() % 40, (char)('a' + rnd() % 3));
+        HXREQUIRE_EQ_INT(put(w, c, id, j), HXQ_OK);
+    } else {
+        hxq_status s = hxq_doc_delete(w, c, id, (uint32_t)strlen(id));
+        HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+    }
+}
+
+/* Random writers whose compactions (whole, and in steps of random budgets
+ * with writes between) keep every built index, mapped: each one the index
+ * a build from the documents gives, and the copy's checkpoint saves them,
+ * so that an open from it loads them all. Without saved indexes (before
+ * 7.0) a compaction keeps none. */
+HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
+{
+    const char *p = test_path("docckpt12.db");
+    char want[1 << 15];
+    uint32_t seed;
+    int compactions = 0, kept = 0, stepped = 0, loaded = 0;
+    for (seed = 1; seed <= 6; seed++) {
+        hxq_db *db = NULL;
+        hxq_docs *w = NULL;
+        int i, in_txn = 0, syncs = 0, save = seed % 3 != 0;
+        remove(p);
+        rng = seed * 3266489917u;
+        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | (save ? HXQ_OPEN_SAVE_INDEXES : 0), 0,
+                                   NULL, &db, &w),
+                         HXQ_OK);
+        for (i = 0; i < 900; i++) {
+            int built, done = 0, n = 0;
+            step(db, w, &in_txn, &syncs);
+            if (i % 25 != 24 || in_txn)
+                continue;
+            view(w); /* builds the indexes the queries use */
+            built = built_now(w);
+            if (rnd() % 2) {
+                HXREQUIRE_EQ_INT(hxq_docs_compact(w), HXQ_OK);
+            } else {
+                HXREQUIRE_EQ_INT(hxq_docs_compact_begin(w), HXQ_OK);
+                while (!done) {
+                    uint32_t k = rnd() % 4;
+                    while (k--)
+                        doc_write(w);
+                    HXREQUIRE_EQ_INT(hxq_docs_compact_step(w, 1 + rnd() % 3000, &done), HXQ_OK);
+                    n++;
+                }
+                stepped += n > 1;
+            }
+            compactions++;
+            HXCHECK_EQ_INT(built_now(w), save ? built : 0);
+            kept += checked_built(w);
+            /* the copy's checkpoint has them: an open from it loads them */
+            strcpy(want, view(w));
+            close_both(db, w);
+            {
+                hxq_db *fdb = NULL;
+                hxq_docs *fd = NULL;
+                HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_READONLY, 0, NULL, &fdb, &fd), HXQ_OK);
+                HXCHECK_EQ_INT(built_now(fd), save ? built : 0);
+                loaded += checked_built(fd);
+                HXCHECK_EQ_STR(view(fd), want);
+                close_both(fdb, fd);
+            }
+            HXREQUIRE_EQ_INT(open_both(p, 0, 0, NULL, &db, &w), HXQ_OK);
+        }
+        if (in_txn)
+            HXREQUIRE_EQ_INT(hxq_docs_rollback(w), HXQ_OK);
+        close_both(db, w);
+    }
+    hxtests_note("%d compactions (%d in several steps): %d indexes kept, %d loaded from "
+                 "their checkpoints, each checked against a build",
+                 compactions, stepped, kept, loaded);
+    HXCHECK(compactions > 100 && stepped > 30 && kept > 100 && loaded == kept);
+}
+
+/* 2000 documents in a RAM database through a counter, an index on n
+ * built or not: the bytes a compaction reads. */
+static uint64_t compaction_reads(int built, uint64_t *docs_bytes)
+{
+    hxq_storage ram, wrapped;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    counted cn;
+    int i;
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    cn.in = ram;
+    cn.read_bytes = 0;
+    wrapped.read = cn_read;
+    wrapped.append = cn_append;
+    wrapped.size = cn_size;
+    wrapped.sync = cn_sync;
+    wrapped.truncate = cn_truncate;
+    wrapped.close = cn_close;
+    wrapped.ctx = &cn;
+    hxq_options_init(&o);
+    o.storage = &wrapped;
+    o.flags = HXQ_OPEN_SAVE_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    *docs_bytes = 0;
+    for (i = 0; i < 2000; i++) {
+        char id[16], j[96];
+        sprintf(id, "doc%05d", i);
+        sprintf(j, "{\"n\":%d,\"text\":\"a body of some length, as documents have\"}", i);
+        HXREQUIRE_EQ_INT(put(d, "c", id, j), HXQ_OK);
+        *docs_bytes += strlen(j);
+    }
+    if (built)
+        HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    cn.read_bytes = 0;
+    { /* (a storage of the caller's: into another) */
+        hxq_storage next;
+        HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &next), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_compact_to(d, &next), HXQ_OK);
+    }
+    HXCHECK_EQ_INT(built_now(d), built);
+    if (built)
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    {
+        uint64_t r = cn.read_bytes;
+        HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+        return r;
+    }
+}
+
+/* Mapping an index reads each entry's record header and key, not its
+ * document. */
+HXTEST(a_kept_index_spares_the_documents)
+{
+    uint64_t docs_bytes = 0;
+    uint64_t plain = compaction_reads(0, &docs_bytes);
+    uint64_t mapped = compaction_reads(1, &docs_bytes);
+    hxtests_note("a compaction read %llu bytes, %llu keeping the index (documents: %llu "
+                 "bytes)",
+                 (unsigned long long)plain, (unsigned long long)mapped,
+                 (unsigned long long)docs_bytes);
+    HXCHECK(mapped > plain);
+    /* each entry: its record's header and key, and the key read again by
+     * the key index to confirm its match (12 bytes: 00 'd' "c" 00 doc00000) */
+    HXCHECK(mapped - plain <= 2000u * (20 + 2 * 12));
+    HXCHECK(mapped - plain < docs_bytes);
+}
+
+/* Every allocation failing in a compaction with built indexes: it fails
+ * as before or succeeds, and each index after it is right or unbuilt. */
+HXTEST(compaction_keeping_indexes_allocation_failures, .timeout_ms = 120000)
+{
+    int once, partial = 0, whole = 0;
+    for (once = 0; once <= 1; once++) {
+        long k;
+        int nomems = 0;
+        for (k = 0;; k++) {
+            counting c;
+            hxq_allocator a = counting_allocator(&c, -1);
+            hxq_options o;
+            hxq_db *db = NULL;
+            hxq_docs *d = NULL;
+            hxq_status s;
+            int i, n;
+            memset(&c, 0, sizeof c);
+            c.fail_after = -1;
+            hxq_options_init(&o);
+            o.flags = HXQ_OPEN_RAM | HXQ_OPEN_SAVE_INDEXES;
+            o.alloc = &a;
+            HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+            for (i = 0; i < 300; i++) {
+                char id[16], j[48];
+                sprintf(id, "i%d", i);
+                sprintf(j, "{\"n\":%d,\"s\":\"%c\"}", i % 17, (char)('a' + i % 5));
+                HXREQUIRE_EQ_INT(put(d, colls[i % 3], id, j), HXQ_OK);
+            }
+            for (i = 0; i < 3; i++) {
+                HXREQUIRE_EQ_INT(hxq_index_create(d, colls[i], "n"), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_index_create(d, colls[i], "s"), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_index_build(d, colls[i]), HXQ_OK);
+            }
+            c.calls = 0;
+            c.fail_after = k;
+            c.fail_once = once;
+            s = hxq_docs_compact(d);
+            c.paused = 1;
+            if (s == HXQ_E_NOMEM) {
+                nomems++;
+                HXCHECK_EQ_INT(built_now(d), 6); /* as they were */
+            } else {
+                HXREQUIRE_EQ_INT(s, HXQ_OK);
+            }
+            n = checked_built(d);
+            if (s == HXQ_OK) {
+                partial += n < 6;
+                whole += n == 6;
+            }
+            c.paused = 0;
+            c.fail_after = -1;
+            HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+            HXREQUIRE_EQ_INT(c.live, 0);
+            if (c.failures == 0)
+                break;
+        }
+        hxtests_note("%s: %ld allocation points, %d compactions failed", once ? "once" : "from each",
+                     k, nomems);
+        HXCHECK(k > 5 && nomems > 0);
+    }
+    hxtests_note("compactions that succeeded: %d keeping every index, %d some", whole, partial);
+    HXCHECK(partial > 3 && whole >= 2); /* (whole: the runs where nothing fails) */
+}
+
+/* An index whose entries do not map is not kept (nor saved): entries of
+ * another collection's documents, or an entry at a record its key has
+ * since replaced. The others are kept. */
+HXTEST(an_index_that_does_not_map_is_not_kept)
+{
+    const char *p = test_path("docckpt13.db");
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    hxq__dix *t;
+    uint32_t flags;
+    int i;
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | HXQ_OPEN_SAVE_INDEXES, 0, NULL, &db, &d),
+                     HXQ_OK);
+    for (i = 0; i < 30; i++) {
+        char id[16], j[48];
+        sprintf(id, "i%d", i);
+        sprintf(j, "{\"n\":%d,\"s\":\"%c\"}", i % 7, (char)('a' + i % 3));
+        HXREQUIRE_EQ_INT(put(d, colls[i % 3], id, j), HXQ_OK);
+    }
+    for (i = 0; i < 3; i++) {
+        HXREQUIRE_EQ_INT(hxq_index_create(d, colls[i], "n"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_build(d, colls[i]), HXQ_OK);
+    }
+    /* c and d hold each other's index */
+    t = d->c[0].ix[0].ix;
+    d->c[0].ix[0].ix = d->c[1].ix[0].ix;
+    d->c[1].ix[0].ix = t;
+    /* e's index kept aside while a document of it is written again */
+    t = d->c[2].ix[0].ix;
+    d->c[2].ix[0].ix = NULL;
+    HXREQUIRE_EQ_INT(put(d, "e", "i2", "{\"n\":2,\"s\":\"c\"}"), HXQ_OK);
+    d->c[2].ix[0].ix = t;
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "e", "s"), HXQ_OK); /* (and one right) */
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "e"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    for (i = 0; i < 3; i++) {
+        HXCHECK_EQ_INT(hxq_index_state(d, colls[i], 0, &flags, NULL), HXQ_OK);
+        HXCHECK_EQ_UINT(flags, 0);
+    }
+    HXCHECK_EQ_INT(hxq_index_state(d, "e", 1, &flags, NULL), HXQ_OK);
+    HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
+    HXCHECK_EQ_INT(checked_built(d), 1);
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_READONLY, 0, NULL, &db, &d), HXQ_OK);
+    HXCHECK_EQ_INT(built_now(d), 1); /* only the one saved */
+    HXCHECK_EQ_INT(checked_built(d), 1);
+    close_both(db, d);
 }
 
 /* A section from one docs handle only: with two attached, none (they
