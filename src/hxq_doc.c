@@ -26,6 +26,7 @@ typedef hxq__collection collection;
 
 static hxq_status fresh(hxq_docs *d); /* a shared reader's collections are current */
 static hxq_status docs_scan(hxq_docs *d); /* every key, at open */
+static void purge_hook(void *ctx, uint32_t budget); /* purge_step_bytes */
 
 /* ---- blocks for hxq_doc_free ---------------------------------------------------- */
 
@@ -909,8 +910,10 @@ hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out)
         docs_free(d);
         return s;
     }
-    if (hxq__db_attached(db) == 1)
+    if (hxq__db_attached(db) == 1) {
         hxq__db_set_section(db, section_make, d);
+        hxq__db_set_purge(db, purge_hook, d);
+    }
     *out = d;
     return HXQ_OK;
 }
@@ -924,6 +927,7 @@ hxq_status hxq_docs_close(hxq_docs *docs)
     if (docs->txn)
         hxq_docs_rollback(docs);
     hxq__db_unset_section(docs->db, docs);
+    hxq__db_unset_purge(docs->db, docs);
     hxq__db_attach(docs->db, -1);
     docs_free(docs);
     return HXQ_OK;
@@ -1492,6 +1496,7 @@ static hxq_status store(hxq_docs *d, const char *name, uint32_t nlen,
     if (id_out)
         *id_out = c->next_id;
     saw_id(c, (const uint8_t *)id, idlen);
+    hxq__db_auto_purge(d->db);
     return HXQ_OK;
 
 undo:
@@ -1723,6 +1728,24 @@ hxq_status hxq_doc_get_json(hxq_docs *docs, const char *coll, const void *id,
     return HXQ_OK;
 }
 
+/* The document at d->key[0..klen) in collection idx: out of its indexes
+ * and its count, and deleted. */
+static hxq_status remove_doc(hxq_docs *d, uint32_t idx, uint32_t klen)
+{
+    hxq__ixchange ch;
+    hxq_status s;
+    d->c[idx].touched = 1;
+    s = hxq__docs_ix_prepare(d, &d->c[idx], d->key, klen, NULL, 0, &ch);
+    if (s == HXQ_OK)
+        s = hxq__delete_raw(d->db, d->key, klen);
+    if (s != HXQ_OK)
+        return s;
+    hxq__docs_ix_apply(d, &d->c[idx], d->key, klen, 0, &ch);
+    d->c[idx].count--;
+    coll_tidy(d, idx);
+    return HXQ_OK;
+}
+
 hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
                           uint32_t idlen)
 {
@@ -1743,19 +1766,50 @@ hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
     idx = coll_find(docs, coll, nlen, &found);
     if (!found)
         return HXQ_NOT_FOUND;
-    docs->c[idx].touched = 1;
-    {
-        hxq__ixchange ch;
-        s = hxq__docs_ix_prepare(docs, &docs->c[idx], docs->key, klen, NULL, 0, &ch);
-        if (s == HXQ_OK)
-            s = hxq__delete_raw(docs->db, docs->key, klen);
-        if (s != HXQ_OK)
-            return s;
-        hxq__docs_ix_apply(docs, &docs->c[idx], docs->key, klen, 0, &ch);
-    }
-    docs->c[idx].count--;
-    coll_tidy(docs, idx);
-    return HXQ_OK;
+    s = remove_doc(docs, idx, klen);
+    if (s == HXQ_OK)
+        hxq__db_auto_purge(docs->db);
+    return s;
+}
+
+/* hxq__purge_walk's: an expired document, deleted as hxq_doc_delete would. */
+static hxq_status purge_doc(void *ctx, const uint8_t *key, uint32_t klen)
+{
+    hxq_docs *d = (hxq_docs *)ctx;
+    const uint8_t *z = klen > 2 ? (const uint8_t *)memchr(key + 2, 0, klen - 2) : NULL;
+    uint32_t nlen, idx;
+    int found;
+    if (!z || klen > d->max_key)
+        return HXQ_NOT_FOUND; /* not a document's key: left alone */
+    nlen = (uint32_t)(z - (key + 2));
+    idx = coll_find(d, (const char *)key + 2, nlen, &found);
+    if (!found)
+        return HXQ_NOT_FOUND;
+    memcpy(d->key, key, klen);
+    return remove_doc(d, idx, klen);
+}
+
+hxq_status hxq_docs_purge_step(hxq_docs *docs, uint64_t budget, uint64_t *purged, int *done)
+{
+    hxq_status s;
+    if (purged)
+        *purged = 0;
+    if (done)
+        *done = 0;
+    if (!docs || budget == 0)
+        return HXQ_E_INVALID;
+    if (docs->cursors || hxq__db_attached(docs->db) > 1)
+        return HXQ_E_BUSY; /* (in a transaction: the walk says so) */
+    s = fresh(docs);
+    if (s != HXQ_OK)
+        return s;
+    return hxq__purge_walk(docs->db, budget, purged, done, purge_doc, docs);
+}
+
+/* hxq_options.purge_step_bytes, after a write (hxq__db_auto_purge). */
+static void purge_hook(void *ctx, uint32_t budget)
+{
+    hxq_docs_purge_step((hxq_docs *)ctx, budget, NULL, NULL); /* (failures: hxql.h) */
 }
 
 hxq_status hxq__docs_coll(hxq_docs *d, const char *name,

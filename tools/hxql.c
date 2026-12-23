@@ -73,7 +73,7 @@
     "  load                  JSON lines from standard input, in one transaction\n"    \
     "  compact [STEP]        compact (in steps of STEP bytes, showing progress)\n"     \
     "  checkpoint | sync\n"                                                          \
-    "  purge                 delete every key that has expired (a pass of the log)\n"  \
+    "  purge                 delete every key (and document) that has expired\n"       \
     "  backup FILE           a compacted copy into a new file (a replica)\n"        \
     "  feed [POS]            committed, synced changes since POS (EPOCH:OFFSET)\n"     \
     "  apply                 a feed from standard input, into this replica\n"         \
@@ -1180,19 +1180,46 @@ static int cmd_namespaces(cli *c)
     return s == HXQ_NOT_FOUND ? 0 : fail(c, "namespaces", s);
 }
 
-/* A whole pass of purging; without a clock (not 6.0) nothing can expire. */
+#ifdef HXQ_ENABLE_DOCS
+/* Every collection's count, expired documents included. */
+static uint64_t docs_total(cli *c)
+{
+    const char *name;
+    uint64_t count, total = 0;
+    uint32_t i;
+    for (i = 0; hxq_coll_at(c->docs, i, &name, &count) == HXQ_OK; i++)
+        total += count;
+    return total;
+}
+#endif
+
+/* A whole pass of purging (documents too, in a docs build); without a
+ * clock (not 6.0) nothing can expire. */
 static int cmd_purge(cli *c)
 {
     uint64_t total = 0;
     int done = 0;
+#ifdef HXQ_ENABLE_DOCS
+    uint64_t before = docs_total(c), gone;
+#endif
     while (c->clock && !done) {
         uint64_t n = 0;
+#ifdef HXQ_ENABLE_DOCS
+        hxq_status s = hxq_docs_purge_step(c->docs, 4096, &n, &done);
+#else
         hxq_status s = hxq_purge_step(c->db, 4096, &n, &done);
+#endif
         total += n;
         if (s != HXQ_OK)
             return fail(c, "purge", s);
     }
+#ifdef HXQ_ENABLE_DOCS
+    gone = before - docs_total(c);
+    fprintf(c->out, "purged %llu keys, %llu documents\n",
+            (unsigned long long)(total - gone), (unsigned long long)gone);
+#else
     fprintf(c->out, "purged %llu keys\n", (unsigned long long)total);
+#endif
     return 0;
 }
 
@@ -2099,7 +2126,7 @@ static const command commands[] = {
     { "put", 2, 2, 2, 0 },         { "delete", 1, 1, 1, 0 },    { "keys", 0, 1, 0, 0 },
     { "range", 2, 2, 0, 0 },
     { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 1, 1, 1 },
-    { "checkpoint", 0, 0, 1, 1 },  { "purge", 0, 0, 1, 0 },      { "namespaces", 0, 0, 0, 0 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
+    { "checkpoint", 0, 0, 1, 1 },  { "purge", 0, 0, 1, 1 },      { "namespaces", 0, 0, 0, 0 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
     { "feed", 0, 1, 0, 0 },        { "apply", 0, 0, 2, 0 },     { "replica-pos", 0, 0, 0, 0 },
 #ifdef HXQ_ENABLE_DOCS
     { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },

@@ -596,8 +596,12 @@ DELETE of its key or a newer PUT takes its place: the collection's count
 in a checkpoint's section counts it, a saved index has its entry, and a
 compaction copies it (unlike an expired plain key) with the rest of its
 collection, so that the copy's section and indexes stay true. Only a
-DELETE removes it (hxql's documents purge writes one). A writer before
-8.0 never writes such a PUT, and a reader before 8.0 refuses the stream.
+DELETE removes it: hxql's documents purge (`hxq_docs_purge_step`) writes
+an ordinary DELETE of its key, after which the count, the indexes, a
+checkpoint's section, the change feed and replicas no longer have it, as
+for any document deleted; the store's own purge of expired keys never
+deletes a document key. A writer before 8.0 never writes such a PUT, and
+a reader before 8.0 refuses the stream.
 
 **The CBOR subset.** A document is one CBOR data item (RFC 8949), a map at
 the top, made of: unsigned and negative integers (values from -2^63 to

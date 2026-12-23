@@ -9,9 +9,15 @@
  * them (an index must be the build's, expired documents and all); a
  * document snapshot held over rounds agrees with its moment. A reference
  * database without a clock, written the same, gives the canonical bytes.
+ * Purge steps of random budgets (milestone 48) run between the writes,
+ * and between a compaction's steps: the model learns which expired
+ * documents went, none other may, and after a whole pass all have.
  * Then: the rules, the key purge leaving documents alone, a compaction
  * keeping them, saved and kept indexes holding them, a shared reader, and
- * every allocation failing in expiring writes.
+ * every allocation failing in expiring writes; and a purge pass deleting
+ * them through the layer, readers (shared, a replica, a snapshot)
+ * following it, automatic purging, and every allocation failing in purge
+ * steps.
  *
  * Public domain (CC0). No warranty.
  */
@@ -444,6 +450,85 @@ static void write_one(hxq_docs *d, hxq_docs *ref, world *w)
     }
 }
 
+/* ---- purging ------------------------------------------------------------------------- */
+
+static int purged_docs;
+
+/* Is the document's record gone from the store (expired or not)? */
+static int doc_gone(hxq_db *db, const char *coll, const uint8_t *id, uint32_t idlen)
+{
+    uint8_t key[300];
+    size_t n = strlen(coll);
+    hxq_status s;
+    key[0] = 0;
+    key[1] = 'd';
+    memcpy(key + 2, coll, n);
+    key[2 + n] = 0;
+    memcpy(key + 3 + n, id, idlen);
+    s = hxq__db_offset(db, key, (uint32_t)(3 + n + idlen), NULL);
+    HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+    return s == HXQ_NOT_FOUND;
+}
+
+/* After a purge step that purged n: the model follows, learning which
+ * expired documents went (none other may: check_world's gets), and they
+ * are n. whole: a whole pass from the log's start, so every one went. */
+static void follow_purge(hxq_db *db, hxq_docs *ref, world *w, uint64_t n, int whole)
+{
+    uint64_t gone = 0;
+    int k;
+    for (k = 0; k < NDOC; k++) {
+        mdoc *m = &w->r[k];
+        if (m->dead || !m->exp || qm_now < m->exp)
+            continue;
+        if (doc_gone(db, "r", m->id, m->idlen)) {
+            m->dead = 1;
+            HXREQUIRE_EQ_INT(hxq_doc_delete(ref, "r", m->id, m->idlen), HXQ_OK);
+            gone++;
+        } else {
+            HXCHECK(!whole);
+        }
+    }
+    for (k = 0; k < w->ne; k++) {
+        uint8_t id[8];
+        if (!w->eid[k] || w->edead[k] || e_live(w, k))
+            continue;
+        hxq_doc_id(w->eid[k], id);
+        if (doc_gone(db, "e", id, 8)) {
+            w->edead[k] = 1;
+            gone++;
+        } else {
+            HXCHECK(!whole);
+        }
+    }
+    HXCHECK_EQ_UINT(gone, n);
+    purged_docs += (int)gone;
+}
+
+/* A purge step of a random budget, or (whole) steps to a pass's end and a
+ * whole pass after it. */
+static void purge_some(hxq_db *db, hxq_docs *d, hxq_docs *ref, world *w, int whole)
+{
+    uint64_t n = 0, all = 0;
+    int done = 0, passes = 0;
+    hxq_stats a, b;
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &a), HXQ_OK);
+    if (!whole) {
+        HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 1 + rnd() % 3000, &n, &done), HXQ_OK);
+        follow_purge(db, ref, w, n, 0);
+        all = n;
+    } else {
+        while (passes < 2) {
+            HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 1 + rnd() % 3000, &n, &done), HXQ_OK);
+            all += n;
+            passes += done;
+        }
+        follow_purge(db, ref, w, all, 1);
+    }
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &b), HXQ_OK);
+    HXCHECK_EQ_UINT(b.purged - a.purged, all);
+}
+
 /* ---- the random runs ------------------------------------------------------------------ */
 
 static void random_run(uint32_t seed, uint32_t compress, int *compactions, int *snaps_checked)
@@ -503,6 +588,8 @@ static void random_run(uint32_t seed, uint32_t compress, int *compactions, int *
                                      HXQ_OK);
                     if (!done && rnd() % 2)
                         write_one(d, ref, &w);
+                    if (!done && rnd() % 4 == 0)
+                        purge_some(db, d, ref, &w, 0); /* between its steps too */
                 }
             }
             (*compactions)++;
@@ -526,6 +613,11 @@ static void random_run(uint32_t seed, uint32_t compress, int *compactions, int *
             }
         } else if (k < 97 && w.nix && !in_txn) {
             HXREQUIRE_EQ_INT(hxq_index_build(d, "r"), HXQ_OK); /* queries on them */
+        } else if (!in_txn) { /* purging: a step, or whole passes */
+            purge_some(db, d, ref, &w, k == 99 && rnd() % 2);
+        } else {
+            uint64_t n = 0;
+            HXCHECK_EQ_INT(hxq_docs_purge_step(d, 100, &n, NULL), HXQ_E_BUSY);
         }
         if (step % 25 == 24)
             check_world(d, ref, &w, 12);
@@ -549,9 +641,10 @@ HXTEST(documents_expire_against_a_model, .timeout_ms = 300000)
     for (seed = 1; seed <= 4; seed++)
         random_run(seed * 2654435761u, seed % 2 ? 0 : 16, &compactions, &snaps);
     hxtests_note("%d gets of expired documents hidden, %d queries in an index's order, "
-                 "%d compactions, %d snapshot checks",
-                 hidden_gets, queries_on_index, compactions, snaps);
-    HXCHECK(hidden_gets > 1000 && queries_on_index > 50 && compactions > 20 && snaps > 20);
+                 "%d compactions, %d snapshot checks, %d documents purged",
+                 hidden_gets, queries_on_index, compactions, snaps, purged_docs);
+    HXCHECK(hidden_gets > 500 && queries_on_index > 50 && compactions > 20 && snaps > 20 &&
+            purged_docs > 100);
 }
 
 /* ---- the rules ------------------------------------------------------------------------- */
@@ -850,6 +943,327 @@ HXTEST(a_shared_reader_hides_them)
     }
     close_both(rdb, r);
     close_both(wdb, w);
+}
+
+/* ---- purging documents (milestone 48) ------------------------------------------------------ */
+
+/* 30 documents in "c" (index n declared and built), every third expiring
+ * at 50, and 10 plain keys, every other expiring at 50; the clock at 10. */
+static void purge_fill(hxq_db *db, hxq_docs *d)
+{
+    int i;
+    qm_now = 10;
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    for (i = 0; i < 30; i++) {
+        char id[16], j[32];
+        sprintf(id, "p%02d", i);
+        sprintf(j, "{\"n\":%d}", i);
+        HXREQUIRE_EQ_INT(hxq_doc_put_json_expiring(d, "c", id, 3, j, strlen(j),
+                                                   i % 3 ? 0 : 50, NULL),
+                         HXQ_OK);
+    }
+    for (i = 0; i < 10; i++) {
+        char k[16];
+        sprintf(k, "k%d", i);
+        HXREQUIRE_EQ_INT(hxq_put_expiring(db, k, 2, "v", 1, i % 2 ? 50 : 0), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+}
+
+/* The state after purge_fill and a whole pass at 60: 20 documents, every
+ * index entry for entry the build's, 5 plain keys. */
+static void purged_state(hxq_db *db, hxq_docs *d)
+{
+    uint64_t count = 0;
+    uint32_t flags = 0;
+    HXCHECK_EQ_INT(hxq_coll_info(d, "c", &count), HXQ_OK);
+    HXCHECK_EQ_UINT(count, 20);
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, &count), HXQ_OK);
+    if (flags & HXQ_INDEX_BUILT) {
+        HXCHECK_EQ_UINT(count, 20);
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    }
+    HXCHECK_EQ_UINT(hxq_count(db), 20 + 5 + 1); /* documents, keys, metadata */
+    HXCHECK_EQ_INT(hxq_exists(db, "k1", 2), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_exists(db, "k0", 2), HXQ_OK);
+    qm_now = 0; /* back before they expired: still gone */
+    {
+        hxq_cursor *cur = NULL;
+        HXREQUIRE_EQ_INT(hxq_doc_scan(d, "c", &cur), HXQ_OK);
+        HXCHECK_EQ_STR(drain(cur, 1), "p01,p02,p04,p05,p07,p08,p10,p11,p13,p14,p16,p17,p19,"
+                                      "p20,p22,p23,p25,p26,p28,p29");
+    }
+    qm_now = 60;
+}
+
+/* A whole pass deletes every expired document through the layer (its
+ * count, its index) and every expired key, counted together; the key
+ * purge alone leaves the documents; the rules. */
+HXTEST(a_purge_pass_deletes_them)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL, *d2 = NULL;
+    hxq_cursor *cur = NULL;
+    hxq_stats st;
+    uint64_t n = 0, total = 0;
+    int done = 0, steps = 0, passes;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.clock = qm_clock;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    purge_fill(db, d);
+    /* nothing has expired yet */
+    while (!done)
+        HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 4096, &n, &done), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 0);
+    qm_now = 60;
+    /* the key purge: keys only */
+    done = 0;
+    while (!done) {
+        HXREQUIRE_EQ_INT(hxq_purge_step(db, 4096, &n, &done), HXQ_OK);
+        total += n;
+    }
+    HXCHECK_EQ_UINT(total, 5);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "c", &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 30);
+    /* busy: a cursor, a transaction, another docs handle */
+    HXREQUIRE_EQ_INT(hxq_doc_scan(d, "c", &cur), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_purge_step(d, 4096, &n, &done), HXQ_E_BUSY);
+    hxq_cursor_close(cur);
+    HXREQUIRE_EQ_INT(hxq_docs_begin(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_purge_step(d, 4096, &n, &done), HXQ_E_BUSY);
+    HXREQUIRE_EQ_INT(hxq_docs_rollback(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d2), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_purge_step(d, 4096, &n, &done), HXQ_E_BUSY);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d2), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_purge_step(d, 0, &n, &done), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_docs_purge_step(NULL, 10, &n, &done), HXQ_E_INVALID);
+    /* the pass, in small steps */
+    total = 0;
+    done = 0;
+    while (!done) {
+        HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 40, &n, &done), HXQ_OK);
+        total += n;
+        steps++;
+    }
+    HXCHECK(steps > 10);
+    /* (the pass under way began after the key purge's: a pass from the
+     * start makes sure) */
+    done = 0;
+    while (!done) {
+        HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 40, &n, &done), HXQ_OK);
+        total += n;
+    }
+    HXCHECK_EQ_UINT(total, 10);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.purged, 15); /* keys and documents */
+    purged_state(db, d);
+    /* a collection with nothing left (and no index) is gone */
+    HXREQUIRE_EQ_INT(hxq_doc_put_json_expiring(d, "t", "a", 1, "{}", 2, 70, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_doc_put_json_expiring(d, "t", "b", 1, "{}", 2, 70, NULL), HXQ_OK);
+    qm_now = 70;
+    for (passes = 0; passes < 2; passes += done)
+        HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 4096, &n, &done), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "t", &n), HXQ_NOT_FOUND);
+    {
+        const char *name = NULL;
+        HXCHECK_EQ_INT(hxq_coll_at(d, 1, &name, &n), HXQ_NOT_FOUND); /* "c" alone */
+    }
+    close_both(db, d);
+    /* without a clock: nothing can expire */
+    o.clock = NULL;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_purge_step(d, 4096, &n, &done), HXQ_E_INVALID);
+    close_both(db, d);
+}
+
+/* A shared reader follows the purge's deletes (its counts and its
+ * indexes, loaded from the checkpoint or built); a replica, its docs
+ * opened after replicating, is the primary; a snapshot taken before the
+ * purge still has what it had. */
+HXTEST(readers_follow_a_purge)
+{
+    const char *p = test_path("docexpire5.db");
+    char pb[1024];
+    hxq_options o;
+    hxq_db *db = NULL, *rdb = NULL, *rep = NULL;
+    hxq_docs *d = NULL, *r = NULL, *rd = NULL;
+    hxq_dsnap *ds = NULL;
+    uint64_t n = 0;
+    int done = 0;
+    strcpy(pb, p);
+    HXREQUIRE_EQ_INT(open_both(pb, HXQ_OPEN_CREATE, 1, 0, NULL, &db, &d), HXQ_OK);
+    purge_fill(db, d);
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK); /* (the index saved: 8.0) */
+    HXREQUIRE_EQ_INT(open_both(pb, HXQ_OPEN_SHARED, 1, 0, NULL, &rdb, &r), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_coll_info(r, "c", &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 30);
+    HXREQUIRE_EQ_INT(hxq_docs_snapshot(d, &ds), HXQ_OK);
+    qm_now = 60;
+    while (!done)
+        HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 4096, &n, &done), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 15);
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    /* the snapshot: the 30, and at 0 all of them again */
+    HXCHECK_EQ_INT(hxq_dsnap_coll_info(ds, "c", &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 30);
+    qm_now = 0;
+    {
+        void *doc = NULL;
+        HXCHECK_EQ_INT(hxq_dsnap_doc_get(ds, "c", "p00", 3, &doc, NULL), HXQ_OK);
+        hxq_doc_free(d, doc);
+        HXCHECK_EQ_INT(hxq_doc_get(d, "c", "p00", 3, &doc, NULL), HXQ_NOT_FOUND);
+    }
+    qm_now = 60;
+    HXREQUIRE_EQ_INT(hxq_dsnap_close(ds), HXQ_OK);
+    /* the reader */
+    HXREQUIRE_EQ_INT(hxq_docs_refresh(r), HXQ_OK);
+    purged_state(rdb, r);
+    {
+        uint32_t flags = 0;
+        HXCHECK_EQ_INT(hxq_index_state(r, "c", 0, &flags, &n), HXQ_OK);
+        HXCHECK(flags & HXQ_INDEX_BUILT); /* kept up to date through the deletes */
+    }
+    close_both(rdb, r);
+    /* a replica */
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.clock = qm_clock; /* (expiring records need one) */
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &rep), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_replicate(db, rep, 0, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(rep, &rd), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_coll_info(rd, "c", &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 20);
+    HXCHECK_EQ_UINT(hxq_count(rep), hxq_count(db) + 1); /* (and its position) */
+    HXREQUIRE_EQ_INT(hxq_index_build(rd, "c"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_check(rd, "c", 0), HXQ_OK);
+    close_both(rep, rd);
+    /* reopened: the same */
+    close_both(db, d);
+    HXREQUIRE_EQ_INT(open_both(pb, 0, 1, 0, NULL, &db, &d), HXQ_OK);
+    purged_state(db, d);
+    close_both(db, d);
+}
+
+/* purge_step_bytes: readings that expire are purged as they go, by the
+ * documents' own writes and by plain ones, the count staying small. */
+HXTEST(automatic_purging)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    hxq_stats st;
+    uint64_t count = 0, most = 0, id = 0;
+    int i;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.clock = qm_clock;
+    o.purge_step_bytes = 512;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "readings", "t"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "readings"), HXQ_OK);
+    for (i = 0; i < 3000; i++) {
+        char j[48];
+        qm_now = (uint64_t)i;
+        sprintf(j, "{\"t\":%d,\"v\":%d}", i, i % 17);
+        HXREQUIRE_EQ_INT(hxq_doc_insert_json_expiring(d, "readings", j, strlen(j),
+                                                      qm_now + 50, &id, NULL),
+                         HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_coll_info(d, "readings", &count), HXQ_OK);
+        if (count > most)
+            most = count;
+    }
+    /* (a pass is longer as the log grows: no compaction here) */
+    hxtests_note("at most %llu readings held, of 3000 (50 live)", (unsigned long long)most);
+    HXCHECK(most < 1000);
+    HXCHECK_EQ_INT(hxq_index_check(d, "readings", 0), HXQ_OK);
+    /* plain writes purge documents too */
+    qm_now = 10000;
+    for (i = 0; i < 5000 && count; i++) {
+        HXREQUIRE_EQ_INT(hxq_put(db, "x", 1, "v", 1), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_coll_info(d, "readings", &count), HXQ_OK);
+    }
+    HXCHECK_EQ_UINT(count, 0); /* all gone (the collection stays: its index) */
+    HXCHECK_EQ_INT(hxq_index_check(d, "readings", 0), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.purged, 3000);
+    /* not in a transaction (it waits for the commit's next write) */
+    HXREQUIRE_EQ_INT(hxq_docs_begin(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_doc_insert_json_expiring(d, "readings", "{}", 2, 10001, &id, NULL),
+                     HXQ_OK);
+    qm_now = 20000;
+    HXREQUIRE_EQ_INT(hxq_doc_insert_json(d, "readings", "{}", 2, &id, NULL), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_commit(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "readings", &count), HXQ_OK);
+    HXCHECK_EQ_UINT(count, 2);
+    for (i = 1; i < 5000 && st.purged == 3000; i++) { /* later writes purge it */
+        HXREQUIRE_EQ_INT(hxq_doc_insert_json(d, "readings", "{}", 2, &id, NULL), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    }
+    HXCHECK_EQ_UINT(st.purged, 3001);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "readings", &count), HXQ_OK);
+    HXCHECK_EQ_UINT(count, (uint64_t)i); /* the plain one, and those written */
+    close_both(db, d);
+}
+
+/* Purge steps with allocation `fail` failing: each step that fails leaves
+ * that document for the next; steps to the end of two passes give exactly
+ * purged_state, and nothing leaks. */
+static int purge_nomem_run(long fail, int once)
+{
+    counting c;
+    hxq_allocator a = counting_allocator(&c, -1);
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    uint64_t n = 0, total = 0;
+    int done = 0, passes = 0, tries = 0;
+    hxq_status s;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.clock = qm_clock;
+    o.alloc = &a;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    purge_fill(db, d);
+    qm_now = 60;
+    c.calls = 0;
+    c.fail_after = fail;
+    c.fail_once = once;
+    while (passes < 2 && tries++ < 1000) {
+        s = hxq_docs_purge_step(d, 30, &n, &done);
+        HXCHECK(s == HXQ_OK || s == HXQ_E_NOMEM);
+        total += n;
+        if (s == HXQ_OK)
+            passes += done;
+        if (s == HXQ_E_NOMEM && !once)
+            c.fail_after = -1; /* (then it goes on) */
+    }
+    c.paused = 1;
+    HXCHECK_EQ_UINT(total, 15);
+    purged_state(db, d);
+    c.paused = 0;
+    c.fail_after = -1;
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_UINT(c.live, 0);
+    return c.failures > 0;
+}
+
+HXTEST(every_allocation_failing_in_purge_steps, .timeout_ms = 120000)
+{
+    int once;
+    for (once = 0; once < 2; once++) {
+        long fail;
+        for (fail = 0; purge_nomem_run(fail, once); fail++)
+            HXREQUIRE(fail < 100000);
+        hxtests_note("%s: %ld allocation points", once ? "once" : "from there on", fail);
+        HXCHECK(fail > 0);
+    }
 }
 
 /* ---- every allocation failing ------------------------------------------------------------- */

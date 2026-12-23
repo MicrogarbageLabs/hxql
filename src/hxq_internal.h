@@ -461,6 +461,21 @@ hxq_status hxq__snap_copy_begin_sec(hxq_snap *sn, const hxq_storage *dst, hxq__s
 /* Clear it, if ctx is the one set. */
 void hxq__db_unset_section(hxq_db *db, void *ctx);
 
+/* Purging documents (hxq_docs_purge_step): hxq_purge_step's walk, each
+ * expired document whose own record it meets given to doc (which deletes
+ * it through the layer: HXQ_OK; HXQ_NOT_FOUND if it did not). */
+typedef hxq_status (*hxq__purge_fn)(void *ctx, const uint8_t *key, uint32_t klen);
+hxq_status hxq__purge_walk(hxq_db *db, uint64_t budget, uint64_t *purged, int *done,
+                           hxq__purge_fn doc, void *ctx);
+/* With a docs handle attached, hxq_options.purge_step_bytes runs hook
+ * (set while exactly one is) after each public write, and after each of
+ * the layer's (hxq__db_auto_purge), instead of a key purge step inside
+ * the write. */
+typedef void (*hxq__purge_hook)(void *ctx, uint32_t budget);
+void hxq__db_set_purge(hxq_db *db, hxq__purge_hook hook, void *ctx);
+void hxq__db_unset_purge(hxq_db *db, void *ctx);
+void hxq__db_auto_purge(hxq_db *db);
+
 /* The notes so far; 1 if they are complete and still true of the store
  * (no write of a 00 key, no compaction, no refresh without notes since). */
 int hxq__db_notes(hxq_db *db, const hxq__note **notes, size_t *n);

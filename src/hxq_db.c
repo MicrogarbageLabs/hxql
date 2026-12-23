@@ -128,6 +128,8 @@ struct hxq_db
     uint64_t purged;      /* keys deleted by purging */
     int purging;          /* a purge step is writing its deletes */
     uint8_t *purge_key;   /* max_key_len bytes, a purge's key (made when first wanted) */
+    hxq__purge_hook purge_hook; /* with a docs handle: the automatic purge step */
+    void *purge_ctx;
     uint64_t gen;         /* one more at every append and cut: what the log holds moved */
     uint32_t nss;         /* namespace handles open: close is HXQ_E_BUSY */
     int section_copy;     /* the section is being written for a compaction's copy */
@@ -1607,24 +1609,36 @@ static int is_doc_key(const uint8_t *key, uint32_t klen)
 hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
                    const void *val, uint32_t vlen)
 {
+    hxq_status s;
     if (reserved(key, klen))
         return HXQ_E_INVALID;
-    return hxq__put_raw(db, key, klen, val, vlen);
+    s = hxq__put_raw(db, key, klen, val, vlen);
+    if (s == HXQ_OK)
+        hxq__db_auto_purge(db);
+    return s;
 }
 
 hxq_status hxq_put_expiring(hxq_db *db, const void *key, uint32_t klen, const void *val,
                             uint32_t vlen, uint64_t expires)
 {
+    hxq_status s;
     if (reserved(key, klen))
         return HXQ_E_INVALID;
-    return hxq__put_raw_exp(db, key, klen, val, vlen, expires);
+    s = hxq__put_raw_exp(db, key, klen, val, vlen, expires);
+    if (s == HXQ_OK)
+        hxq__db_auto_purge(db);
+    return s;
 }
 
 hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen)
 {
+    hxq_status s;
     if (reserved(key, klen))
         return HXQ_E_INVALID;
-    return hxq__delete_raw(db, key, klen);
+    s = hxq__delete_raw(db, key, klen);
+    if (s == HXQ_OK)
+        hxq__db_auto_purge(db);
+    return s;
 }
 
 static hxq_status step(hxq_db *db, uint64_t budget, int *done);
@@ -1633,14 +1647,43 @@ static hxq_status hide_expired(hxq_db *db, uint64_t off,
 static hxq_status snaps_before_write(hxq_db *db, const void *key, uint32_t klen);
 static uint64_t snaps_bytes(const hxq_db *db);
 
+/* hxq_options.purge_step_bytes: may a purge step run after a write? */
+static int auto_purge_ok(const hxq_db *db)
+{
+    return db->opt.purge_step_bytes && db->opt.clock && !db->txn && !db->iters &&
+           !db->failed && !db->readonly;
+}
+
+/* With a docs handle attached, a write's purge step is the documents
+ * layer's (hxq_docs_purge_step), run after the whole write, never inside
+ * one of the layer's own. */
+void hxq__db_auto_purge(hxq_db *db)
+{
+    if (db->docs && db->purge_hook && !db->purging && auto_purge_ok(db))
+        db->purge_hook(db->purge_ctx, db->opt.purge_step_bytes);
+}
+
+void hxq__db_set_purge(hxq_db *db, hxq__purge_hook hook, void *ctx)
+{
+    db->purge_hook = hook;
+    db->purge_ctx = ctx;
+}
+
+void hxq__db_unset_purge(hxq_db *db, void *ctx)
+{
+    if (db->purge_ctx == ctx) {
+        db->purge_hook = NULL;
+        db->purge_ctx = NULL;
+    }
+}
+
 /* hxq_options.compact_step_bytes: a step after a write, when one can run. */
 static void auto_step(hxq_db *db)
 {
     int done;
     if (db->purging)
         return; /* a purge's own deletes: nothing moves under it */
-    if (db->opt.purge_step_bytes && db->opt.clock && !db->txn && !db->iters && !db->failed &&
-        !db->readonly)
+    if (!db->docs && auto_purge_ok(db)) /* (with documents: hxq__db_auto_purge) */
         hxq_purge_step(db, db->opt.purge_step_bytes, NULL, NULL); /* (failures: hxql.h) */
     if (!db->cp.on || !db->opt.compact_step_bytes || db->txn || db->iters || db->feeds ||
         db->docs || db->failed || db->nsnaps)
@@ -1649,6 +1692,14 @@ static void auto_step(hxq_db *db)
 }
 
 hxq_status hxq_purge_step(hxq_db *db, uint64_t budget, uint64_t *purged, int *done)
+{
+    return hxq__purge_walk(db, budget, purged, done, NULL, NULL);
+}
+
+/* The purge walk. An expired document (00 'd' ...) goes to doc (NULL: it
+ * is left alone): HXQ_OK when it deleted it. */
+hxq_status hxq__purge_walk(hxq_db *db, uint64_t budget, uint64_t *purged, int *done,
+                           hxq__purge_fn doc, void *ctx)
 {
     uint64_t used = 0, n = 0;
     hxq_status s = HXQ_OK;
@@ -1693,14 +1744,18 @@ hxq_status hxq_purge_step(hxq_db *db, uint64_t budget, uint64_t *purged, int *do
             s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, db->purge_key, r.klen);
             if (s == HXQ_OK)
                 s = hxq__index_find(db->ix, db->purge_key, r.klen, &live);
-            if (s == HXQ_OK && is_doc_key(db->purge_key, r.klen))
+            if (s == HXQ_OK && !doc && is_doc_key(db->purge_key, r.klen))
                 live = 0; /* a document: the documents layer's to purge */
             if (s == HXQ_OK && live == off) { /* the key's own: expired? */
                 s = hide_expired(db, off, hdr, &r);
                 if (s == HXQ_NOT_FOUND) {
-                    s = hxq__delete_raw(db, db->purge_key, r.klen);
+                    s = is_doc_key(db->purge_key, r.klen)
+                            ? doc(ctx, db->purge_key, r.klen) /* through the layer */
+                            : hxq__delete_raw(db, db->purge_key, r.klen);
                     if (s == HXQ_OK)
                         n++;
+                    else if (s == HXQ_NOT_FOUND)
+                        s = HXQ_OK;
                 }
             } else if (s == HXQ_NOT_FOUND || s == HXQ_OK) {
                 s = HXQ_OK; /* deleted or written again since */

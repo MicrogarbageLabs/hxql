@@ -27,6 +27,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The tool's purge line: a docs build counts documents too. */
+#ifdef HXQ_ENABLE_DOCS
+#define PURGED_KEYS(n) "purged " n " keys, 0 documents\n"
+#else
+#define PURGED_KEYS(n) "purged " n " keys\n"
+#endif
+
 static char out_buf[1 << 20], err_buf[1 << 14];
 
 static const char *path(const char *name)
@@ -560,16 +567,16 @@ HXTEST(keys_that_expire)
     HXCHECK_EQ_INT(run(NULL, "--now", "1500", DB("ex.db"), "info", NULL), 0);
     HXCHECK(strstr(out_buf, "keys 3\n") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--now", "1503", DB("ex.db"), "purge", NULL), 0);
-    HXCHECK_EQ_STR(out_buf, "purged 0 keys\n");
+    HXCHECK_EQ_STR(out_buf, PURGED_KEYS("0"));
     HXCHECK_EQ_INT(run(NULL, "--now", "2001", DB("ex.db"), "purge", NULL), 0);
-    HXCHECK_EQ_STR(out_buf, "purged 2 keys\n"); /* c (2000) and t (1505) */
+    HXCHECK_EQ_STR(out_buf, PURGED_KEYS("2")); /* c (2000) and t (1505) */
     HXCHECK_EQ_INT(run(NULL, "--now", "2001", DB("ex.db"), "info", NULL), 0);
     HXCHECK(strstr(out_buf, "keys 1\n") != NULL);
     HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "feed", NULL), 0);
     HXCHECK(strstr(out_buf, "{\"op\": \"del\", \"k\": \"t\"}") != NULL);
     HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "purge", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("ex2.db"), "purge", NULL), 0); /* (by the real clock) */
-    HXCHECK_EQ_STR(out_buf, "purged 2 keys\n"); /* a and c; b never expires */
+    HXCHECK_EQ_STR(out_buf, PURGED_KEYS("2")); /* a and c; b never expires */
     { /* a pass of many steps */
         static char lines[1 << 16];
         size_t at = 0;
@@ -581,12 +588,12 @@ HXTEST(keys_that_expire)
                                   i, i % 4 ? 1100 : 9000);
         HXCHECK_EQ_INT(run(lines, "--now", "1000", DB("ex6.db"), "load", NULL), 0);
         HXCHECK_EQ_INT(run(NULL, "--now", "2000", DB("ex6.db"), "purge", NULL), 0);
-        HXCHECK_EQ_STR(out_buf, "purged 300 keys\n");
+        HXCHECK_EQ_STR(out_buf, PURGED_KEYS("300"));
     }
     fresh("ex5.db");
     HXCHECK_EQ_INT(run(NULL, DB("ex5.db"), "put", "a", "1", NULL), 0); /* 4.1: nothing expires */
     HXCHECK_EQ_INT(run(NULL, DB("ex5.db"), "purge", NULL), 0);
-    HXCHECK_EQ_STR(out_buf, "purged 0 keys\n");
+    HXCHECK_EQ_STR(out_buf, PURGED_KEYS("0"));
     /* the options */
     HXCHECK_EQ_INT(run(NULL, "--ttl", "5", "--expires", "9", DB("ex.db"), "put", "z", "1", NULL), 2);
     HXCHECK_EQ_INT(run(NULL, "--ttl", "x", DB("ex.db"), "put", "z", "1", NULL), 2);
@@ -1573,6 +1580,25 @@ HXTEST(expiring_documents)
     HXCHECK_EQ_STR(out_buf, exported);
     HXCHECK_EQ_INT(run("{\"id\": 9, \"doc\": {}, \"expires\": 0}\n", "--clock", DB("de2.db"),
                        "import", "p", NULL), 1); /* (0 is no expiry: not written so) */
+    { /* purge: the expired documents deleted, and the keys, each counted */
+        HXCHECK_EQ_INT(run(NULL, "--now", "1000", "--ttl", "10", DB("de.db"), "put", "k", "1",
+                           NULL), 0);
+        HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("de.db"), "index-create", "p", "v", NULL),
+                       0);
+        HXCHECK_EQ_INT(run(NULL, "--now", "1009", DB("de.db"), "purge", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "purged 0 keys, 0 documents\n");
+        HXCHECK_EQ_INT(run(NULL, "--now", "1010", DB("de.db"), "purge", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "purged 1 keys, 1 documents\n");
+        HXCHECK_EQ_INT(run(NULL, "--now", "1010", DB("de.db"), "collections", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "p 2\n  expiring 1\n  index v\n");
+        HXCHECK_EQ_INT(run(NULL, "--now", "1010", DB("de.db"), "check", NULL), 0);
+        HXCHECK_EQ_INT(run(NULL, DB("de.db"), "feed", NULL), 0);
+        HXCHECK(strstr(out_buf, "\"op\": \"del\"") != NULL);
+        HXCHECK_EQ_INT(run(NULL, "--now", "2000", DB("de.db"), "purge", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "purged 0 keys, 1 documents\n");
+        HXCHECK_EQ_INT(run(NULL, "--now", "2000", DB("de.db"), "collections", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "p 1\n  index v\n");
+    }
     /* an older database: not until a compaction with a clock */
     HXCHECK_EQ_INT(run(NULL, DB("de3.db"), "doc-put", "p", "a", "{}", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, "--ttl", "5", DB("de3.db"), "doc-put", "p", "b", "{}", NULL), 1);

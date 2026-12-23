@@ -254,6 +254,25 @@ hxq_status hxq_doc_insert_json_expiring(hxq_docs *docs, const char *coll, const 
 hxq_status hxq_doc_expires(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
                            uint64_t *at);
 
+/*
+ * Purge expired documents and keys: hxq_purge_step (hxql.h) for a
+ * database with this handle attached, the same walk, which goes on from
+ * where the last step of either stopped. Each expired document whose own
+ * record it meets is deleted as hxq_doc_delete would (its count, its
+ * indexes, the change feed, shared readers, replicas and snapshots see an
+ * ordinary delete); each expired key as hxq_purge_step deletes it, which
+ * leaves documents alone. *purged: how many of both (the `purged` stat
+ * counts them too); *done: the pass is over. After a whole pass from the
+ * log's start, every count is exactly its visible documents. With
+ * hxq_options.purge_step_bytes, every write through this handle, and
+ * every public write to the database (hxq_put, hxq_delete, a namespace's),
+ * runs a step of that budget after it (failures, as for keys: hxql.h),
+ * while exactly one docs handle is attached. HXQ_E_BUSY with a cursor
+ * open, in a transaction, or with another docs handle attached;
+ * otherwise as hxq_purge_step.
+ */
+hxq_status hxq_docs_purge_step(hxq_docs *docs, uint64_t budget, uint64_t *purged, int *done);
+
 /* The id hxq_doc_insert used for n: 8 bytes, big-endian. */
 void hxq_doc_id(uint64_t n, uint8_t out[8]);
 

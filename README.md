@@ -64,6 +64,11 @@ checkpoints) has begun.
     key-value API each, one transaction across them, snapshots of them and
     the tool's `--ns`
     ([examples/kv_namespaces.c](examples/kv_namespaces.c)).
+17. **Document expiry** (format 8.0): documents written with the time they
+    expire, hidden from every read from then on (queries on an index too),
+    and purged through the documents layer, out of their counts and
+    indexes, a step at a time or as writes go
+    ([examples/doc_readings.c](examples/doc_readings.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -174,7 +179,10 @@ one.
   hidden from gets, scans, queries (on an index or not) and snapshots,
   but its collection's count and indexes hold it until it is deleted, and
   a compaction keeps it, so counts and saved indexes stay exact.
-  `hxq_doc_expires` says when one expires.
+  `hxq_doc_expires` says when one expires. `hxq_docs_purge_step` purges
+  expired documents (and keys) as ordinary document deletes; with
+  `purge_step_bytes`, every write runs a step of it. `hxq_purge_step`
+  alone leaves documents to the layer.
 * **Compact when it pays.** Overwrites and deletes add records, so the log
   grows. `hxq_get_stats` gives the log's size and what the live records
   need; `hxq_compact` rewrites the log with only those (a temp file renamed
@@ -306,7 +314,7 @@ hxql my.db backup copy.db            # a compacted copy (a replica: prints its p
 hxql my.db compact 65536             # compact in steps of 64 KiB, showing progress
 hxql --compress 64 my.db compact     # convert to compressed values (5.0); info shows the saving
 hxql --ttl 3600 my.db put session x  # expires in an hour (8.0: --clock compact converts one)
-hxql my.db purge                     # delete what has expired (replicas see the deletes)
+hxql my.db purge                     # delete what has expired, documents too (replicas see the deletes)
 hxql --ns cfg my.db put theme dark   # a key of namespace "cfg" (get, keys, dump... too)
 hxql my.db namespaces                # the namespaces, with their counts
 hxql --shared my.db keys             # beside a running writer

@@ -120,8 +120,14 @@ its milestones in order, one commit each.
   indexes hold them (each index entry for entry the build's) through
   transactions, compactions (which keep expired documents) and reopens; a
   reference database without a clock gives the canonical bytes.
-  `hxq_purge_step` must never delete a document. `tests/query.c` has
-  expiring rounds too, and `tests/crash.c` expiring documents.
+  `hxq_purge_step` must never delete a document; `hxq_docs_purge_step`
+  must delete only expired ones, through the layer (counts, indexes, the
+  feed), the model following each step between random writes, and after
+  a whole pass every count is exactly the visible documents; shared
+  readers, replicas and snapshots taken before it follow, and so does
+  automatic purging (`purge_step_bytes`, after every write). `tests/query.c`
+  has expiring rounds too, and `tests/crash.c` expiring documents and
+  power cuts in the middle of a documents' purge.
 - `tests/lz.c` covers the value codec (format 5.0): round trips, pinned
   streams, and a decoder that stays in bounds on any input (fuzzed, under
   the sanitizers). `tests/compress.c` runs a model with compression on

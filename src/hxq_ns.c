@@ -108,7 +108,11 @@ hxq_status hxq_ns_put_expiring(hxq_ns *ns, const void *key, uint32_t klen, const
     if (!ns)
         return HXQ_E_INVALID;
     s = full_key(ns, key, klen, &fl);
-    return s == HXQ_OK ? hxq__put_raw_exp(ns->db, ns->buf, fl, val, vlen, expires) : s;
+    if (s == HXQ_OK)
+        s = hxq__put_raw_exp(ns->db, ns->buf, fl, val, vlen, expires);
+    if (s == HXQ_OK)
+        hxq__db_auto_purge(ns->db);
+    return s;
 }
 
 hxq_status hxq_ns_get(hxq_ns *ns, const void *key, uint32_t klen, void *buf, uint32_t cap,
@@ -162,7 +166,11 @@ hxq_status hxq_ns_delete(hxq_ns *ns, const void *key, uint32_t klen)
     if (!ns)
         return HXQ_E_INVALID;
     s = full_key(ns, key, klen, &fl);
-    return s == HXQ_OK ? hxq__delete_raw(ns->db, ns->buf, fl) : s;
+    if (s == HXQ_OK)
+        s = hxq__delete_raw(ns->db, ns->buf, fl);
+    if (s == HXQ_OK)
+        hxq__db_auto_purge(ns->db);
+    return s;
 }
 
 hxq_status hxq_ns_count(hxq_ns *ns, uint64_t *count)

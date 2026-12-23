@@ -98,8 +98,9 @@ typedef struct hxq_options
     void *clock_ctx;
     uint32_t purge_step_bytes;    /* with a clock: every put and delete also
                                      does a purge step of this budget
-                                     (hxq_purge_step); 0 (the default) =
-                                     none */
+                                     (hxq_purge_step; with documents,
+                                     hxq_docs_purge_step); 0 (the
+                                     default) = none */
 } hxq_options;
 
 #define HXQ_CHECKPOINT_NEVER 0xFFFFFFFFu
@@ -269,7 +270,8 @@ hxq_status hxq_expires(hxq_db *db, const void *key, uint32_t klen, uint64_t *at)
  * A failure stops at that record, for the next step. HXQ_E_INVALID
  * without a clock or with budget 0; HXQ_E_BUSY in a transaction or with
  * an iterator open; HXQ_E_READONLY. Before 6.0 nothing can expire: *done
- * at once.
+ * at once. Documents (keys 00 'd' ...) are left alone: with a docs
+ * handle, hxq_docs_purge_step (hxq_doc.h) purges them too.
  */
 hxq_status hxq_purge_step(hxq_db *db, uint64_t budget, uint64_t *purged, int *done);
 
@@ -333,7 +335,8 @@ typedef struct hxq_stats
     uint64_t compress_in;     /* bytes of values this handle's puts stored
                                  compressed ... */
     uint64_t compress_out;    /* ... and what they took (prefix included) */
-    uint64_t purged;          /* keys this handle deleted by purging */
+    uint64_t purged;          /* keys and documents this handle deleted
+                                 by purging */
     uint32_t snapshots;       /* open snapshots ... */
     uint64_t snapshot_bytes;  /* ... and the memory their preimages take */
 } hxq_stats;

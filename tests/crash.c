@@ -1609,6 +1609,117 @@ HXTEST(purges_through_power_cuts, .timeout_ms = 120000)
     free(x_crashed.data);
 }
 
+#ifdef HXQ_ENABLE_DOCS
+/*
+ * A documents' purge cut by a power cut (milestone 48): synced expiring
+ * documents (an index on them built, saved by the checkpoints of 8.0),
+ * the clock moved on, docs purge steps with syncs between, and the power
+ * goes. The documents come back with exactly what was visible, the count
+ * between that and every record, the index (loaded from a checkpoint or
+ * built) the build's; a pass then deletes the rest.
+ */
+static void doc_purge_trial(uint32_t seed, int *partial, int *loaded)
+{
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    hxq_storage st;
+    hxq_options o;
+    xstate x;
+    uint64_t count = 0;
+    uint32_t flags = 0;
+    int w, k, done = 0, visible = 0, records = 0;
+    rng = seed ? seed : 1;
+    x_now = 100;
+    x_m.size = x_m.durable = 0;
+    x_m.marker_at = -1;
+    st = storage_of(&x_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.clock = x_clock;
+    o.checkpoint_bytes = rnd() % 2 ? 512 : HXQ_CHECKPOINT_NEVER;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    memset(&x, 0, sizeof x);
+    for (w = 0; w < 30; w++) {
+        char id[16], j[32];
+        uint8_t v = (uint8_t)rnd();
+        uint64_t e = rnd() % 3 ? x_now + 1 + rnd() % 100 : 0;
+        k = (int)(rnd() % XK);
+        sprintf(id, "x%d", k);
+        sprintf(j, "{\"n\":%u}", v);
+        HXREQUIRE_EQ_INT(hxq_doc_put_json_expiring(d, "c", id, (uint32_t)strlen(id), j,
+                                                   strlen(j), e, NULL),
+                         HXQ_OK);
+        x.live[k] = 1;
+        x.exp[k] = e;
+        x.v[k] = v;
+    }
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    x_now += 1 + rnd() % 100; /* some expire */
+    while (!done && rnd() % 8) {
+        HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 1 + rnd() % 200, NULL, &done), HXQ_OK);
+        if (rnd() % 3 == 0)
+            HXREQUIRE_EQ_INT(rnd() % 2 ? hxq_sync(db) : hxq_checkpoint(db), HXQ_OK);
+    }
+    crash(&x_m, &x_crashed);
+    hxq_docs_close(d);
+    hxq_close(db);
+    st = storage_of(&x_crashed);
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    for (k = 0; k < XK; k++) { /* what is visible: exactly */
+        char id[16], want[32], *j = NULL;
+        int vis = x.live[k] && (x.exp[k] == 0 || x_now < x.exp[k]);
+        sprintf(id, "x%d", k);
+        sprintf(want, "{\"n\":%u}", x.v[k]);
+        visible += vis;
+        records += x.live[k];
+        HXREQUIRE_EQ_INT(hxq_doc_get_json(d, "c", id, (uint32_t)strlen(id), &j, NULL),
+                         vis ? HXQ_OK : HXQ_NOT_FOUND);
+        HXREQUIRE(!vis || strcmp(j, want) == 0);
+        hxq_doc_free(d, j);
+    }
+    HXREQUIRE_EQ_INT(hxq_coll_info(d, "c", &count), HXQ_OK);
+    HXREQUIRE(count >= (uint64_t)visible && count <= (uint64_t)records);
+    if (count > (uint64_t)visible && count < (uint64_t)records)
+        (*partial)++;
+    HXREQUIRE_EQ_INT(hxq_index_state(d, "c", 0, &flags, NULL), HXQ_OK);
+    if (flags & HXQ_INDEX_LOADED)
+        (*loaded)++;
+    else
+        HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    for (w = 0; w < 2; w++) { /* the rest goes */
+        done = 0;
+        while (!done)
+            HXREQUIRE_EQ_INT(hxq_docs_purge_step(d, 64, NULL, &done), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_coll_info(d, "c", &count), HXQ_OK);
+    HXREQUIRE_EQ_UINT(count, (uint64_t)visible);
+    HXREQUIRE_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    hxq_docs_close(d);
+    hxq_close(db);
+}
+
+HXTEST(document_purges_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    int partial = 0, loaded = 0;
+    x_m.data = (uint8_t *)malloc(CAP);
+    x_crashed.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(x_m.data && x_crashed.data);
+    for (seed = 1; seed <= 1500; seed++)
+        doc_purge_trial(seed * 2654435761u, &partial, &loaded);
+    hxtests_note("%d of 1500 came back with a purge part done, %d with the index loaded",
+                 partial, loaded);
+    HXCHECK(partial > 100 && loaded > 100);
+    free(x_m.data);
+    free(x_crashed.data);
+}
+#endif /* HXQ_ENABLE_DOCS */
+
 /*
  * Namespaces through power cuts: writes to two namespaces and the default
  * one (single and in transactions), syncs, and the power goes. The
