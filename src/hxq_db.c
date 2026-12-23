@@ -998,15 +998,18 @@ static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end,
  * writable open starts it again; *blank tells. A complete, valid header is
  * not blank.
  */
-/* The format a new database (or a compaction's copy) is written as: 6.0
- * with a clock (keys may expire), or for a copy of a 6.0 database; 5.0
+/* The format a new database (or a compaction's copy) is written as: 8.0
+ * with a clock (keys and documents may expire), or for a copy of an 8.0
+ * database; 7.0 with saved indexes; 6.0 for a copy of a 6.0 database; 5.0
  * when values are compressed (compress_min), or the copy holds compressed
  * records; else 4.1. */
 static uint16_t new_major(const hxq_db *db)
 {
+    if (db->opt.clock || db->major >= HXQ_FORMAT_DOC_EXPIRY)
+        return HXQ_FORMAT_DOC_EXPIRY; /* (8.0 is 7.0 and more) */
     if ((db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX)
         return HXQ_FORMAT_SAVED_IX; /* (7.0 is 6.0 and more) */
-    if (db->opt.clock || db->major >= HXQ_FORMAT_EXPIRY)
+    if (db->major >= HXQ_FORMAT_EXPIRY)
         return HXQ_FORMAT_EXPIRY;
     return db->opt.compress_min || db->major >= HXQ_FORMAT_COMPRESSED ? HXQ_FORMAT_COMPRESSED
                                                                       : HXQ_FORMAT_MAJOR;
@@ -1595,6 +1598,12 @@ static int reserved(const void *key, uint32_t klen)
     return key && klen > 0 && ((const uint8_t *)key)[0] == 0;
 }
 
+/* A document's key (00 'd' ...; a namespace's is 00 'n' ...). */
+static int is_doc_key(const uint8_t *key, uint32_t klen)
+{
+    return klen >= 2 && key[0] == 0 && key[1] == 'd';
+}
+
 hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
                    const void *val, uint32_t vlen)
 {
@@ -1684,6 +1693,8 @@ hxq_status hxq_purge_step(hxq_db *db, uint64_t budget, uint64_t *purged, int *do
             s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, db->purge_key, r.klen);
             if (s == HXQ_OK)
                 s = hxq__index_find(db->ix, db->purge_key, r.klen, &live);
+            if (s == HXQ_OK && is_doc_key(db->purge_key, r.klen))
+                live = 0; /* a document: the documents layer's to purge */
             if (s == HXQ_OK && live == off) { /* the key's own: expired? */
                 s = hide_expired(db, off, hdr, &r);
                 if (s == HXQ_NOT_FOUND) {
@@ -1887,6 +1898,17 @@ static hxq_status hide_expired(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_R
     if (s == HXQ_OK && crc != r->crc)
         s = HXQ_E_CORRUPT;
     return s == HXQ_OK ? HXQ_NOT_FOUND : s;
+}
+
+/* hide_expired for a copy (a compaction's, a snapshot's): a document is
+ * copied expired or not, for the copy's collections and indexes to hold it
+ * as the database's do, until a purge. */
+static hxq_status leave_out_expired(hxq_db *db, uint64_t off,
+                                    const uint8_t hdr[HXQ_RECORD_HEADER_SIZE], const hxq_record *r)
+{
+    if (is_doc_key(db->keybuf, r->klen))
+        return HXQ_OK;
+    return hide_expired(db, off, hdr, r);
 }
 
 /* May a key of this handle's have expired? (6.0, with a clock) */
@@ -3469,15 +3491,17 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
     c->how = how;
     s = new_index(db, &c->dst, &c->nix);
     if (s == HXQ_OK) {
-        /* a clock, or expiring records: 6.0 (compressed records stay so,
-         * and plain ones from compress_min on are squeezed); compress_min:
-         * 5.0, every value from it on compressed where that pays; else
-         * 4.1, every value plain (readable by 4.x hxql again) */
-        c->major = (db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX
+        /* a clock: 8.0; saved indexes: 7.0; expiring records: 6.0
+         * (compressed records stay so, and plain ones from compress_min on
+         * are squeezed); compress_min: 5.0, every value from it on
+         * compressed where that pays; else 4.1, every value plain
+         * (readable by 4.x hxql again) */
+        c->major = db->opt.clock || db->major >= HXQ_FORMAT_DOC_EXPIRY ? HXQ_FORMAT_DOC_EXPIRY
+                   : (db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX
                        ? HXQ_FORMAT_SAVED_IX
-                   : db->opt.clock || db->major >= HXQ_FORMAT_EXPIRY ? HXQ_FORMAT_EXPIRY
-                   : db->opt.compress_min                         ? HXQ_FORMAT_COMPRESSED
-                                                                  : HXQ_FORMAT_MAJOR;
+                   : db->major >= HXQ_FORMAT_EXPIRY ? HXQ_FORMAT_EXPIRY
+                   : db->opt.compress_min           ? HXQ_FORMAT_COMPRESSED
+                                                    : HXQ_FORMAT_MAJOR;
         hxq__header_encode_epoch(hdr, c->major, db->epoch + 1); /* a new epoch */
         s = dst_append(&c->dst, hdr, sizeof hdr, &c->at);
         if (s != HXQ_OK)
@@ -3606,7 +3630,7 @@ static hxq_status cp_record(hxq_db *db, uint64_t *size)
         uint32_t sv = r.vlen;
         if (s == HXQ_NOT_FOUND || live != off)
             return HXQ_OK; /* deleted, or overwritten later */
-        s = hide_expired(db, off, hdr, &r);
+        s = leave_out_expired(db, off, hdr, &r);
         if (s == HXQ_NOT_FOUND) { /* expired: left out, as a delete would be */
             c->dropped++;
             s = hxq__index_find(c->nix, db->keybuf, r.klen, NULL);
@@ -3981,7 +4005,7 @@ static hxq_status snap_copy_record(hxq_snap *sn, uint64_t *size)
         sn->copy.keys--; /* replaced by the snapshot's own position */
         return HXQ_OK;
     }
-    s = hide_expired(db, off, hdr, &r);
+    s = leave_out_expired(db, off, hdr, &r);
     if (s == HXQ_NOT_FOUND) {
         sn->copy.keys--; /* expired: left out */
         return HXQ_OK;
@@ -4244,8 +4268,28 @@ hxq_status hxq__db_offset(hxq_db *db, const void *key, uint32_t klen, uint64_t *
     return hxq__index_find(db->ix, key, klen, off);
 }
 
+static hxq_status read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
+                          void *val, uint32_t cap, uint32_t *vlen, int live);
+
 hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
                            void *val, uint32_t cap, uint32_t *vlen)
+{
+    return read_at(db, off, key, klen, val, cap, vlen, 0);
+}
+
+hxq_status hxq__db_read_live_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
+                                void *val, uint32_t cap, uint32_t *vlen)
+{
+    return read_at(db, off, key, klen, val, cap, vlen, 1);
+}
+
+int hxq__db_has_clock(const hxq_db *db)
+{
+    return db->opt.clock != NULL;
+}
+
+static hxq_status read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
+                          void *val, uint32_t cap, uint32_t *vlen, int live)
 {
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
@@ -4271,6 +4315,8 @@ hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *kle
         s = st_read(db, kat, key, r.klen);
     if (s == HXQ_OK)
         s = read_value(db, off, hdr, &r, val); /* (the key's CRC too) */
+    if (s == HXQ_OK && live)
+        s = hide_expired(db, off, hdr, &r); /* (its CRC again, only if expired) */
     if (s == HXQ_OK)
         *klen = r.klen;
     return s;

@@ -631,7 +631,8 @@ HXTEST(newer_format_and_smaller_limits)
     o.max_value_len = 2; /* "one" is 3 */
     HXCHECK_EQ_INT(hxq_open(p, &o, &db), HXQ_E_TOO_LARGE);
 
-    img[8] = 8; /* major 8 (5: compressed values; 6: expiry; 7: saved indexes) ... */
+    img[8] = 9; /* major 9 (5: compressed values; 6: expiry; 7: saved indexes;
+                    8: documents that expire) ... */
     {
         /* ... with a valid header CRC (CRC32C of bytes 0..27, computed bitwise) */
         uint32_t c = 0xFFFFFFFFu;

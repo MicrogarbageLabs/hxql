@@ -51,11 +51,12 @@ uint64_t hxq__get_u64(const uint8_t *p);
  * the concatenation. */
 uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 
-#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 6 are read */
+#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 8 are read */
 #define HXQ_FORMAT_COMPRESSED 5 /* 5.0: a database that compresses values */
 #define HXQ_FORMAT_EXPIRY 6     /* 6.0: a database with a clock: keys may expire */
 #define HXQ_FORMAT_SAVED_IX 7   /* 7.0: checkpoints may save documents' indexes */
-#define HXQ_FORMAT_MAJOR_MAX 7
+#define HXQ_FORMAT_DOC_EXPIRY 8 /* 8.0: 7.0, and documents may expire */
+#define HXQ_FORMAT_MAJOR_MAX 8
 #define HXQ_REC_COMPRESSED 0x01 /* record flags (5.0): a PUT's value is compressed:
                                    u32 its length, then the stream (hxq_lz.c) */
 #define HXQ_REC_EXPIRES 0x02    /* (6.0): a PUT's stored value starts with its
@@ -499,6 +500,12 @@ hxq_status hxq__db_offset(hxq_db *db, const void *key, uint32_t klen, uint64_t *
  * there: HXQ_E_CORRUPT. */
 hxq_status hxq__db_read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
                            void *val, uint32_t cap, uint32_t *vlen);
+/* hxq__db_read_at for a reader: HXQ_NOT_FOUND (after the CRC holds) if the
+ * record has expired by the handle's clock. */
+hxq_status hxq__db_read_live_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen,
+                                void *val, uint32_t cap, uint32_t *vlen);
+/* Does the handle have a clock (expiring writes need one)? */
+int hxq__db_has_clock(const hxq_db *db);
 
 /* For a change feed (hxq_feed.c): the log's epoch and the end of its last
  * synced marker. HXQ_E_IO on a failed handle, HXQ_E_FORMAT before format 2

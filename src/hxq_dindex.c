@@ -295,7 +295,7 @@ static hxq_status fill(hxq_docs *d, hxq__collection *c, hxq__dix **fresh)
     uint32_t kl, vl;
     hxq_status s;
     hxq__buf_init(&v, d->mem);
-    s = hxq__docs_iter(d, c->name, c->len, &it);
+    s = hxq__docs_iter(d, c->name, c->len, 1, &it); /* expired ones too */
     while (s == HXQ_OK && (s = hxq_iter_next(it, &kp, &kl, &vl)) == HXQ_OK) {
         uint64_t off = hxq__iter_offset(it);
         if (!hxq__docs_in_coll((const uint8_t *)kp, kl, c->name, c->len))

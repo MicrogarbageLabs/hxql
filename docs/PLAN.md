@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1623,3 +1623,77 @@ Decided (2026-12-22): Phase 18 is **saved indexes kept by compactions**. Since P
     Mutation checks: 7 of 8 planted bugs caught, two only after checks were added for them (the bytes kept after the docs open used them, and freed with the wrong size by a plain compaction). The one that survives cannot change a result: a refresh to a compacted file that drops the temporary handle's bytes makes the reader read the section again.
 
 Not in this phase: saving indexes in a snapshot's copy (it has no indexes of its own to map), and saving the ordered index of keys.
+
+## 25. Phase 19: document expiry
+
+Decided (2026-12-23): Phase 19 is **document expiry**: a document written with an expiry time, after which it is absent from every read of the documents layer, until a purge deletes it as an ordinary document delete (which counts, indexes, shared readers, the feed, replicas and snapshots then see). For readings, sessions and events that are worthless after a while, kept as documents to be queried. It is Phase 15's key expiry, carried up to documents: the same clock, the same record, the same purge walk. As before, the choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### Why a format step: 8.0
+
+* **The record is 6.0's**: a document written with an expiry is an expiring PUT of its key (flags bit 1, the u64 expiry before the value). Nothing new is written.
+* **But an older reader would get it wrong**: it hides an expired document from gets and scans, but not from an index's candidates, and its compaction leaves the record out while the checkpoint's counts and indexes still have it. Readers accept any minor, so this takes a major: **8.0**, "documents may expire", made as 6.0 and 7.0 were:
+  * a new database opened with a clock is created as 8.0 (it was 6.0) *(default)*;
+  * an older database refuses expiring document writes (`HXQ_E_FORMAT`) until a compaction with a clock rewrites it as 8.0;
+  * hxql reads 1.0 to 8.0. 8.0 is 7.0 and more, so its checkpoints save the built indexes, as with `HXQ_OPEN_SAVE_INDEXES` *(default; the other way is a header flag, which older readers ignore)*.
+* **Plain keys are unchanged**: `hxq_put_expiring` works on 6.0, 7.0 and 8.0 as before.
+
+### Writing
+
+* `hxq_doc_put_expiring(docs, coll, id, idlen, doc, len, expires)` and `hxq_doc_insert_expiring(...)`, with `_json` forms of both *(default: four calls, so readings with number ids need no id of their own)*. A plain put of the same id replaces the document with one that never expires. In a transaction too.
+* `hxq_doc_expires(docs, coll, id, idlen, &at)`: 0 for a document that never expires, `HXQ_NOT_FOUND` for one that is absent or has expired (as `hxq_expires`).
+* A metadata key (a collection's index declarations) never expires.
+* No clock: `HXQ_E_INVALID`, as for keys.
+
+### Reading
+
+* **Expired means `clock() >= expires`**, when a read looks at the document, as for keys; time going back brings one back until it is purged.
+* **Every read path hides an expired document**: `hxq_doc_get` and `_get_json`, scans, queries (filters, orders, limits and offsets, on an index or not), document snapshots (their gets, scans, queries and copies), shared readers, and the tool. `docs/QUERY.md` says so: an expired document is not in its collection.
+* **Indexes hold expired documents until a purge** *(default)*: an index lists every document record, expired or not; a query reads each candidate's record anyway, and drops an expired one there. So a build, a saved index, a kept (mapped) index and one kept up to date write by write all agree (`hxq_index_check` stays exact), and an index still never changes a query's results.
+* **Counts include expired documents until a purge** *(default)*: `hxq_coll_info` and `hxq_coll_at`, as `hxq_count` does for keys. Counting exactly would read every expiring record at every count.
+* **Internal reads see everything**: a delete or an overwrite of an expired document takes its old values out of the indexes, and a refresh, a note, an index build and a compaction's mapping all read expired records as they are.
+
+### Compaction and purging
+
+* **A compaction keeps expired documents** *(default)*: it leaves out expired plain keys as before, but a document's record is copied, so the copy's counts and indexes (kept by mapping, milestone 45) stay whole. Only a purge removes an expired document.
+* **`hxq_docs_purge_step(docs, budget, &purged, &done)`** is `hxq_purge_step` for a database with a docs handle attached: the same walk, and for each expired document whose live record it meets, a document delete through the layer (count, indexes, the feed); expired plain keys as before. `hxq_purge_step` leaves keys starting 00 alone, so it never deletes a document behind the layer's back.
+* **Automatic purging**: with `purge_step_bytes`, a document write runs a docs purge step after it, as a put runs a key purge step.
+* `purged` in `hxq_stats` counts documents too.
+
+### The tool
+
+* `doc-put` and `doc-insert` take `--expires T` and `--ttl N`, as `put` does; `doc-get` hides an expired document; `purge` purges documents too in a docs build; `export` writes `"expires": T` on a document that has one, and `import` keeps it; `info` counts the expiring documents per collection.
+
+### Milestones (each a separate commit)
+
+47. **Expiring documents**: format 8.0, the four calls and `hxq_doc_expires`, every read path hiding expired documents, indexes and counts holding them, compactions keeping them, internal reads seeing them; `QUERY.md`; the tool's `--expires`, `--ttl`, `export` and `import`. Tests:
+    * `tests/docexpire.c` (new): a model of documents with expiries and a test clock moved both ways, through random puts (a third expiring, some already past), deletes, overwrites, index declarations and drops, transactions (some rolled back), compactions (whole and in steps) and reopens: gets, expiries, scans, counts and random queries (against `tests/query_model.h`, which learns expiry), each on a database with indexes too; a document snapshot held over rounds against its moment; every allocation failing in expiring writes;
+    * `tests/query.c`: its random filters and orders over a collection with expired documents, in the QL too, with and without indexes;
+    * `tests/docckpt.c`: saved and kept indexes holding expired documents are the build's, and `hxq_index_check` passes;
+    * `tests/format.c`: the 8.0 header pinned, an expiring document's record, older readers refusing 8.0;
+    * `tests/crash.c`: expiring documents through power cuts; `tests/tool.c`: the new flags, export and import.
+
+    Done. The store's part is in `src/hxq_db.c` (8.0, copies keeping documents, the key purge leaving them, `hxq__db_read_live_at`), the layer's in `src/hxq_doc.c`, `src/hxq_query.c` and `src/hxq_dindex.c`. Changes and findings:
+    * **Indexes, counts and drops read everything; readers do not.** The layer's iterator takes `all`: an index build, a collection's drop and the count of a full read see expired documents (the store's `hxq__iter_show_all`), a scan or a query does not. A query's index candidates are read with `hxq__db_read_live_at`, which says `HXQ_NOT_FOUND` for an expired one after its CRC holds.
+    * **A write asks the key index, not `hxq_exists`**, whether its document was there: an overwrite of an expired document is not a new one for the count.
+    * **A delete of an expired document deletes its record** (`HXQ_OK`), as `hxq_delete` does for a key, so the count follows.
+    * **A document is a key starting 00 'd'.** A first version kept every key starting 00 through compactions, and the namespaces' model test caught it: a namespace's keys (00 'n') expire as plain keys do.
+    * **A bug the expiring rounds of `tests/query.c` found:** an index entry of an expired document was passed over inside the call that gives one candidate, so a grouped order (an index's order, a group of equal keys at a time) ran on into the next group and placed its first document among the last group's. The call now gives one entry each time, an expired one as no candidate.
+    * **The key purge leaves documents alone already** (planned for milestone 48): with `purge_step_bytes` it would otherwise delete expired documents behind the layer's back.
+    * **A clock means 8.0, for keys too.** A 6.0 or 7.0 database compacted by a handle with a clock becomes 8.0; so does one the tool compacts, since it opens every 6.0 and later database with its clock. Old tests that expected 6.0 for a clock now expect 8.0, and `tests/format.c` pins the 8.0 header as what such a database writes.
+    * `tests/docckpt.c` was not changed: `tests/docexpire.c` checks that saved and kept indexes holding expired documents are the build's (a compaction's copy, opened from its checkpoint). The expiring document's record is 6.0's, pinned already.
+    * **The tool**: `doc-put` and `doc-insert` take `--expires` and `--ttl`; `find` and `export` write `"expires"` after the document, and `import` keeps it (and says `--clock` without one); `collections` and `info` count the visible documents that expire, by a scan, when the tool has a clock.
+
+    Tests:
+    * `tests/docexpire.c` (new, 6): four runs of 900 random steps (two compressed) of puts, inserts, deletes, index declarations and drops, builds, transactions (some rolled back), 130 compactions (half in steps with writes between), reopens and snapshots, the clock moved both ways: gets, expiries, counts, scans, "e"'s inserts, every built index against a build, and random queries (some in the QL; 669 on an index) against the model, a held snapshot against its moment (84 checks); the rules (a 4.1 and a 7.0 database refusing expiring documents until a compaction, a drop taking expired documents too); the key purge and a compaction keeping documents, with the copy's checkpoint; a document snapshot's copy keeping them; a shared reader; every allocation failing in expiring writes and a query (41 points).
+    * `tests/query.c`: expiring rounds in both random tests (16,197 expired documents hidden across their queries, on indexes and not).
+    * `tests/crash.c`: a third of the documents' power-cut runs write expiring documents (2,315), some already expired.
+    * `tests/tool.c`: `expiring_documents`; `tests/format.c`, `tests/kv.c`, `tests/expire.c`: 8.0.
+
+    Mutation checks: 15 of 16 planted bugs caught, three only after tests were added for them (a drop that leaves expired documents behind, a snapshot's copy that leaves them out, and no format check, which only a 6.0 or 7.0 database shows: the store refuses any expiry below 6.0). The one that survives cannot change a result: `hxq_doc_expires` without its collection check, since a collection that is not there has no document keys.
+48. **Purging documents**: `hxq_docs_purge_step`, `hxq_purge_step` leaving documents alone, automatic purging, the tool's `purge`. Tests:
+    * `tests/docexpire.c`: purge steps of random budgets between random writes, the model following (only expired documents go; after a whole pass, counts are exactly the visible documents, and every index the build's); a shared reader following the purge's deletes; a replica (its docs open) following the feed; a snapshot taken before a purge still seeing what it saw; automatic purging over many short-lived readings; every allocation failing in steps;
+    * `tests/crash.c`: power cuts in the middle of a docs purge pass;
+    * `tests/tool.c`: `purge` on documents;
+    * README, FORMAT.md (8.0), AGENTS.md, an example (`examples/doc_readings.c`: readings that expire, purged as they go).
+
+Not in this phase: expiry for a whole collection (a default TTL), relative expiry, exact counts of the visible documents, and an index of expiry times (a purge still walks the log).

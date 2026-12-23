@@ -227,7 +227,11 @@ HXTEST(header_versions)
     reseal(b);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
 
-    hxq__put_u16(b + 8, 8); /* a newer major is refused */
+    hxq__put_u16(b + 8, 8); /* and 8 (documents that expire) */
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+
+    hxq__put_u16(b + 8, 9); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -770,6 +774,14 @@ static const uint8_t golden_header6[HXQ_HEADER_SIZE] = {
     0x00, 0x00, 0x00, 0x00, 0xDE, 0xEA, 0xEE, 0x4A, /* reserved, CRC */
 };
 
+/* 8.0 (milestone 47): what a database with a clock is made as now. */
+static const uint8_t golden_header8[HXQ_HEADER_SIZE] = {
+    0x48, 0x58, 0x51, 0x4C, 0x44, 0x42, 0x00, 0x01, /* HXQLDB 00 01 */
+    0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* major 8, minor 0, flags 0 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* epoch 0 */
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x10, 0x95, 0x46, /* reserved, CRC */
+};
+
 /* PUT "key" = "abc", expiring at 0x0102030405060708: flags 2, vlen 11. */
 static const uint8_t golden_expiring[HXQ_RECORD_HEADER_SIZE + 3 + 11] = {
     0x01, 0x02, 0x03, 0x00, 0x0B, 0x00, 0x00, 0x00, /* op 1, flags 2, klen 3, vlen 11 */
@@ -797,6 +809,15 @@ HXTEST(expiring_record_golden)
     HXCHECK_EQ_MEM(b, golden_header6, HXQ_HEADER_SIZE);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
     HXCHECK(h.major == 6 && h.minor == 0 && h.epoch == 0);
+    hxq__header_encode(b, 8);
+    HXCHECK_EQ_MEM(b, golden_header8, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK(h.major == 8 && h.minor == 0 && h.epoch == 0);
+    HXREQUIRE_EQ_INT(hxq__record_encode_pre(rec, HXQ_OP_PUT, HXQ_REC_EXPIRES, 0, "key", 3, pre,
+                                            8, "abc", 3),
+                     HXQ_OK);
+    HXCHECK_EQ_INT(hxq__record_decode(rec, 8, 1024, 1 << 20, sizeof golden_expiring, &r),
+                   HXQ_OK); /* (8.0 reads 6.0's record) */
     HXREQUIRE_EQ_INT(hxq__record_encode_pre(rec, HXQ_OP_PUT, HXQ_REC_EXPIRES, 0, "key", 3, pre,
                                             8, "abc", 3),
                      HXQ_OK);
@@ -838,8 +859,9 @@ HXTEST(expiring_record_golden)
                    HXQ_E_INVALID);
 }
 
-/* What a database with a clock writes: the 6.0 header, then exactly the
- * golden record; it reads back until its time, and then not. */
+/* What a database with a clock writes: the 8.0 header (6.0 before
+ * milestone 47), then exactly the golden record; it reads back until its
+ * time, and then not. */
 HXTEST(a_database_with_a_clock_writes_it)
 {
     hxq_storage st;
@@ -858,7 +880,7 @@ HXTEST(a_database_with_a_clock_writes_it)
     HXREQUIRE_EQ_INT(st.size(st.ctx, &size), 0);
     HXREQUIRE(size >= HXQ_HEADER_SIZE + sizeof golden_expiring);
     HXREQUIRE_EQ_INT(st.read(st.ctx, 0, img, HXQ_HEADER_SIZE + sizeof golden_expiring), 0);
-    HXCHECK_EQ_MEM(img, golden_header6, HXQ_HEADER_SIZE);
+    HXCHECK_EQ_MEM(img, golden_header8, HXQ_HEADER_SIZE);
     HXCHECK_EQ_MEM(img + HXQ_HEADER_SIZE, golden_expiring, sizeof golden_expiring);
     HXREQUIRE_EQ_INT(hxq_get(db, "key", 3, v, sizeof v, &n), HXQ_OK);
     HXCHECK(n == 3 && memcmp(v, "abc", 3) == 0);

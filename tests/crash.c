@@ -592,7 +592,17 @@ typedef struct
 {
     int coll, id, del; /* id < DOC_IDS: "i<id>"; else number id id-DOC_IDS+1 */
     char json[48];
+    uint64_t exp; /* expires at (milestone 47; the clock stands at DOC_NOW) */
 } doc_write;
+
+#define DOC_NOW 1000
+static int doc_expiring; /* writes of expiring documents */
+
+static uint64_t doc_clock(void *ctx)
+{
+    (void)ctx;
+    return DOC_NOW;
+}
 
 static doc_write dw[DOC_MAXW];
 static char dallowed[DOC_MAXW + 1]; /* prefixes that end outside a transaction */
@@ -607,7 +617,7 @@ static void doc_replay(int n, char json[2][DOC_IDS + DOC_MAXW][48])
     int i;
     memset(json, 0, sizeof(char[2][DOC_IDS + DOC_MAXW][48]));
     for (i = 0; i < n; i++) {
-        if (dw[i].del)
+        if (dw[i].del || (dw[i].exp && dw[i].exp <= DOC_NOW)) /* (expired: hidden) */
             json[dw[i].coll][dw[i].id][0] = 0;
         else
             memcpy(json[dw[i].coll][dw[i].id], dw[i].json, 48);
@@ -729,6 +739,8 @@ static void doc_trial(uint32_t seed)
     hxq_docs *d = NULL;
     int nw = 0, synced = 0, steps, i, j, found = -1;
     int in_txn = 0, txn_from = 0, compacted = 0;
+    int expiring = seed % 3 == 2; /* documents may expire: a clock, 8.0 */
+    int saving = seed % 2 || expiring; /* (8.0 is 7.0 and more) */
     uint64_t next[2] = { 1, 1 }, next_saved[2] = { 1, 1 };
     medium *cur = &live_m, *inc = NULL; /* inc: a compaction in steps' copy */
 
@@ -743,10 +755,12 @@ static void doc_trial(uint32_t seed)
                                    nearly every sync */
     if (seed % 2)
         o.flags = HXQ_OPEN_SAVE_INDEXES; /* (7.0: checkpoints save "n" too) */
+    if (expiring)
+        o.clock = doc_clock;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
-    if (seed % 2) { /* built now, so that it is kept up to date and saved */
+    if (saving) { /* built now, so that it is kept up to date and saved */
         hxq_query *q = NULL;
         hxq_cursor *qc = NULL;
         HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
@@ -808,7 +822,7 @@ static void doc_trial(uint32_t seed)
                 compacted = 1;
                 /* a built index is kept (7.0), mapped into the copy */
                 HXREQUIRE_EQ_INT(hxq_index_state(d, "c", 0, &flags, NULL), HXQ_OK);
-                if (seed % 2 && before) {
+                if (saving && before) {
                     HXCHECK_EQ_UINT(flags, HXQ_INDEX_BUILT);
                     HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
                     doc_kept++;
@@ -845,6 +859,7 @@ static void doc_trial(uint32_t seed)
             run_ql(d, "n > 500", NULL, NULL, 0);
         w->coll = (int)(rnd() % 2);
         w->del = 0;
+        w->exp = expiring && rnd() % 2 ? (rnd() % 2 ? DOC_NOW / 2 : 2 * DOC_NOW) : 0;
         snprintf(w->json, sizeof w->json, "{\"n\":%u,\"pad\":\"%0*d\"}", rnd() % 1000,
                  (int)(rnd() % 20), 0);
         if (r < 4) { /* delete one that may or may not be there */
@@ -855,15 +870,19 @@ static void doc_trial(uint32_t seed)
             w->del = 1;
         } else if (r < 6) {
             uint64_t got = 0;
-            HXREQUIRE_EQ_INT(hxq_doc_insert_json(d, dcoll[w->coll], w->json,
-                                                 strlen(w->json), &got, NULL), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_doc_insert_json_expiring(d, dcoll[w->coll], w->json,
+                                                          strlen(w->json), w->exp, &got, NULL),
+                             HXQ_OK);
+            doc_expiring += w->exp != 0;
             HXREQUIRE_EQ_UINT(got, next[w->coll]);
             w->id = DOC_IDS + (int)(next[w->coll]++ - 1);
         } else {
             w->id = (int)(rnd() % DOC_IDS);
             doc_id(w->id, key, &kl);
-            HXREQUIRE_EQ_INT(hxq_doc_put_json(d, dcoll[w->coll], key, kl, w->json,
-                                              strlen(w->json), NULL), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_doc_put_json_expiring(d, dcoll[w->coll], key, kl, w->json,
+                                                       strlen(w->json), w->exp, NULL),
+                             HXQ_OK);
+            doc_expiring += w->exp != 0;
         }
         nw++;
         dallowed[nw] = !in_txn;
@@ -880,6 +899,8 @@ static void doc_trial(uint32_t seed)
     hxq_options_init(&o);
     o.storage = &st;
     o.flags = rnd() % 2 ? HXQ_OPEN_READONLY : 0;
+    if (expiring)
+        o.clock = doc_clock;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     {
         uint64_t so;
@@ -927,8 +948,10 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
     HXREQUIRE(live_m.data && alt_m.data && crashed_m.data);
     for (seed = 1; seed <= 1500; seed++)
         doc_trial(seed * 2246822519u);
-    hxtests_note("%d documents' compactions in steps, %d cut in the middle",
-                 doc_compactions, doc_compaction_cut);
+    hxtests_note("%d documents' compactions in steps, %d cut in the middle; %d expiring "
+                 "document writes",
+                 doc_compactions, doc_compaction_cut, doc_expiring);
+    HXCHECK(doc_expiring > 500);
     HXCHECK(doc_compactions > 50 && doc_compaction_cut > 50);
     hxtests_note("indexes: %d kept by compactions; %d loaded after a cut, %d of them on a "
                  "compaction's copy",

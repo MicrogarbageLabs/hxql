@@ -1,4 +1,4 @@
-# hxql on-disk format, version 7.0
+# hxql on-disk format, version 8.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -22,14 +22,19 @@ which every reader before 6.0 refuses, marks a PUT whose stored value
 starts with the time it expires (Expiring keys, below). Version 7.0 lets a
 checkpoint's documents section carry the **documents' built indexes**, in
 a form of the section every reader before 7.0 refuses (In checkpoints,
-under Documents, below). Everything else is unchanged. hxql writes new
-databases as 4.1, as 5.0 when it is asked to compress values, as 6.0 when
-it is given a clock, or as 7.0 when it is asked to save indexes; it still
-reads and
-writes 1.0, 2.0 and 3.0 files as what they are (1.0 without markers, only
-3.0 with transactions, none of them with checkpoints or epochs; only 5.0
-and 6.0 with compressed values, and only 6.0 with expiring keys). Where
-the versions differ, this document says so.
+under Documents, below). Version 8.0 lets **documents expire**: their
+records are 6.0's expiring PUTs, but a reader before 8.0 would hide an
+expired document in some reads and not others, and compact it away under
+its collection's count (Expiring documents, under Documents, below); 8.0
+is 7.0 and more. Everything else is unchanged. hxql writes new
+databases as 4.1, as 5.0 when it is asked to compress values, as 7.0 when
+it is asked to save indexes, or as 8.0 when it is given a clock (it wrote
+6.0 then before 8.0 existed). It still reads and writes every older file
+as what it is: 1.0 without markers, only 3.0 and later with transactions,
+1.0 to 3.0 without checkpoints or epochs, only 5.0 and later with
+compressed values, only 6.0 and later with expiring keys, and only 8.0
+with expiring documents. Where the versions differ, this document says
+so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
 `src/hxq_db.c` (the scan and the index). `tests/format.c` pins the example
@@ -64,8 +69,8 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes (1, 2 or 3 for an older file) |
-| 10 | 2 | format minor | 1 for 4.1; 0 for 5.0, 6.0, 7.0 and any older file |
+| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too (1, 2 or 3 for an older file) |
+| 10 | 2 | format minor | 1 for 4.1; 0 for 5.0, 6.0, 7.0, 8.0 and any older file |
 | 12 | 4 | flags | 0 |
 | 16 | 8 | epoch (4.1 and later) | 0 for a new database; reserved, 0, before 4.1 |
 | 24 | 4 | reserved | 0 |
@@ -75,7 +80,7 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1 to 7, the format is unknown:
+3. If the major is anything other than 1 to 8, the format is unknown:
    refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
    newer major this way: a 2.0 reader would otherwise apply the writes of
    transactions that never committed.
@@ -216,7 +221,8 @@ time or later: every read hides it, until a DELETE of the key, or a newer
 PUT, takes its place in the stream. A reader without a clock never treats
 a key as expired. A record that has expired is still a record: the key
 index holds it, and a checkpoint names it, as any PUT. A compaction (below)
-leaves out the PUTs that have expired by its own clock when it copies them,
+leaves out the PUTs that have expired by its own clock when it copies them
+(but not a document's, 8.0: Expiring documents, below),
 as it leaves out deleted keys; one that has already copied an older value
 of the key writes a DELETE for it in the copy. Purging an expired key is
 an ordinary DELETE record: nothing in the stream says why it was written.
@@ -559,7 +565,7 @@ is a document of the collection, before the checkpoint, whose value at the
 path has that key. A reader that starts from the checkpoint may build the
 index from them, reading no document, and then apply the records after
 the checkpoint as for the rest. A reader before 7.0 refuses a sixth
-element. hxql saves the indexes built in the checkpoints of the stream
+element (8.0 is 7.0 and more: the same). hxql saves the indexes built in the checkpoints of the stream
 itself, and in a compaction's copy, whose checkpoint has each entry's
 offset in the copy (the record of the same key there); never in a
 snapshot's copy.
@@ -580,6 +586,18 @@ saved:
 handle is attached to the writer, which is then what that handle knows;
 and in the checkpoint of a document snapshot's copy, where it is the
 collections as the snapshot had them.
+
+**Expiring documents (8.0).** A document key's PUT may expire (record
+flag bit 1, as for any key: Expiring keys, above). A reader with a clock
+then treats the document as absent once its clock reads that time, in
+every read: by its key, in its collection's documents, and among an
+index's entries. But it is still a record of its collection until a
+DELETE of its key or a newer PUT takes its place: the collection's count
+in a checkpoint's section counts it, a saved index has its entry, and a
+compaction copies it (unlike an expired plain key) with the rest of its
+collection, so that the copy's section and indexes stay true. Only a
+DELETE removes it (hxql's documents purge writes one). A writer before
+8.0 never writes such a PUT, and a reader before 8.0 refuses the stream.
 
 **The CBOR subset.** A document is one CBOR data item (RFC 8949), a map at
 the top, made of: unsigned and negative integers (values from -2^63 to

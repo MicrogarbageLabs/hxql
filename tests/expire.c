@@ -292,7 +292,7 @@ static void against_a_model(uint32_t compress_min)
     HXREQUIRE_EQ_INT(open_db(compress_min, 1, NULL, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(open_db(0, 1, NULL, &rep), HXQ_OK); /* a replica */
     HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-    HXCHECK_EQ_UINT(st.format_major, 6);
+    HXCHECK_EQ_UINT(st.format_major, 8); /* (6.0 before milestone 47) */
     for (round = 0; round < 80; round++) {
         int k;
         churn(db, &now_m, 10 + (int)(rnd() % 20));
@@ -345,7 +345,7 @@ static void against_a_model(uint32_t compress_min)
             compactions++;
             matches(db, &now_m);
             HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-            HXCHECK_EQ_UINT(st.format_major, 6);
+            HXCHECK_EQ_UINT(st.format_major, 8); /* (6.0 before milestone 47) */
         }
     }
     hxtests_note("%d compactions; %d keys seen expired and not yet removed", compactions,
@@ -425,7 +425,7 @@ HXTEST(rules)
     HXCHECK_EQ_INT(hxq_expires(db, "zz", 2, &at), HXQ_NOT_FOUND);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
     /* an older database, opened with a clock: plain puts only, until a
-     * compaction (with the clock) makes it 6.0 */
+     * compaction (with the clock) makes it 8.0 (6.0 before milestone 47) */
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
     hxq_options_init(&o);
     o.storage = &ram;
@@ -458,7 +458,7 @@ HXTEST(rules)
         HXREQUIRE_EQ_INT(hxq_compact_to(old, &next), HXQ_OK);
     }
     HXREQUIRE_EQ_INT(hxq_get_stats(old, &st), HXQ_OK);
-    HXCHECK_EQ_UINT(st.format_major, 6);
+    HXCHECK_EQ_UINT(st.format_major, 8); /* (6.0 before milestone 47) */
     HXCHECK_EQ_INT(hxq_put_expiring(old, "e", 1, "2", 1, 200), HXQ_OK);
     HXCHECK_EQ_INT(hxq_get(old, "e", 1, buf, sizeof buf, &n), HXQ_OK);
     now = 200; /* the moment it expires */
@@ -478,7 +478,7 @@ HXTEST(rules)
     HXCHECK_EQ_INT(hxq_replicate(old, rep, 0, NULL), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_exists(rep, "f", 1), HXQ_NOT_FOUND); /* (nothing of it stayed) */
     HXCHECK_EQ_INT(hxq_close(rep), HXQ_OK);
-    /* a 6.0 database opened without a clock: nothing expires there */
+    /* an 8.0 database opened without a clock: nothing expires there */
     now = 99999;
     HXCHECK_EQ_INT(hxq_close(old), HXQ_OK);
 }

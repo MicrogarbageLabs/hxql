@@ -113,6 +113,15 @@ its milestones in order, one commit each.
   follows), and a whole pass leaves `hxq_count` exactly the visible keys.
   `tests/format.c` pins a 6.0 record; `tests/crash.c` and `tests/nomem.c`
   (its `ON_RAM_COMPRESSED` runs, which have a clock) cover it too.
+- `tests/docexpire.c` covers document expiry (format 8.0; a docs build
+  only) against a model with a test clock moved both ways: gets, expiries,
+  scans, snapshots and random queries (`tests/query_model.h` knows expiry)
+  hide exactly the expired documents, on an index or not, while counts and
+  indexes hold them (each index entry for entry the build's) through
+  transactions, compactions (which keep expired documents) and reopens; a
+  reference database without a clock gives the canonical bytes.
+  `hxq_purge_step` must never delete a document. `tests/query.c` has
+  expiring rounds too, and `tests/crash.c` expiring documents.
 - `tests/lz.c` covers the value codec (format 5.0): round trips, pinned
   streams, and a decoder that stays in bounds on any input (fuzzed, under
   the sanitizers). `tests/compress.c` runs a model with compression on

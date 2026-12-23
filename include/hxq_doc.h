@@ -226,6 +226,34 @@ hxq_status hxq_doc_insert_json(hxq_docs *docs, const char *coll,
                                const char *json, size_t len, uint64_t *id,
                                size_t *err_at);
 
+/*
+ * Expiring documents (format 8.0; the database needs a clock,
+ * hxq_options.clock in hxql.h): as hxq_doc_put, _put_json, _insert and
+ * _insert_json, the document expiring at `expires` (the clock's units; 0:
+ * never). From when clock() >= expires, every read hides it: gets, scans,
+ * queries (on an index or not), document snapshots, shared readers. Its
+ * collection's count and its indexes still hold it until a purge deletes
+ * it (as hxq_count does for an expired key), and a compaction keeps it.
+ * A plain put of the same id replaces it with one that never expires, and
+ * a delete deletes it (HXQ_OK). No clock: HXQ_E_INVALID; a database before
+ * 8.0: HXQ_E_FORMAT (until a compaction with a clock converts it).
+ */
+hxq_status hxq_doc_put_expiring(hxq_docs *docs, const char *coll, const void *id,
+                                uint32_t idlen, const void *doc, size_t len, uint64_t expires);
+hxq_status hxq_doc_put_json_expiring(hxq_docs *docs, const char *coll, const void *id,
+                                     uint32_t idlen, const char *json, size_t len,
+                                     uint64_t expires, size_t *err_at);
+hxq_status hxq_doc_insert_expiring(hxq_docs *docs, const char *coll, const void *doc,
+                                   size_t len, uint64_t expires, uint64_t *id);
+hxq_status hxq_doc_insert_json_expiring(hxq_docs *docs, const char *coll, const char *json,
+                                        size_t len, uint64_t expires, uint64_t *id,
+                                        size_t *err_at);
+
+/* When the document expires: *at, 0 if never. HXQ_NOT_FOUND if it is
+ * absent or has expired. */
+hxq_status hxq_doc_expires(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
+                           uint64_t *at);
+
 /* The id hxq_doc_insert used for n: 8 bytes, big-endian. */
 void hxq_doc_id(uint64_t n, uint8_t out[8]);
 

@@ -986,7 +986,8 @@ static const uint8_t *ix_peek(hxq_cursor *c, uint64_t *off)
 }
 
 /* The next candidate: its id and document (c->val). HXQ_NOT_FOUND at the
- * end. If there is no memory to read it, the source stays on it. */
+ * end. If there is no memory to read it, the source stays on it. An index
+ * entry of an expired document is passed over as *id NULL: no candidate. */
 static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
 {
     const void *kp;
@@ -1006,17 +1007,18 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
             break;
         }
         c->val.n = 0;
-        s = hxq__db_read_at(c->d->db, off, c->key, &kl, c->val.p, (uint32_t)c->val.cap, &vl);
+        s = hxq__db_read_live_at(c->d->db, off, c->key, &kl, c->val.p, (uint32_t)c->val.cap,
+                                 &vl);
         if (s == HXQ_E_TOO_LARGE) {
             if (hxq__buf_reserve(&c->val, vl) != 0) {
                 c->val.nomem = 0;
                 return HXQ_E_NOMEM;
             }
-            s = hxq__db_read_at(c->d->db, off, c->key, &kl, c->val.p, vl, &vl);
+            s = hxq__db_read_live_at(c->d->db, off, c->key, &kl, c->val.p, vl, &vl);
         }
-        if (s != HXQ_OK)
+        if (s != HXQ_OK && s != HXQ_NOT_FOUND)
             return s;
-        if (!hxq__docs_in_coll(c->key, kl, c->name, c->nlen))
+        if (s == HXQ_OK && !hxq__docs_in_coll(c->key, kl, c->name, c->nlen))
             return HXQ_E_CORRUPT; /* the index and the store disagree */
         c->val.n = vl;
         if (c->rev) {
@@ -1024,6 +1026,10 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
                 c->at.exhausted = 1;
         } else {
             hxq__dix_next(c->ix, &c->at.p);
+        }
+        if (s == HXQ_NOT_FOUND) { /* expired (an index holds it until a purge) */
+            *id = NULL; /* (one entry a call: a group must not run on) */
+            return HXQ_OK;
         }
         if (c->ds && hxq__snap_changed(c->ds->kv, c->key, kl))
             continue; /* not the snapshot's: its own comes from the changed */
@@ -1152,6 +1158,8 @@ static hxq_status collect(hxq_cursor *c)
     if (bounded && keep == 0)
         return HXQ_OK;
     while ((s = candidate(c, &id, &idlen)) == HXQ_OK) {
+        if (!id)
+            continue;
         s = consider(c, id, idlen, bounded, keep);
         if (s != HXQ_OK)
             return s;
@@ -1189,7 +1197,7 @@ static hxq_status next_group(hxq_cursor *c)
     keep_count(c->skip, c->left, &bounded, &keep); /* left > 0: keep > 0 */
     while ((k = ix_peek(c, NULL)) != NULL && key_cmp(k, g) == 0) {
         s = candidate(c, &id, &idlen);
-        if (s == HXQ_OK)
+        if (s == HXQ_OK && id)
             s = consider(c, id, idlen, bounded, keep);
         if (s != HXQ_OK) {
             free_group(c);
@@ -1418,7 +1426,7 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
     }
     if (s == HXQ_OK && c->src == SRC_SCAN)
         s = ds ? hxq__dsnap_iter(ds, col->name, col->len, &c->it)
-               : hxq__docs_iter(docs, col->name, col->len, &c->it);
+               : hxq__docs_iter(docs, col->name, col->len, 0, &c->it);
     if (s == HXQ_OK && (c->src == SRC_INDEX || c->mode != M_STREAM)) {
         c->key = (uint8_t *)hxq__alloc(docs->mem, docs->max_key);
         if (!c->key)
@@ -1495,6 +1503,8 @@ static hxq_status next_streamed(hxq_cursor *c, const void **id, uint32_t *idlen,
     for (;;) {
         int m;
         s = candidate(c, &i, &il);
+        if (s == HXQ_OK && !i)
+            continue;
         if (s == HXQ_OK)
             s = matches(c->q, c->val.p, c->val.n, &m);
         if (s != HXQ_OK)

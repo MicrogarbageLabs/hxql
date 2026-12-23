@@ -32,7 +32,7 @@
 #define NK 40 /* keys */
 
 typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED, ON_FLASH, ON_RAM_COMPRESSED } where;
-/* ON_RAM_COMPRESSED: compress_min 16 and a clock (format 6.0): the
+/* ON_RAM_COMPRESSED: compress_min 16 and a clock (format 8.0): the
  * encoder's table at open, each put's buffer for its compressed value,
  * and odd keys put with an expiry (one the clock never reaches). */
 static uint64_t never_clock(void *ctx)

@@ -23,12 +23,18 @@
 
 /* ---- helpers ----------------------------------------------------------------------- */
 
+/* Rounds whose documents may expire (milestone 47): the databases have
+ * the model's clock, and a third of the documents an expiry. */
+static int expiring;
+
 static hxq_db *open_ram_flags(uint32_t flags)
 {
     hxq_options o;
     hxq_db *db = NULL;
     hxq_options_init(&o);
     o.flags = HXQ_OPEN_RAM | flags;
+    if (expiring)
+        o.clock = qm_clock;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     return db;
 }
@@ -789,13 +795,27 @@ static mdoc model[NDOC];
 static void fill_doc(int i)
 {
     qm_fill(&model[i]);
+    if (expiring && rnd() % 3 == 0)
+        model[i].exp = 1 + rnd() % 400; /* (the clock goes from 0 to 400) */
 }
 
 static void write_doc(hxq_docs *d, int i)
 {
     wbuf w;
     qm_encode(&model[i], &w);
-    HXREQUIRE_EQ_INT(hxq_doc_put(d, "r", model[i].id, model[i].idlen, w.b, w.n), HXQ_OK);
+    if (model[i].exp)
+        HXREQUIRE_EQ_INT(hxq_doc_put_expiring(d, "r", model[i].id, model[i].idlen, w.b, w.n,
+                                              model[i].exp),
+                         HXQ_OK);
+    else
+        HXREQUIRE_EQ_INT(hxq_doc_put(d, "r", model[i].id, model[i].idlen, w.b, w.n), HXQ_OK);
+}
+
+/* Expiring rounds: the clock moves, either way. */
+static void clock_moves(void)
+{
+    if (expiring)
+        qm_now = rnd() % 400;
 }
 /* NDOC random documents, into each of d[0..nd). */
 static void make_docs_in(hxq_docs **d, int nd)
@@ -828,12 +848,16 @@ static void make_docs(hxq_docs *d)
 HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
 {
     static char want[8200], got[8200];
-    int round, t, checked = 0, nonempty = 0, parsed = 0;
-    for (round = 0; round < 6; round++) {
-        /* rounds 4 and 5: the ordered index built, so scans walk the
-         * collection's keys alone, in id order */
-        hxq_db *db = open_ram_flags(round >= 4 ? HXQ_OPEN_ORDERED : 0);
-        hxq_docs *d = docs_of(db);
+    int round, t, checked = 0, nonempty = 0, parsed = 0, hidden = 0;
+    for (round = 0; round < 8; round++) {
+        /* rounds 4, 5 and 7: the ordered index built, so scans walk the
+         * collection's keys alone, in id order; 6 and 7: documents expire */
+        hxq_db *db;
+        hxq_docs *d;
+        expiring = round >= 6;
+        qm_now = 200;
+        db = open_ram_flags(round >= 4 && round != 6 ? HXQ_OPEN_ORDERED : 0);
+        d = docs_of(db);
         rng = 0x9E3779B9u ^ (uint32_t)round * 7919u;
         if (round >= 4)
             neighbours(d);
@@ -844,6 +868,10 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
             int m, i, use_order = (int)(rnd() % 2);
             uint64_t limit = 0, offset = 0;
             int has_limit = 0;
+            if (t % 40 == 39)
+                clock_moves();
+            for (i = 0; expiring && i < NDOC; i++)
+                hidden += model[i].idlen && !model[i].dead && !qm_live(&model[i]);
             nmn = 0;
             nbind = 0;
             f = gen_filter(q, 4, &m);
@@ -896,7 +924,7 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
                 size_t n = 0, from, to;
                 int k;
                 for (k = 0; k < NDOC; k++)
-                    if (model[k].idlen && !model[k].dead && m_eval(m, &model[k]))
+                    if (qm_live(&model[k]) && m_eval(m, &model[k]))
                         l[n++] = &model[k];
                 qsort(l, n, sizeof *l, m_order);
                 from = offset < n ? (size_t)offset : n;
@@ -962,8 +990,12 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
         HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
         hxq_close(db);
     }
+    expiring = 0;
     hxtests_note("%d filters checked, %d of them selecting something; %d parsed from text",
                  checked, nonempty, parsed);
+    hxtests_note("expired documents hidden, summed over the expiring rounds' queries: %d",
+                 hidden);
+    HXCHECK(hidden > 1000);
 }
 
 /* ---- indexes: the same results ----------------------------------------------------------- */
@@ -979,15 +1011,19 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
 {
     static char text[16384], want[8200], got[8200], plain[8200];
     int round, t, i, used = 0, grouped = 0, queries = 0, writes = 0;
-    for (round = 0; round < 4; round++) {
-        /* round 3: both with the ordered index (the indexed one builds its
-         * indexes from the collection's keys alone) */
-        hxq_db *db1 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0),
-               *db2 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0);
+    for (round = 0; round < 6; round++) {
+        /* rounds 3 and 5: both with the ordered index (the indexed one
+         * builds its indexes from the collection's keys alone); 4 and 5:
+         * documents expire (the indexes hold them, the queries do not) */
+        hxq_db *db1, *db2;
         hxq_docs *d[2];
+        expiring = round >= 4;
+        qm_now = 200;
+        db1 = open_ram_flags(round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0);
+        db2 = open_ram_flags(round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0);
         d[0] = docs_of(db1);
         d[1] = docs_of(db2);
-        if (round == 3) {
+        if (round == 3 || round == 5) {
             neighbours(d[0]);
             neighbours(d[1]);
         }
@@ -1009,6 +1045,8 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
             int m, mode, has_limit = 0, nord_here;
             uint64_t limit = 0, offset = 0;
 
+            if (t % 30 == 29)
+                clock_moves();
             if (t % 20 == 19) { /* writes: rewrite, delete, bring back */
                 for (i = 0; i < 8; i++) {
                     int k = (int)(rnd() % NDOC), j;
@@ -1132,7 +1170,7 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
                     size_t n = 0;
                     int k;
                     for (k = 0; k < NDOC; k++)
-                        if (model[k].idlen && !model[k].dead && m_eval(m, &model[k]))
+                        if (qm_live(&model[k]) && m_eval(m, &model[k]))
                             l[n++] = &model[k];
                     qsort(l, n, sizeof *l, m_order);
                     show_list(l, n, want, sizeof want);
@@ -1154,6 +1192,7 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
         hxq_close(db1);
         hxq_close(db2);
     }
+    expiring = 0;
     hxtests_note("%d queries (%d through an index, %d of them in its order), %d writes",
                  queries, used, grouped, writes);
     HXCHECK(used > queries / 4);

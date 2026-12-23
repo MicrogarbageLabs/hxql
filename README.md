@@ -162,12 +162,19 @@ one.
   a snapshot). `hxq_ns_at` lists them.
 * **Keys can expire.** Give the handle a clock (`hxq_options.clock`, in any
   units) and `hxq_put_expiring` stores a key with the time it expires
-  (format 6.0). From then on every read hides it, by the clock: gets,
+  (format 6.0; a new database with a clock is 8.0). From then on every
+  read hides it, by the clock: gets,
   iterators, snapshots, copies, replicas (the feed carries the expiry).
   It still takes a record, and `hxq_count` counts it, until a purge
   (`hxq_purge_step`, or `purge_step_bytes` with every write) deletes it
   for real, or a compaction leaves it out. A clock set back brings it
   back until then.
+* **Documents can expire too** (format 8.0): `hxq_doc_put_expiring`,
+  `hxq_doc_insert_expiring` and their JSON forms. An expired document is
+  hidden from gets, scans, queries (on an index or not) and snapshots,
+  but its collection's count and indexes hold it until it is deleted, and
+  a compaction keeps it, so counts and saved indexes stay exact.
+  `hxq_doc_expires` says when one expires.
 * **Compact when it pays.** Overwrites and deletes add records, so the log
   grows. `hxq_get_stats` gives the log's size and what the live records
   need; `hxq_compact` rewrites the log with only those (a temp file renamed
@@ -298,7 +305,7 @@ hxql other.db load < keys.jsonl      # in one transaction
 hxql my.db backup copy.db            # a compacted copy (a replica: prints its position)
 hxql my.db compact 65536             # compact in steps of 64 KiB, showing progress
 hxql --compress 64 my.db compact     # convert to compressed values (5.0); info shows the saving
-hxql --ttl 3600 my.db put session x  # expires in an hour (6.0: --clock compact converts one)
+hxql --ttl 3600 my.db put session x  # expires in an hour (8.0: --clock compact converts one)
 hxql my.db purge                     # delete what has expired (replicas see the deletes)
 hxql --ns cfg my.db put theme dark   # a key of namespace "cfg" (get, keys, dump... too)
 hxql my.db namespaces                # the namespaces, with their counts
@@ -316,6 +323,7 @@ hxql my.db doc-get people '#1'       # #N: a number id
 hxql my.db index-create people age
 hxql my.db find people 'age >= 30 order by age desc limit 10'
 hxql my.db collections               # names, counts, indexes
+hxql --ttl 60 my.db doc-insert readings '{"t": 21.5}'   # gone in a minute (8.0)
 hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0),
                                      # and compactions
 hxql my.db checkpoint                # (builds them first, for it to save)

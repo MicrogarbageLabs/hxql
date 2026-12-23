@@ -85,11 +85,13 @@
     "--reverse: keys, range and dump go backwards\n"                                 \
     "--compress MIN: store values from MIN bytes on compressed (format 5.0: a new\n"   \
     "  database is created so, and compact converts one, or back without it)\n"      \
-    "--clock: keys may expire, by the time in seconds since 1970 (format 6.0: a new\n" \
-    "  database is created so, and compact converts one; a 6.0 one has it anyway)\n" \
+    "--clock: keys and documents may expire, by the time in seconds since 1970\n" \
+    "  (format 8.0: a new database is created so, and compact converts one; a\n" \
+    "  6.0 or 8.0 one has it anyway)\n" \
     "--now T: the clock says T (implies --clock)\n"                                   \
-    "--expires T, --ttl N: put's key expires at T, or N seconds from now (implies\n"  \
-    "  --clock); dump writes each key's expiry, and load keeps it\n"                  \
+    "--expires T, --ttl N: put's key (doc-put's, doc-insert's document) expires\n"   \
+    "  at T, or N seconds from now (implies --clock); dump and export write each\n"    \
+    "  expiry, and load and import keep it\n"                                          \
     "--ns NAME: get, put, delete, keys, range, dump and load work in namespace NAME\n" \
     "--save-indexes: checkpoints keep the documents' built indexes (format 7.0: a\n"  \
     "  new database is created so, and compact converts one; a 7.0 one has it anyway)\n"
@@ -659,8 +661,8 @@ static uint64_t tool_clock(void *ctx)
     return t < 0 ? 0 : (uint64_t)t;
 }
 
-/* Open the database. 0, or the exit status. A 6.0 database (keys may
- * expire) is opened again with the clock, which hides expired keys. */
+/* Open the database. 0, or the exit status. A 6.0 or 8.0 database (keys
+ * may expire) is opened again with the clock, which hides expired keys. */
 static int open_db(cli *c, uint32_t flags)
 {
     hxq_options o;
@@ -1045,6 +1047,16 @@ static int cmd_get(cli *c, const char *key)
     return 0;
 }
 
+/* --expires or --ttl: when put's key (or a document) expires; 0: never. */
+static uint64_t expiry_of(cli *c)
+{
+    uint64_t at;
+    if (!c->expiry)
+        return 0;
+    at = c->expiry == 1 ? c->exp_arg : tool_clock(c) + c->exp_arg;
+    return at ? at : 1;
+}
+
 static int cmd_put(cli *c, const char *key, const char *val)
 {
     bytes k, v;
@@ -1055,12 +1067,7 @@ static int cmd_put(cli *c, const char *key, const char *val)
         free(k.p);
         return usage(c, "bad value");
     }
-    if (c->expiry) {
-        uint64_t at = c->expiry == 1 ? c->exp_arg : tool_clock(c) + c->exp_arg;
-        s = t_put(c, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, at ? at : 1);
-    } else {
-        s = t_put(c, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, 0);
-    }
+    s = t_put(c, k.p, (uint32_t)k.n, v.p, (uint32_t)v.n, expiry_of(c));
     free(k.p);
     free(v.p);
     if (s == HXQ_E_FORMAT)
@@ -1280,11 +1287,12 @@ static void put_id(FILE *f, const unsigned char *id, uint32_t n)
     }
 }
 
-/* {"id": ..., "doc": JSON} */
+/* {"id": ..., "doc": JSON}, and "expires": T if it expires */
 static int put_doc_line(cli *c, const char *coll, const void *id, uint32_t idlen)
 {
     char *json = NULL;
     size_t len = 0;
+    uint64_t at = 0;
     hxq_status s = hxq_doc_get_json(c->docs, coll, id, idlen, &json, &len);
     if (s != HXQ_OK)
         return fail(c, c->cmd, s);
@@ -1292,6 +1300,8 @@ static int put_doc_line(cli *c, const char *coll, const void *id, uint32_t idlen
     put_id(c->out, (const unsigned char *)id, idlen);
     fputs(", \"doc\": ", c->out);
     fwrite(json, 1, len, c->out);
+    if (hxq_doc_expires(c->docs, coll, id, idlen, &at) == HXQ_OK && at)
+        fprintf(c->out, ", \"expires\": %llu", (unsigned long long)at);
     fputs("}\n", c->out);
     hxq_doc_free(c->docs, json);
     return 0;
@@ -1304,9 +1314,25 @@ static int list_collections(cli *c, const char *prefix)
     uint32_t i, j;
     hxq_status s;
     for (i = 0; (s = hxq_coll_at(c->docs, i, &name, &count)) == HXQ_OK; i++) {
+        uint64_t expiring = 0;
         fputs(prefix, c->out);
         put_escaped(c->out, name, strlen(name));
         fprintf(c->out, " %llu\n", (unsigned long long)count);
+        if (c->clock) { /* documents may expire: those that will, by a scan */
+            hxq_cursor *cur = NULL;
+            const void *id, *doc;
+            uint32_t idlen;
+            size_t len;
+            uint64_t at;
+            s = hxq_doc_scan(c->docs, name, &cur);
+            while (s == HXQ_OK && (s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK)
+                expiring += hxq_doc_expires(c->docs, name, id, idlen, &at) == HXQ_OK && at;
+            hxq_cursor_close(cur);
+            if (s != HXQ_NOT_FOUND)
+                return fail(c, c->cmd, s);
+            if (expiring)
+                fprintf(c->out, "  expiring %llu\n", (unsigned long long)expiring);
+        }
         for (j = 0; hxq_index_at(c->docs, name, j, &path) == HXQ_OK; j++) {
             uint32_t flags = 0;
             uint64_t entries = 0;
@@ -1387,23 +1413,38 @@ static int fail_json(cli *c, hxq_status s, size_t at)
     return fail(c, c->cmd, s);
 }
 
+/* A document write that failed for its expiry: what to do. */
+static void expiry_hint(cli *c, hxq_status s, uint64_t exp)
+{
+    if (exp && s == HXQ_E_FORMAT)
+        fprintf(c->err, "hxql: %s: documents expire only in an 8.0 database: compact it with "
+                        "--clock first\n",
+                c->cmd);
+    else if (exp && s == HXQ_E_INVALID)
+        fprintf(c->err, "hxql: %s: an expiry needs a clock (--clock)\n", c->cmd);
+}
+
 static int cmd_doc_put(cli *c, const char *coll, const char *ida, const char *json)
 {
     bytes id;
     size_t at = (size_t)-1;
+    uint64_t exp = expiry_of(c);
     hxq_status s;
     if (arg_id(ida, &id) != 0)
         return usage(c, "bad id");
-    s = hxq_doc_put_json(c->docs, coll, id.p, (uint32_t)id.n, json, strlen(json), &at);
+    s = hxq_doc_put_json_expiring(c->docs, coll, id.p, (uint32_t)id.n, json, strlen(json), exp,
+                                  &at);
     free(id.p);
+    expiry_hint(c, s, exp);
     return s == HXQ_OK ? 0 : fail_json(c, s, at);
 }
 
 static int cmd_doc_insert(cli *c, const char *coll, const char *json)
 {
     size_t at = (size_t)-1;
-    uint64_t id = 0;
-    hxq_status s = hxq_doc_insert_json(c->docs, coll, json, strlen(json), &id, &at);
+    uint64_t id = 0, exp = expiry_of(c);
+    hxq_status s = hxq_doc_insert_json_expiring(c->docs, coll, json, strlen(json), exp, &id, &at);
+    expiry_hint(c, s, exp);
     if (s != HXQ_OK)
         return fail_json(c, s, at);
     fprintf(c->out, "%llu\n", (unsigned long long)id);
@@ -1450,19 +1491,21 @@ static int skip_object(jp *p)
     return 0;
 }
 
-/* {"id": N | "text", or "id64": "base64", and "doc": {...}}, in any
- * order; without an id, *has_id is 0. 0, or -1. */
+/* {"id": N | "text", or "id64": "base64", "doc": {...}, and "expires": T},
+ * in any order; without an id, *has_id is 0; without an expiry, *exp 0.
+ * 0, or -1. */
 static int parse_doc_line(const char *line, size_t n, bytes *id, int *has_id,
-                          size_t *doc_at, size_t *doc_len)
+                          size_t *doc_at, size_t *doc_len, uint64_t *exp)
 {
     jp p;
-    int have_doc = 0;
+    int have_doc = 0, have_exp = 0;
     p.s = line;
     p.n = n;
     p.i = 0;
     id->p = NULL;
     id->n = 0;
     *has_id = 0;
+    *exp = 0;
     if (!lit(&p, '{'))
         return -1;
     do {
@@ -1472,14 +1515,25 @@ static int parse_doc_line(const char *line, size_t n, bytes *id, int *has_id,
             free(name.p);
             return -1;
         }
-        what = name.n == 2 && memcmp(name.p, "id", 2) == 0     ? 1
-               : name.n == 4 && memcmp(name.p, "id64", 4) == 0 ? 2
-               : name.n == 3 && memcmp(name.p, "doc", 3) == 0  ? 3
-                                                               : 0;
+        what = name.n == 2 && memcmp(name.p, "id", 2) == 0       ? 1
+               : name.n == 4 && memcmp(name.p, "id64", 4) == 0   ? 2
+               : name.n == 3 && memcmp(name.p, "doc", 3) == 0    ? 3
+               : name.n == 7 && memcmp(name.p, "expires", 7) == 0 ? 4
+                                                                  : 0;
         free(name.p);
-        if (!what || !lit(&p, ':') || (what == 3 ? have_doc : *has_id))
+        if (!what || !lit(&p, ':') ||
+            (what == 3 ? have_doc : what == 4 ? have_exp : *has_id))
             return -1;
         ws(&p);
+        if (what == 4) { /* a number, not 0 */
+            size_t at = p.i;
+            while (p.i < p.n && p.s[p.i] >= '0' && p.s[p.i] <= '9')
+                p.i++;
+            if (parse_u64(p.s + at, p.i - at, exp) != 0 || *exp == 0)
+                return -1;
+            have_exp = 1;
+            continue;
+        }
         if (what == 3) {
             size_t at = p.i;
             if (skip_object(&p) != 0)
@@ -1525,10 +1579,11 @@ static int cmd_import(cli *c, const char *coll)
         bytes id;
         int has_id;
         size_t at = 0, dl = 0, err_at = (size_t)-1;
+        uint64_t exp = 0;
         lineno++;
         if (len == 0)
             continue;
-        if (parse_doc_line(line, len, &id, &has_id, &at, &dl) != 0) {
+        if (parse_doc_line(line, len, &id, &has_id, &at, &dl, &exp) != 0) {
             free(id.p);
             fprintf(c->err, "hxql: import: line %ld: not {\"id\": ..., \"doc\": {...}}\n",
                     lineno);
@@ -1537,12 +1592,13 @@ static int cmd_import(cli *c, const char *coll)
             return 1;
         }
         if (has_id)
-            s = hxq_doc_put_json(c->docs, coll, id.p, (uint32_t)id.n, line + at, dl,
-                                 &err_at);
+            s = hxq_doc_put_json_expiring(c->docs, coll, id.p, (uint32_t)id.n, line + at, dl,
+                                          exp, &err_at);
         else
-            s = hxq_doc_insert_json(c->docs, coll, line + at, dl, NULL, &err_at);
+            s = hxq_doc_insert_json_expiring(c->docs, coll, line + at, dl, exp, NULL, &err_at);
         free(id.p);
         if (s != HXQ_OK) {
+            expiry_hint(c, s, exp);
             fprintf(c->err, "hxql: import: line %ld: %s\n", lineno, hxq_status_str(s));
             hxq_docs_rollback(c->docs);
             free(line);

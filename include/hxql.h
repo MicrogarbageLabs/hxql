@@ -92,7 +92,8 @@ typedef struct hxq_options
     uint64_t (*clock)(void *ctx); /* the time now, in units of your choosing
                                      (expiry times are in the same): keys may
                                      expire (hxq_put_expiring), and a new
-                                     database is format 6.0; NULL (the
+                                     database is format 8.0 (6.0 before
+                                     milestone 47); NULL (the
                                      default) = nothing expires */
     void *clock_ctx;
     uint32_t purge_step_bytes;    /* with a clock: every put and delete also
@@ -241,7 +242,8 @@ hxq_status hxq_close(hxq_db *db);
  * fails the handle turns failed, and whether the write survives is unknown.
  */
 /*
- * Key expiry (format 6.0; the handle needs a clock, hxq_options.clock):
+ * Key expiry (format 6.0 and later; the handle needs a clock,
+ * hxq_options.clock):
  * a put whose key reads as absent once clock() >= expires, by every read
  * (gets, exists, iterators, snapshots, copies), until a purge or a
  * compaction removes it; hxq_count counts it until then. A later put or

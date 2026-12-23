@@ -765,6 +765,7 @@ static hxq_status docs_scan(hxq_docs *d)
     hxq_status s = hxq_iter_open(d->db, &it);
     if (s != HXQ_OK)
         return s;
+    hxq__iter_show_all(it); /* expired documents count until a purge */
     while ((s = hxq_iter_next(it, &kp, &kl, &vl)) == HXQ_OK) {
         const uint8_t *k = (const uint8_t *)kp;
         uint32_t idx, nlen;
@@ -1091,17 +1092,23 @@ int hxq__docs_in_coll(const uint8_t *k, uint32_t kl, const char *name,
            memcmp(k + 2, name, nlen) == 0 && k[2 + nlen] == 0;
 }
 
-hxq_status hxq__docs_iter(hxq_docs *d, const char *name, uint32_t nlen,
+hxq_status hxq__docs_iter(hxq_docs *d, const char *name, uint32_t nlen, int all,
                           hxq_iter **it)
 {
     uint8_t p[3 + 255];
-    if (!hxq__db_ordered(d->db) || nlen > 255)
-        return hxq_iter_open(d->db, it);
-    p[0] = 0; /* 00 'd' name 00: the collection's document keys */
-    p[1] = 'd';
-    memcpy(p + 2, name, nlen);
-    p[2 + nlen] = 0;
-    return hxq_iter_open_prefix(d->db, p, 3 + nlen, 0, it);
+    hxq_status s;
+    if (!hxq__db_ordered(d->db) || nlen > 255) {
+        s = hxq_iter_open(d->db, it);
+    } else {
+        p[0] = 0; /* 00 'd' name 00: the collection's document keys */
+        p[1] = 'd';
+        memcpy(p + 2, name, nlen);
+        p[2 + nlen] = 0;
+        s = hxq_iter_open_prefix(d->db, p, 3 + nlen, 0, it);
+    }
+    if (s == HXQ_OK && all)
+        hxq__iter_show_all(*it);
+    return s;
 }
 
 hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
@@ -1144,7 +1151,7 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
         const void *kp;
         uint32_t kl;
         size_t used = 0, at;
-        s = hxq__docs_iter(docs, name, nlen, &it);
+        s = hxq__docs_iter(docs, name, nlen, 1, &it); /* expired ones too */
         if (s != HXQ_OK)
             break;
         while ((s = hxq_iter_next(it, &kp, &kl, NULL)) == HXQ_OK) {
@@ -1439,7 +1446,7 @@ static hxq_status check_map(hxq_docs *d)
 /* Store d->buf as id in the collection. *id_out (number ids): if not NULL,
  * the next number id is used, and returned. */
 static hxq_status store(hxq_docs *d, const char *name, uint32_t nlen,
-                        const void *id, uint32_t idlen, uint64_t *id_out)
+                        const void *id, uint32_t idlen, uint64_t expires, uint64_t *id_out)
 {
     uint32_t idx, klen;
     int made;
@@ -1469,14 +1476,14 @@ static hxq_status store(hxq_docs *d, const char *name, uint32_t nlen,
     s = doc_key(d, name, nlen, id, idlen, &klen);
     if (s != HXQ_OK)
         goto undo;
-    had = hxq_exists(d->db, d->key, klen);
+    had = hxq__db_offset(d->db, d->key, klen, NULL); /* expired or not */
     if (had != HXQ_OK && had != HXQ_NOT_FOUND) {
         s = had;
         goto undo;
     }
     s = hxq__docs_ix_prepare(d, c, d->key, klen, d->buf.p, d->buf.n, &ch);
     if (s == HXQ_OK)
-        s = hxq__put_raw(d->db, d->key, klen, d->buf.p, (uint32_t)d->buf.n);
+        s = hxq__put_raw_exp(d->db, d->key, klen, d->buf.p, (uint32_t)d->buf.n, expires);
     if (s != HXQ_OK)
         goto undo;
     hxq__docs_ix_apply(d, c, d->key, klen, 1, &ch);
@@ -1493,15 +1500,29 @@ undo:
     return s;
 }
 
+/* May a document be written with this expiry (0: none)? A clock, and 8.0. */
+static hxq_status expiry_ok(hxq_docs *d, uint64_t expires)
+{
+    if (!expires)
+        return HXQ_OK;
+    if (!hxq__db_has_clock(d->db))
+        return HXQ_E_INVALID; /* nothing would ever expire */
+    if (hxq__db_major(d->db) < HXQ_FORMAT_DOC_EXPIRY)
+        return HXQ_E_FORMAT; /* until a compaction with a clock */
+    return HXQ_OK;
+}
+
 static hxq_status put_cbor(hxq_docs *d, const char *name, const void *id,
                            uint32_t idlen, const void *doc, size_t len,
-                           uint64_t *id_out)
+                           uint64_t expires, uint64_t *id_out)
 {
     uint32_t nlen;
     hxq_status s;
     if (!d)
         return HXQ_E_INVALID;
     s = name_ok(name, &nlen);
+    if (s == HXQ_OK)
+        s = expiry_ok(d, expires);
     if (s != HXQ_OK)
         return s;
     if (!doc && len)
@@ -1512,19 +1533,21 @@ static hxq_status put_cbor(hxq_docs *d, const char *name, const void *id,
     if (s == HXQ_OK)
         s = check_map(d);
     if (s == HXQ_OK)
-        s = store(d, name, nlen, id, idlen, id_out);
+        s = store(d, name, nlen, id, idlen, expires, id_out);
     return s;
 }
 
 static hxq_status put_json(hxq_docs *d, const char *name, const void *id,
                            uint32_t idlen, const char *json, size_t len,
-                           uint64_t *id_out, size_t *err_at)
+                           uint64_t expires, uint64_t *id_out, size_t *err_at)
 {
     uint32_t nlen;
     hxq_status s;
     if (!d)
         return HXQ_E_INVALID;
     s = name_ok(name, &nlen);
+    if (s == HXQ_OK)
+        s = expiry_ok(d, expires);
     if (s != HXQ_OK)
         return s;
     d->buf.n = 0;
@@ -1532,28 +1555,51 @@ static hxq_status put_json(hxq_docs *d, const char *name, const void *id,
     if (s == HXQ_OK)
         s = check_map(d);
     if (s == HXQ_OK)
-        s = store(d, name, nlen, id, idlen, id_out);
+        s = store(d, name, nlen, id, idlen, expires, id_out);
     return s;
 }
 
 hxq_status hxq_doc_put(hxq_docs *docs, const char *coll, const void *id,
                        uint32_t idlen, const void *doc, size_t len)
 {
-    return put_cbor(docs, coll, id, idlen, doc, len, NULL);
+    return put_cbor(docs, coll, id, idlen, doc, len, 0, NULL);
+}
+
+hxq_status hxq_doc_put_expiring(hxq_docs *docs, const char *coll, const void *id,
+                                uint32_t idlen, const void *doc, size_t len, uint64_t expires)
+{
+    return put_cbor(docs, coll, id, idlen, doc, len, expires, NULL);
+}
+
+hxq_status hxq_doc_put_json_expiring(hxq_docs *docs, const char *coll, const void *id,
+                                     uint32_t idlen, const char *json, size_t len,
+                                     uint64_t expires, size_t *err_at)
+{
+    return put_json(docs, coll, id, idlen, json, len, expires, NULL, err_at);
 }
 
 hxq_status hxq_doc_put_json(hxq_docs *docs, const char *coll, const void *id,
                             uint32_t idlen, const char *json, size_t len,
                             size_t *err_at)
 {
-    return put_json(docs, coll, id, idlen, json, len, NULL, err_at);
+    return put_json(docs, coll, id, idlen, json, len, 0, NULL, err_at);
 }
 
 hxq_status hxq_doc_insert(hxq_docs *docs, const char *coll, const void *doc,
                           size_t len, uint64_t *id)
 {
     uint64_t got;
-    hxq_status s = put_cbor(docs, coll, NULL, 0, doc, len, &got);
+    hxq_status s = put_cbor(docs, coll, NULL, 0, doc, len, 0, &got);
+    if (s == HXQ_OK && id)
+        *id = got;
+    return s;
+}
+
+hxq_status hxq_doc_insert_expiring(hxq_docs *docs, const char *coll, const void *doc,
+                                   size_t len, uint64_t expires, uint64_t *id)
+{
+    uint64_t got;
+    hxq_status s = put_cbor(docs, coll, NULL, 0, doc, len, expires, &got);
     if (s == HXQ_OK && id)
         *id = got;
     return s;
@@ -1564,9 +1610,40 @@ hxq_status hxq_doc_insert_json(hxq_docs *docs, const char *coll,
                                size_t *err_at)
 {
     uint64_t got;
-    hxq_status s = put_json(docs, coll, NULL, 0, json, len, &got, err_at);
+    hxq_status s = put_json(docs, coll, NULL, 0, json, len, 0, &got, err_at);
     if (s == HXQ_OK && id)
         *id = got;
+    return s;
+}
+
+hxq_status hxq_doc_insert_json_expiring(hxq_docs *docs, const char *coll, const char *json,
+                                        size_t len, uint64_t expires, uint64_t *id,
+                                        size_t *err_at)
+{
+    uint64_t got;
+    hxq_status s = put_json(docs, coll, NULL, 0, json, len, expires, &got, err_at);
+    if (s == HXQ_OK && id)
+        *id = got;
+    return s;
+}
+
+hxq_status hxq_doc_expires(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
+                           uint64_t *at)
+{
+    uint32_t nlen, klen;
+    hxq_status s;
+    if (!docs || !at)
+        return HXQ_E_INVALID;
+    *at = 0;
+    s = name_ok(coll, &nlen);
+    if (s == HXQ_OK)
+        s = fresh(docs);
+    if (s == HXQ_OK)
+        s = doc_key(docs, coll, nlen, id, idlen, &klen);
+    if (s == HXQ_OK && !coll_get(docs, coll, nlen))
+        s = HXQ_NOT_FOUND;
+    if (s == HXQ_OK)
+        s = hxq_expires(docs->db, docs->key, klen, at);
     return s;
 }
 

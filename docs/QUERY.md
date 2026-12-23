@@ -156,6 +156,16 @@ and `tags[0] = "a"` its first element.
 * `and`, `or`, `not` are the usual two-valued logic: for any filter `f`,
   `f and not f` selects nothing and `f or not f` everything.
 
+### Expired documents
+
+A document written with an expiry (format 8.0, `hxq_doc_put_expiring`)
+is **not in its collection** once the database's clock reads that time:
+no filter selects it, no order places it, and `limit` and `offset` never
+count it; a query sees exactly the documents a get would find. The clock
+is read when the query reads each document, so time set back brings one
+back (until it is deleted). Its collection's count still includes it
+until then.
+
 ### Order, limit, offset
 
 Without `order by`, results come in no defined order. (Today: a query
@@ -226,7 +236,9 @@ top-level `and`s on an indexed path, chosen in this order:
    only the documents in the range are read.
 
 `!=`, `exists`, `not` and conditions under an `or` do not use an index.
-Each document read is checked against the whole filter.
+Each document read is checked against the whole filter, and dropped if
+it has expired: an index holds an expired document until it is deleted,
+so its entry only costs a read.
 
 An index lives in memory, in an AVL tree (hxds' `hxds_tree`): 40 to 80
 bytes a document, as its pool doubles when it fills. It is built from the

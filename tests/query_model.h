@@ -4,7 +4,9 @@
  * random filters built both through the builder and in the model, the
  * model's verdict on each document, the QL text of a filter, and the
  * model's orders. tests/query.c checks queries against it; tests/docsnap.c
- * checks the queries of document snapshots. Header-only: static
+ * checks the queries of document snapshots. A document may expire
+ * (milestone 47): at exp, by the model's clock qm_now, it is not in its
+ * collection (qm_live). Header-only: static
  * functions and state, one copy per suite.
  *
  * Public domain (CC0). No warranty.
@@ -216,7 +218,22 @@ typedef struct mdoc
     int f[NPATH];   /* pool index, or -1 */
     int nkind;      /* n: none, a map with x, a map without, a number */
     int dead;       /* deleted */
+    uint64_t exp;   /* expires at (0: never) */
 } mdoc;
+
+static uint64_t qm_now; /* the model's clock (a database's, given qm_clock) */
+
+static uint64_t qm_clock(void *ctx)
+{
+    (void)ctx;
+    return qm_now;
+}
+
+/* Is m in its collection: written, not replaced, deleted or expired? */
+static int qm_live(const mdoc *m)
+{
+    return m->idlen && !m->dead && !(m->exp && qm_now >= m->exp);
+}
 
 static uint32_t rng;
 
@@ -234,6 +251,7 @@ static void qm_fill(mdoc *m)
     int k;
     for (k = 0; k < NPATH; k++)
         m->f[k] = -1;
+    m->exp = 0;
     m->nkind = (int)(rnd() % 4);
     if (rnd() % 5)
         m->f[0] = (int)(rnd() % NPOOL);
@@ -503,7 +521,7 @@ static void m_set(const mdoc *ms, int m, int negate, char *out, size_t cap)
     size_t n = 0, i, at = 0;
     int k;
     for (k = 0; k < NDOC; k++)
-        if (ms[k].idlen && !ms[k].dead && (m < 0 || m_eval(m, &ms[k]) != negate))
+        if (qm_live(&ms[k]) && (m < 0 || m_eval(m, &ms[k]) != negate))
             show_id(ms[k].id, ms[k].idlen, ids[n++], 24);
     qsort(ids, n, 24, show_cmp);
     out[0] = 0;

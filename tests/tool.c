@@ -507,13 +507,14 @@ HXTEST(keys_that_expire)
     fresh("ex2.db");
     fresh("ex3.db");
     fresh("ex4.db");
-    /* a put with --ttl makes a 6.0 database, by the clock it is given */
+    /* a put with --ttl makes an 8.0 database (6.0 before milestone 47), by
+     * the clock it is given */
     HXCHECK_EQ_INT(run(NULL, "--now", "1000", "--ttl", "10", DB("ex.db"), "put", "a", "1", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("ex.db"), "put", "b", "2", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, "--now", "1000", "--expires", "2000", DB("ex.db"), "put", "c", "3",
                        NULL), 0);
     HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("ex.db"), "info", NULL), 0);
-    HXCHECK(strstr(out_buf, "format 6\n") != NULL);
+    HXCHECK(strstr(out_buf, "format 8\n") != NULL);
     HXCHECK(strstr(out_buf, "expiring keys 2\n") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--now", "1009", DB("ex.db"), "get", "a", NULL), 0);
     HXCHECK_EQ_STR(out_buf, "1\n");
@@ -547,7 +548,7 @@ HXTEST(keys_that_expire)
     HXCHECK(strstr(err_buf, "compact it with --clock") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--clock", DB("ex4.db"), "compact", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "info", NULL), 0);
-    HXCHECK(strstr(out_buf, "format 6\n") != NULL);
+    HXCHECK(strstr(out_buf, "format 8\n") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--ttl", "500", DB("ex4.db"), "put", "q", "1", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "get", "q", NULL), 0);
     /* a compaction leaves out what has expired */
@@ -638,7 +639,7 @@ HXTEST(namespaces)
     /* delete, and expiry in one */
     HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "delete", "lang", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, "--ns", "cfg", DB("ns.db"), "get", "lang", NULL), 1);
-    fresh("ns3.db"); /* (a --ttl makes it 6.0) */
+    fresh("ns3.db"); /* (a --ttl makes it 8.0) */
     HXCHECK_EQ_INT(run(NULL, "--ns", "s", "--now", "100", "--ttl", "10", DB("ns3.db"), "put",
                        "tok", "x", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, "--ns", "s", "--now", "105", DB("ns3.db"), "get", "tok", NULL), 0);
@@ -1528,6 +1529,60 @@ HXTEST(backup_of_documents)
     HXCHECK_EQ_STR(out_buf, "3\n");
     HXCHECK_EQ_INT(run(NULL, DB("bdcopy.db"), "check", NULL), 0);
 }
+/* Expiring documents (format 8.0, milestone 47): doc-put and doc-insert
+ * with --ttl and --expires; doc-get, find and export hide them by the clock;
+ * collections counts them and those that expire; export writes the expiry
+ * and import keeps it; an older database says to compact it first. */
+HXTEST(expiring_documents)
+{
+    static char exported[4096];
+    fresh("de.db");
+    fresh("de2.db");
+    fresh("de3.db");
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", "--ttl", "10", DB("de.db"), "doc-put", "p", "a",
+                       "{\"v\": 1}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("de.db"), "doc-put", "p", "b", "{\"v\": 2}",
+                       NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", "--expires", "2000", DB("de.db"), "doc-insert",
+                       "p", "{\"v\": 3}", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "1\n");
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("de.db"), "info", NULL), 0);
+    HXCHECK(strncmp(out_buf, "format 8\n", 9) == 0);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1009", DB("de.db"), "doc-get", "p", "a", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"v\":1}\n");
+    HXCHECK_EQ_INT(run(NULL, "--now", "1010", DB("de.db"), "doc-get", "p", "a", NULL), 1);
+    HXCHECK(strstr(err_buf, "not found") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--now", "1010", DB("de.db"), "find", "p", "v > 0 order by v",
+                       NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": \"b\", \"doc\": {\"v\":2}}\n"
+                            "{\"id\": 1, \"doc\": {\"v\":3}, \"expires\": 2000}\n");
+    /* counted until purged; and those that expire, among the visible */
+    HXCHECK_EQ_INT(run(NULL, "--now", "1010", DB("de.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 3\n  expiring 1\n");
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("de.db"), "export", "p", NULL), 0);
+    HXCHECK(strstr(out_buf, "{\"id\": \"a\", \"doc\": {\"v\":1}, \"expires\": 1010}\n") != NULL);
+    HXCHECK(strstr(out_buf, "{\"id\": \"b\", \"doc\": {\"v\":2}}\n") != NULL);
+    strcpy(exported, out_buf);
+    /* import keeps them; it needs a clock for them */
+    HXCHECK_EQ_INT(run(exported, DB("de2.db"), "import", "p", NULL), 1);
+    HXCHECK(strstr(err_buf, "--clock") != NULL);
+    fresh("de2.db"); /* (made as 4.1 by that run, without a clock) */
+    HXCHECK_EQ_INT(run(exported, "--clock", DB("de2.db"), "import", "p", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "imported 3 documents\n");
+    HXCHECK_EQ_INT(run(NULL, "--now", "1000", DB("de2.db"), "export", "p", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, exported);
+    HXCHECK_EQ_INT(run("{\"id\": 9, \"doc\": {}, \"expires\": 0}\n", "--clock", DB("de2.db"),
+                       "import", "p", NULL), 1); /* (0 is no expiry: not written so) */
+    /* an older database: not until a compaction with a clock */
+    HXCHECK_EQ_INT(run(NULL, DB("de3.db"), "doc-put", "p", "a", "{}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ttl", "5", DB("de3.db"), "doc-put", "p", "b", "{}", NULL), 1);
+    HXCHECK(strstr(err_buf, "compact it with --clock") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--clock", DB("de3.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--ttl", "500", DB("de3.db"), "doc-put", "p", "b", "{}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("de3.db"), "doc-get", "p", "b", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("de3.db"), "check", NULL), 0);
+}
+
 /* --save-indexes (format 7.0): checkpoints keep the built indexes, which
  * the tool's own checkpoint builds first; info and collections say which
  * were loaded from the checkpoint, check compares each with a build from
