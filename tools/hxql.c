@@ -44,7 +44,8 @@
 #  define USAGE_DOCS                                                                   \
     "  collections           collections, their documents and indexes\n"              \
     "  find COLL [QUERY]     documents matching a query, as JSON lines (an aggregate\n"  \
-    "                        query's rows: group by ... select count(*), avg(x) ...)\n" \
+    "                        query's rows: group by ... select count(*), avg(x) ...;\n" \
+    "                        select a, b.c: only those fields of each)\n"             \
     "  doc-get COLL ID       print a document as JSON\n"                              \
     "  doc-put COLL ID JSON  store a document\n"                                      \
     "  doc-insert COLL JSON  store a document under the next number id\n"            \
@@ -1316,12 +1317,15 @@ static void put_id(FILE *f, const unsigned char *id, uint32_t n)
 }
 
 /* {"id": ..., "doc": JSON}, and "expires": T if it expires */
-static int put_doc_line(cli *c, const char *coll, const void *id, uint32_t idlen)
+/* {"id": ..., "doc": ...} for the document (or a projection's row) doc as
+ * a cursor gave it. */
+static int put_doc_line(cli *c, const char *coll, const void *id, uint32_t idlen,
+                        const void *doc, size_t dlen)
 {
     char *json = NULL;
     size_t len = 0;
     uint64_t at = 0;
-    hxq_status s = hxq_doc_get_json(c->docs, coll, id, idlen, &json, &len);
+    hxq_status s = hxq_doc_json(c->docs, doc, dlen, &json, &len);
     if (s != HXQ_OK)
         return fail(c, c->cmd, s);
     fputc('{', c->out);
@@ -1414,7 +1418,7 @@ static int cmd_find(cli *c, const char *coll, const char *text)
             fwrite(json, 1, jl, c->out);
             fputc('\n', c->out);
             hxq_doc_free(c->docs, json);
-        } else if ((r = put_doc_line(c, coll, id, idlen)) != 0) {
+        } else if ((r = put_doc_line(c, coll, id, idlen, doc, len)) != 0) {
             break;
         }
     }

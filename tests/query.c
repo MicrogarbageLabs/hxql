@@ -1200,6 +1200,291 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
     HXCHECK(grouped > queries / 20);
 }
 
+/* ---- projections (milestone 51) -------------------------------------------------------------- */
+
+#define MAXITEMS 3
+static int np_items, item_path[MAXITEMS], item_alias[MAXITEMS];
+
+/* The row the model gives model[k] for the items: a canonical map. */
+static void expect_row(int k, uint8_t *out, size_t *n)
+{
+    hxq_buf t, c;
+    int i, present = 0;
+    hxq__buf_init(&t, qm_mem());
+    for (i = 0; i < np_items; i++)
+        present += model[k].f[item_path[i]] >= 0;
+    hxq__cbor_put_head(&t, 5, (uint64_t)present);
+    for (i = 0; i < np_items; i++) {
+        char nm[16];
+        wbuf w;
+        if (model[k].f[item_path[i]] < 0)
+            continue;
+        if (item_alias[i])
+            snprintf(nm, sizeof nm, "p%d", i);
+        else
+            snprintf(nm, sizeof nm, "%s", paths[item_path[i]]);
+        hxq__cbor_put_head(&t, 3, strlen(nm));
+        hxq__buf_put(&t, nm, strlen(nm));
+        w.n = 0;
+        w_value(&w, model[k].f[item_path[i]]);
+        hxq__buf_put(&t, w.b, w.n);
+    }
+    hxq__buf_init(&c, qm_mem());
+    HXREQUIRE_EQ_INT(hxq__cbor_canon(qm_mem(), t.p, t.n, 8, &c, NULL), HXQ_OK);
+    HXREQUIRE(c.n <= 256);
+    memcpy(out, c.p, c.n);
+    *n = c.n;
+    hxq__buf_free(&t);
+    hxq__buf_free(&c);
+}
+
+/* A query's results as "id=hex" lines (sorted when sort), checking each
+ * projection row against the model's for its document. */
+static char *proj_run(hxq_docs *d, hxq_query *q, int rows, int sort, char *out, size_t cap)
+{
+    static char *lines[NDOC + 1];
+    hxq_cursor *cur = NULL;
+    const void *id, *doc;
+    uint32_t idlen;
+    size_t len, n = 0, i, at = 0;
+    hxq_status s;
+    out[0] = 0;
+    HXREQUIRE_EQ_INT(hxq_query_open(d, "r", q, &cur), HXQ_OK);
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        char b[64], line[700];
+        int k;
+        HXREQUIRE(n < NDOC + 1);
+        show_id((const uint8_t *)id, idlen, b, sizeof b);
+        if (rows) {
+            uint8_t want[256];
+            size_t wn;
+            for (k = 0; k < NDOC; k++)
+                if (model[k].idlen == idlen && !model[k].dead &&
+                    memcmp(model[k].id, id, idlen) == 0)
+                    break;
+            HXREQUIRE(k < NDOC);
+            expect_row(k, want, &wn);
+            if (wn != len || memcmp(want, doc, len) != 0) {
+                hxtests_note("%s: %s", b, hexof((const uint8_t *)doc, len));
+                hxtests_note("model: %s", hexof(want, wn));
+                HXCHECK(0);
+            }
+            snprintf(line, sizeof line, "%s=%s", b, hexof((const uint8_t *)doc, len));
+        } else {
+            snprintf(line, sizeof line, "%s", b);
+        }
+        lines[n] = (char *)malloc(strlen(line) + 1);
+        strcpy(lines[n++], line);
+    }
+    HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+    hxq_cursor_close(cur);
+    if (sort)
+        qsort(lines, n, sizeof *lines, str_cmp);
+    for (i = 0; i < n; i++) {
+        at += (size_t)snprintf(out + at, cap - at, "%s;", lines[i]);
+        free(lines[i]);
+    }
+    return out;
+}
+
+/* Strip "=hex" from each line: the ids alone. */
+static void ids_only(const char *in, char *out)
+{
+    while (*in) {
+        while (*in && *in != '=' && *in != ';')
+            *out++ = *in++;
+        while (*in && *in != ';')
+            in++;
+        if (*in)
+            *out++ = *in++;
+    }
+    *out = 0;
+}
+
+HXTEST(random_projections_against_a_model, .timeout_ms = 300000)
+{
+    static char text[16384], plain_text[16384], a[64000], b[64000], c[64000], ids[64000];
+    int round, t, i, queries = 0, rowsn = 0, on_index = 0;
+    for (round = 0; round < 4; round++) {
+        hxq_db *db1, *db2;
+        hxq_docs *d[2];
+        expiring = round >= 2;
+        qm_now = 200;
+        db1 = open_ram_flags(round == 1 ? HXQ_OPEN_ORDERED : 0);
+        db2 = open_ram_flags(round == 1 ? HXQ_OPEN_ORDERED : 0);
+        d[0] = docs_of(db1);
+        d[1] = docs_of(db2);
+        rng = 0x9A0EC7u ^ (uint32_t)round * 6007u;
+        for (i = 0; i < 3; i++)
+            HXREQUIRE_EQ_INT(hxq_index_create(d[1], "r", paths[i]), HXQ_OK);
+        make_docs_in(d, 2);
+        for (t = 0; t < 300; t++) {
+            hxq_query *q1, *qp = NULL, *q2 = NULL;
+            hxq_cursor *cur;
+            size_t at = 0, sel_at, pat = 0;
+            int m = -1, has_limit = 0, sel_pos = (int)(rnd() % 3);
+            uint64_t limit = 0, offset = 0;
+            char sel[128];
+            size_t sn = 0;
+            if (t % 30 == 29)
+                clock_moves();
+            if (t % 20 == 19)
+                for (i = 0; i < 6; i++) {
+                    int k = (int)(rnd() % NDOC), j;
+                    if (!model[k].idlen)
+                        continue;
+                    if (!model[k].dead && rnd() % 3 == 0) {
+                        model[k].dead = 1;
+                        for (j = 0; j < 2; j++)
+                            HXREQUIRE_EQ_INT(hxq_doc_delete(d[j], "r", model[k].id,
+                                                            model[k].idlen), HXQ_OK);
+                    } else {
+                        model[k].dead = 0;
+                        fill_doc(k);
+                        for (j = 0; j < 2; j++)
+                            write_doc(d[j], k);
+                    }
+                }
+            q1 = nq(d[0]);
+            nmn = 0;
+            nbind = 0;
+            if (rnd() % 4) {
+                hxq_qn f = gen_filter(q1, 3, &m);
+                HXREQUIRE(f >= 0);
+                HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+                render(m, text, sizeof text, &at);
+            }
+            for (i = 1; i <= nbind; i++)
+                HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+            /* the items: distinct paths, some named */
+            np_items = 1 + (int)(rnd() % MAXITEMS);
+            for (i = 0; i < np_items; i++) {
+                int j, dup;
+                do {
+                    item_path[i] = (int)(rnd() % NPATH);
+                    for (dup = 0, j = 0; j < i; j++)
+                        dup |= item_path[j] == item_path[i];
+                } while (dup);
+                item_alias[i] = rnd() % 3 == 0;
+                if (item_alias[i]) {
+                    char nm[8];
+                    snprintf(nm, sizeof nm, "p%d", i);
+                    HXREQUIRE_EQ_INT(hxq_query_field(q1, paths[item_path[i]], nm), HXQ_OK);
+                    sn += (size_t)snprintf(sel + sn, sizeof sel - sn, "%s%s as %s",
+                                           i ? ", " : " select ", paths[item_path[i]], nm);
+                } else {
+                    HXREQUIRE_EQ_INT(hxq_query_field(q1, paths[item_path[i]], NULL), HXQ_OK);
+                    sn += (size_t)snprintf(sel + sn, sizeof sel - sn, "%s%s",
+                                           i ? ", " : " select ", paths[item_path[i]]);
+                }
+            }
+            sel_at = at;
+            if (sel_pos == 0)
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s", sel);
+            nord = (int)(rnd() % 3);
+            for (i = 0; i < nord; i++) {
+                ord_path[i] = (int)(rnd() % NPATH);
+                ord_desc[i] = (int)(rnd() % 2);
+                HXREQUIRE_EQ_INT(hxq_query_order(q1, paths[ord_path[i]], ord_desc[i]), HXQ_OK);
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s%s%s",
+                                       i ? ", " : " order by ", paths[ord_path[i]],
+                                       ord_desc[i] ? " desc" : "");
+            }
+            if (sel_pos == 1)
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s", sel);
+            if (rnd() % 2) {
+                has_limit = 1;
+                limit = rnd() % 15;
+                HXREQUIRE_EQ_INT(hxq_query_limit(q1, limit), HXQ_OK);
+                at += (size_t)snprintf(text + at, sizeof text - at, " limit %d", (int)limit);
+            }
+            if (rnd() % 3 == 0) {
+                offset = rnd() % 15;
+                HXREQUIRE_EQ_INT(hxq_query_offset(q1, offset), HXQ_OK);
+                at += (size_t)snprintf(text + at, sizeof text - at, " offset %d", (int)offset);
+            }
+            if (sel_pos == 2)
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s", sel);
+            /* the same query without the items: its documents, in its order */
+            {
+                size_t k, j = 0;
+                const char *selp = strstr(text + sel_at, sel);
+                HXREQUIRE(selp != NULL);
+                for (k = 0; k < at; k++) {
+                    if (text + k == selp)
+                        k += sn - 1;
+                    else
+                        plain_text[j++] = text[k];
+                }
+                pat = j;
+            }
+            HXREQUIRE_EQ_INT(hxq_query_parse(d[0], plain_text, pat, &qp, NULL, NULL), HXQ_OK);
+            {
+                size_t err = 0;
+                const char *msg = NULL;
+                if (hxq_query_parse(d[1], text, at, &q2, &err, &msg) != HXQ_OK) {
+                    hxtests_note("%s at %zu: %.*s", msg ? msg : "?", err, (int)at, text);
+                    HXCHECK(0);
+                    break;
+                }
+            }
+            for (i = 1; i <= nbind; i++) {
+                HXREQUIRE_EQ_INT(hxq_query_bind(qp, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_query_bind(q2, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+            }
+            /* built: the documents of the query without items, in its order */
+            proj_run(d[0], qp, 0, 0, a, sizeof a);
+            proj_run(d[0], q1, 1, 0, b, sizeof b);
+            ids_only(b, ids);
+            if (strcmp(ids, a) != 0) {
+                hxtests_note("%.*s", (int)at, text);
+                HXCHECK_EQ_STR(ids, a);
+                break;
+            }
+            /* in the QL, on the indexes: the same rows (in no order, limit and
+             * offset may take other documents, each with its own row) */
+            proj_run(d[1], q2, 1, nord == 0, c, sizeof c);
+            if (nord || (!has_limit && !offset)) {
+                if (!nord)
+                    proj_run(d[0], q1, 1, 1, b, sizeof b);
+                if (strcmp(b, c) != 0) {
+                    hxtests_note("%.*s", (int)at, text);
+                    HXCHECK_EQ_STR(c, b);
+                    break;
+                }
+            }
+            if (!has_limit && !offset && m >= 0) { /* and the model's set */
+                char want[8200];
+                m_set(model, m, 0, want, sizeof want);
+                proj_run(d[0], qp, 0, 1, a, sizeof a);
+                {
+                    size_t k;
+                    for (k = 0; a[k]; k++)
+                        if (a[k] == ';')
+                            a[k] = a[k + 1] ? ',' : 0;
+                }
+                HXCHECK_EQ_STR(a, want);
+            }
+            HXREQUIRE_EQ_INT(hxq_query_open(d[1], "r", q2, &cur), HXQ_OK);
+            on_index += hxq__cursor_plan(cur, NULL, NULL) != NULL;
+            hxq_cursor_close(cur);
+            for (i = 0; b[i]; i++)
+                rowsn += b[i] == ';';
+            queries++;
+            HXCHECK_EQ_INT(hxq_query_free(q1), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_query_free(qp), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_query_free(q2), HXQ_OK);
+        }
+        HXCHECK_EQ_INT(hxq_docs_close(d[0]), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_docs_close(d[1]), HXQ_OK);
+        hxq_close(db1);
+        hxq_close(db2);
+    }
+    expiring = 0;
+    hxtests_note("%d projections, %d rows, %d on an index", queries, rowsn, on_index);
+    HXCHECK(queries == 1200 && rowsn > 5000 && on_index > 200);
+}
+
 /* ---- aggregates (milestone 49) --------------------------------------------------------------- */
 
 static uint8_t got_rows[MAXROWS][512];
@@ -1285,7 +1570,7 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
 {
     static char text[16384];
     int round, t, i, queries = 0, rows = 0, multi = 0, on_index = 0;
-    int plans[7] = { 0 };
+    int plans[7] = { 0 }, havings = 0, named = 0;
     for (round = 0; round < 6; round++) {
         hxq_db *db1, *db2;
         hxq_docs *d[2];
@@ -1341,10 +1626,12 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
                 HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
                 render(m, text, sizeof text, &at);
             }
-            for (i = 1; i <= nbind; i++)
-                HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+            ag_having_ok = 1;
             gen_agg(q1);
+            ag_having_ok = 0;
             render_agg(text, sizeof text, &at);
+            for (i = 1; i <= nbind; i++) /* (having's parameters too) */
+                HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
             if (rnd() % 3 == 0) {
                 has_limit = 1;
                 limit = rnd() % 6;
@@ -1388,6 +1675,9 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
             queries++;
             rows += n;
             multi += ng > 1;
+            havings += ag_hroot >= 0;
+            for (i = 0; i < ag_ngrp; i++)
+                named += ag_gsel[i] == 2;
             HXCHECK_EQ_INT(hxq_query_free(q1), HXQ_OK);
             HXCHECK_EQ_INT(hxq_query_free(q2), HXQ_OK);
         }
@@ -1401,14 +1691,15 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
                  queries, rows, multi, on_index);
     hxtests_note("plans: %d read everything, %d an index's end, %d rows in an index's order, "
                  "%d the collection's count", plans[3], plans[4], plans[5], plans[6]);
-    HXCHECK(queries == 1800 && multi > 600 && on_index > 100);
+    hxtests_note("%d with having, %d group paths named by an item", havings, named);
+    HXCHECK(queries == 1800 && multi > 450 && on_index > 100 && havings > 300 && named > 300);
     HXCHECK(plans[4] > 50 && plans[5] > 200 && plans[6] > 30);
 }
 
 /* ---- allocation failure ------------------------------------------------------------------------ */
 
 static char exp_sorted[512], exp_plain[512], exp_scan[512], exp_rows[2048], exp_rows2[2048];
-static char exp_plans[3][1024];
+static char exp_plans[3][1024], exp_m51[2][2048];
 
 /* An aggregate cursor's rows, as JSON (hxq_doc_json), one after another;
  * a next or a conversion that ran out of memory is retried as drain does. */
@@ -1431,7 +1722,11 @@ static int drain_rows(hxq_docs *d, hxq_cursor *cur, char *out, size_t cap, int o
         }
         if (s != HXQ_OK)
             break;
-        HXCHECK_EQ_UINT(idlen, 0);
+        if (idlen) { /* a projection's row: its id first */
+            char b[64];
+            show_id((const uint8_t *)id, idlen, b, sizeof b);
+            at += (size_t)snprintf(out + at, cap - at, "%s:", b);
+        }
         while ((s = hxq_doc_json(d, doc, len, &json, NULL)) == HXQ_E_NOMEM) {
             (*nomems)++;
             if (!once)
@@ -1657,6 +1952,32 @@ static int qscript(long fail, int once, int record)
             HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
         }
     }
+    { /* a projection, and having (milestone 51) */
+        static const char *const texts[2] = {
+            "a >= 2 select b, n.x as x, pad order by pad desc limit 6 offset 1",
+            "group by b select b as k, count(*) as n, sum(a) as s having n > 5 and s >= 10 "
+            "or not exists(k) order by s"
+        };
+        static char rows[2048];
+        int k;
+        for (k = 0; k < 2; k++) {
+            hxq_query *q3 = NULL;
+            STEP(hxq_query_parse(d, texts[k], strlen(texts[k]), &q3, NULL, NULL));
+            if (s != HXQ_OK)
+                continue;
+            STEP(hxq_query_open(d, "c", q3, &cur));
+            if (s == HXQ_OK) {
+                if (drain_rows(d, cur, rows, sizeof rows, once, &nomems)) {
+                    if (record)
+                        snprintf(exp_m51[k], sizeof exp_m51[k], "%s", rows);
+                    else if (once || c.failures == 0)
+                        HXCHECK_EQ_STR(rows, exp_m51[k]);
+                }
+                hxq_cursor_close(cur);
+            }
+            HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
+        }
+    }
 #undef STEP
     (void)spoiled;
     c.paused = 1;
@@ -1683,6 +2004,9 @@ HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
     hxtests_note("on the index: %s; %s; %s", exp_plans[0], exp_plans[1], exp_plans[2]);
     HXCHECK(strlen(exp_rows) > 100 && strlen(exp_rows2) > 50);
     HXCHECK_EQ_STR(exp_plans[1], "{\"max(a)\":4};");
+    hxtests_note("a projection: %s", exp_m51[0]);
+    hxtests_note("having: %s", exp_m51[1]);
+    HXCHECK(strlen(exp_m51[0]) > 100 && strlen(exp_m51[1]) > 10);
     HXCHECK_EQ_STR(exp_plans[2], "{\"n\":30,\"count(*)\":30};");
     for (once = 0; once < 2; once++) {
         for (fail = 0; fail < 5000; fail++)

@@ -382,6 +382,50 @@ static void check_contents(hxq_docs *d, hxq_dsnap *ds, const world *w)
 
 /* nq random queries, filters (and orders, limits, offsets) against the
  * model, the same again written in the QL. */
+static int proj_rows; /* projection rows checked on snapshots */
+
+/* A projection of paths it[0..ni) on the snapshot: each row the items
+ * its document had at the snapshot's moment (w), under their names. */
+static void check_projection(hxq_dsnap *ds, hxq_query *q, const world *w, const int *it, int ni)
+{
+    hxq_cursor *cur = NULL;
+    const void *id, *doc;
+    uint32_t idlen;
+    size_t len;
+    hxq_status s;
+    HXREQUIRE_EQ_INT(hxq_dsnap_query_open(ds, "r", q, &cur), HXQ_OK);
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        hxq_buf b, c;
+        int k, i, present = 0;
+        for (k = 0; k < NDOC; k++)
+            if (!w->r[k].dead && w->r[k].idlen == idlen && memcmp(w->r[k].id, id, idlen) == 0)
+                break;
+        HXREQUIRE(k < NDOC);
+        hxq__buf_init(&b, qm_mem());
+        for (i = 0; i < ni; i++)
+            present += w->r[k].f[it[i]] >= 0;
+        hxq__cbor_put_head(&b, 5, (uint64_t)present);
+        for (i = 0; i < ni; i++) {
+            wbuf v;
+            if (w->r[k].f[it[i]] < 0)
+                continue;
+            hxq__cbor_put_head(&b, 3, strlen(paths[it[i]]));
+            hxq__buf_put(&b, paths[it[i]], strlen(paths[it[i]]));
+            v.n = 0;
+            w_value(&v, w->r[k].f[it[i]]);
+            hxq__buf_put(&b, v.b, v.n);
+        }
+        hxq__buf_init(&c, qm_mem());
+        HXREQUIRE_EQ_INT(hxq__cbor_canon(qm_mem(), b.p, b.n, 8, &c, NULL), HXQ_OK);
+        HXCHECK(c.n == len && memcmp(c.p, doc, len) == 0);
+        hxq__buf_free(&b);
+        hxq__buf_free(&c);
+        proj_rows++;
+    }
+    HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+    hxq_cursor_close(cur);
+}
+
 static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
 {
     static char want[8200], got[8200], text[16384];
@@ -429,6 +473,17 @@ static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
             to = has_limit && limit < n - from ? from + (size_t)limit : n;
             show_list(l + from, to - from, want, sizeof want);
             HXCHECK_EQ_STR(run_snap(ds, "r", q, 0), want);
+        }
+        if (t % 3 == 1) { /* as a projection: the same documents, each a row */
+            int it[2];
+            it[0] = (int)(rnd() % NPATH);
+            it[1] = (it[0] + 1 + (int)(rnd() % (NPATH - 1))) % NPATH;
+            HXREQUIRE_EQ_INT(hxq_query_field(q, paths[it[0]], NULL), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_query_field(q, paths[it[1]], NULL), HXQ_OK);
+            HXCHECK_EQ_STR(run_snap(ds, "r", q, 0), want);
+            check_projection(ds, q, w, it, 2);
+            HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK); /* (on with a plain one) */
+            HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
         }
         if (t % 4 == 0) { /* in the QL */
             size_t at = 0;
@@ -480,9 +535,11 @@ static int check_aggs(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
             HXREQUIRE(f >= 0);
             HXREQUIRE_EQ_INT(hxq_query_where(q, f), HXQ_OK);
         }
-        for (i = 1; i <= nbind; i++)
-            HXREQUIRE_EQ_INT(hxq_query_bind(q, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+        ag_having_ok = 1;
         gen_agg(q);
+        ag_having_ok = 0;
+        for (i = 1; i <= nbind; i++) /* (having's parameters too) */
+            HXREQUIRE_EQ_INT(hxq_query_bind(q, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
         ng = m_agg(w->r, m);
         HXREQUIRE_EQ_INT(hxq_dsnap_query_open(ds, "r", q, &cur), HXQ_OK);
         {
@@ -614,7 +671,9 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
                  "on an index",
                  taken, queries, aggs, ix_plans);
     HXCHECK(aggs > 200);
-    hxtests_note("%d aggregate queries answered by the snapshot's count", count_plans);
+    hxtests_note("%d aggregate queries answered by the snapshot's count, %d projection rows",
+                 count_plans, proj_rows);
+    HXCHECK(proj_rows > 1000);
     HXCHECK(count_plans > 10);
     HXCHECK(taken >= 15);
     HXCHECK(ix_plans > queries / 4);

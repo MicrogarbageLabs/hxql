@@ -64,6 +64,15 @@ typedef struct qgroup
 
 #define NO_PATH 0xFFFFFFFFu /* count(*) */
 
+/* A plain select item (milestone 51): a projection's field, or a name for
+ * a group path. Its name is at q->names[name..+nlen). */
+typedef struct qfield
+{
+    uint32_t path;
+    size_t name;
+    uint32_t nlen;
+} qfield;
+
 typedef struct qagg
 {
     uint8_t kind; /* hxq_agg */
@@ -91,11 +100,14 @@ struct hxq_query
     uint32_t ngrp, cgrp;
     qagg *agg;        /* select */
     uint32_t nagg, cagg;
+    qfield *fld;      /* select's plain items */
+    uint32_t nfld, cfld;
     hxq_buf names;    /* the rows' field names */
     qparam *par; /* one for each parameter used, in order of first use */
     uint32_t npar, cpar, max_param;
     hxq_buf pool;
     int32_t root; /* -1: every document */
+    int32_t hroot; /* having (-1: none) */
     uint64_t limit, offset;
     int has_limit;
     uint32_t cursors;
@@ -154,6 +166,10 @@ struct hxq_cursor
     size_t *kat;         /* each order field's offset and size */
     uint32_t *col;       /* AGG: the row field each order key names */
     int aplan;           /* AGG: AP_* (see "plans") */
+    hxq_buf row;         /* a projection's row */
+    const void *pid;     /* ... whose document's id this is, while */
+    uint32_t pidl;       /* making it ran out of memory */
+    int ppending;
     uint64_t total;      /* the collection's documents (AP_COUNT) */
 };
 
@@ -342,6 +358,7 @@ hxq_status hxq_query_new(hxq_docs *docs, hxq_query **out)
     q->d = docs;
     q->mem = docs->mem;
     q->root = -1;
+    q->hroot = -1;
     hxq__buf_init(&q->pool, docs->mem);
     hxq__buf_init(&q->names, docs->mem);
     docs->queries++;
@@ -367,6 +384,7 @@ hxq_status hxq_query_free(hxq_query *q)
     hxq__free(q->mem, q->ord, (size_t)q->cord * sizeof *q->ord);
     hxq__free(q->mem, q->grp, (size_t)q->cgrp * sizeof *q->grp);
     hxq__free(q->mem, q->agg, (size_t)q->cagg * sizeof *q->agg);
+    hxq__free(q->mem, q->fld, (size_t)q->cfld * sizeof *q->fld);
     hxq__free(q->mem, q->par, (size_t)q->cpar * sizeof *q->par);
     hxq__buf_free(&q->names);
     hxq__buf_free(&q->pool);
@@ -624,6 +642,20 @@ hxq_status hxq_query_where(hxq_query *q, hxq_qn node)
     return HXQ_OK;
 }
 
+hxq_status hxq_query_having(hxq_query *q, hxq_qn node)
+{
+    if (!q)
+        return HXQ_E_INVALID;
+    if (q->cursors)
+        return HXQ_E_BUSY;
+    if (q->err != HXQ_OK)
+        return q->err;
+    if (!node_ok(q, node))
+        return HXQ_E_INVALID;
+    q->hroot = node;
+    return HXQ_OK;
+}
+
 hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,
                               int desc, size_t *path_err)
 {
@@ -694,8 +726,9 @@ int hxq__query_has_name(const hxq_query *q, const char *name, size_t n)
 
 /* A new field name, appended to q->names: *off. A name already there,
  * empty, too long, or not UTF-8: HXQ_E_INVALID. */
-static hxq_status add_name(hxq_query *q, const char *a, size_t an, const char *b, size_t bn,
-                           const char *c, size_t cn, size_t *off, uint32_t *len)
+static hxq_status add_name_as(hxq_query *q, const char *a, size_t an, const char *b,
+                              size_t bn, const char *c, size_t cn, size_t *off, uint32_t *len,
+                              int unique)
 {
     size_t start = q->names.n, n = an + bn + cn;
     if (n == 0 || n > 0xFFFF)
@@ -710,12 +743,18 @@ static hxq_status add_name(hxq_query *q, const char *a, size_t an, const char *b
     }
     q->names.n = start; /* (not ours yet: checked first) */
     if (hxq__utf8_bad(q->names.p + start, n) != n ||
-        hxq__query_has_name(q, (const char *)q->names.p + start, n))
+        (unique && hxq__query_has_name(q, (const char *)q->names.p + start, n)))
         return HXQ_E_INVALID;
     q->names.n = start + n;
     *off = start;
     *len = (uint32_t)n;
     return HXQ_OK;
+}
+
+static hxq_status add_name(hxq_query *q, const char *a, size_t an, const char *b, size_t bn,
+                           const char *c, size_t cn, size_t *off, uint32_t *len)
+{
+    return add_name_as(q, a, an, b, bn, c, cn, off, len, 1);
 }
 
 hxq_status hxq__query_group_n(hxq_query *q, const char *path, size_t plen, size_t *path_err)
@@ -808,21 +847,149 @@ hxq_status hxq_query_agg(hxq_query *q, hxq_agg kind, const char *path, const cha
                             name ? strlen(name) : 0, NULL);
 }
 
-/* The row field order key k names: a group path (the same path), or a
- * field whose name is the key written as one name. NO_PATH: none. */
-static uint32_t order_col(const hxq_query *q, uint32_t k)
+/* A plain item: path, named name (NULL: the path's text). Its name is
+ * checked with the others when the query is opened (or parsed), since a
+ * group path it names may come later. */
+hxq_status hxq__query_field_n(hxq_query *q, const char *path, size_t plen, const char *name,
+                              size_t nlen, size_t *path_err)
 {
-    const hxq_path *p = q->path[q->ord[k].path];
+    uint32_t pi, len;
+    size_t off;
+    hxq_status s;
+    if (!q || !path || (!name && nlen))
+        return HXQ_E_INVALID;
+    if (q->cursors)
+        return HXQ_E_BUSY;
+    if (GROW(q, fld, cfld, (uint64_t)q->nfld + 1) != 0)
+        return HXQ_E_NOMEM;
+    s = add_path(q, path, plen, &pi, path_err);
+    if (s != HXQ_OK)
+        return s;
+    s = name ? add_name_as(q, name, nlen, NULL, 0, NULL, 0, &off, &len, 0)
+             : add_name_as(q, path, plen, NULL, 0, NULL, 0, &off, &len, 0);
+    if (s != HXQ_OK) {
+        hxq__path_free(q->mem, q->path[--q->npath]);
+        if (path_err)
+            *path_err = (size_t)-1;
+        return s;
+    }
+    q->fld[q->nfld].path = pi;
+    q->fld[q->nfld].name = off;
+    q->fld[q->nfld].nlen = len;
+    q->nfld++;
+    return HXQ_OK;
+}
+
+hxq_status hxq_query_field(hxq_query *q, const char *path, const char *name)
+{
+    if (!path)
+        return HXQ_E_INVALID;
+    return hxq__query_field_n(q, path, strlen(path), name, name ? strlen(name) : 0, NULL);
+}
+
+int hxq__query_is_agg(const hxq_query *q)
+{
+    return is_agg(q);
+}
+
+static int is_projection(const hxq_query *q)
+{
+    return q && q->nfld && !is_agg(q);
+}
+
+/* The group a plain item names in an aggregate query (NO_PATH: none). */
+static uint32_t field_group(const hxq_query *q, uint32_t f)
+{
+    uint32_t i;
+    for (i = 0; i < q->ngrp; i++)
+        if (hxq__path_eq(q->path[q->fld[f].path], q->path[q->grp[i].path]))
+            return i;
+    return NO_PATH;
+}
+
+/* Group k's name in a row: a plain item's that names it, else its text. */
+static void group_name(const hxq_query *q, uint32_t k, size_t *off, uint32_t *len)
+{
+    uint32_t f;
+    for (f = 0; f < q->nfld; f++)
+        if (field_group(q, f) == k) {
+            *off = q->fld[f].name;
+            *len = q->fld[f].nlen;
+            return;
+        }
+    *off = q->grp[k].name;
+    *len = q->grp[k].nlen;
+}
+
+static int name_eq(const hxq_query *q, size_t a, uint32_t an, size_t b, uint32_t bn)
+{
+    return an == bn && memcmp(q->names.p + a, q->names.p + b, an) == 0;
+}
+
+uint32_t hxq__query_bad_field(const hxq_query *q, int *why)
+{
+    uint32_t f, j, g, k;
+    for (f = 0; f < q->nfld; f++) {
+        const qfield *x = &q->fld[f];
+        *why = 2; /* a name used twice */
+        for (j = 0; j < f; j++)
+            if (name_eq(q, x->name, x->nlen, q->fld[j].name, q->fld[j].nlen))
+                return f;
+        if (!is_agg(q))
+            continue;
+        g = field_group(q, f);
+        if (g == NO_PATH) {
+            *why = 1;
+            return f;
+        }
+        for (j = 0; j < f; j++)
+            if (field_group(q, j) == g)
+                return f;
+        for (k = 0; k < q->nagg; k++)
+            if (name_eq(q, x->name, x->nlen, q->agg[k].name, q->agg[k].nlen))
+                return f;
+        for (k = 0; k < q->ngrp; k++) {
+            size_t off;
+            uint32_t len;
+            group_name(q, k, &off, &len);
+            if (k != g && (name_eq(q, x->name, x->nlen, off, len) ||
+                           name_eq(q, x->name, x->nlen, q->grp[k].name, q->grp[k].nlen)))
+                return f; /* (a group path's own text stays taken) */
+        }
+    }
+    return NO_PATH;
+}
+
+/* The row field path p names: a group path (the same path), or a field
+ * whose name is p written as one name (an aggregate's, or a plain item's
+ * for its group). NO_PATH: none. */
+static uint32_t row_col(const hxq_query *q, const hxq_path *p)
+{
     uint32_t i;
     for (i = 0; i < q->ngrp; i++)
         if (hxq__path_eq(p, q->path[q->grp[i].path]))
             return i;
-    if (p->nseg == 1 && p->seg[0].name)
+    if (p->nseg == 1 && p->seg[0].name) {
         for (i = 0; i < q->nagg; i++)
             if (q->agg[i].nlen == p->seg[0].len &&
                 memcmp(q->names.p + q->agg[i].name, p->seg[0].name, p->seg[0].len) == 0)
                 return q->ngrp + i;
+        for (i = 0; i < q->nfld; i++)
+            if (q->fld[i].nlen == p->seg[0].len &&
+                memcmp(q->names.p + q->fld[i].name, p->seg[0].name, p->seg[0].len) == 0)
+                return field_group(q, i);
+    }
     return NO_PATH;
+}
+
+int hxq__query_leaf_row(const hxq_query *q, hxq_qn leaf)
+{
+    return row_col(q, q->path[q->node[leaf].path]) != NO_PATH;
+}
+
+static uint32_t order_col(const hxq_query *q, uint32_t k)
+{
+    return row_col(q, q->path[q->ord[k].path]);
 }
 
 uint32_t hxq__query_bad_order(const hxq_query *q)
@@ -834,6 +1001,29 @@ uint32_t hxq__query_bad_order(const hxq_query *q)
         if (order_col(q, k) == NO_PATH)
             return k;
     return NO_PATH;
+}
+
+/* Does every leaf of node i name a row field? */
+static int having_ok(const hxq_query *q, uint32_t i)
+{
+    const qnode *nd = &q->node[i];
+    uint32_t k;
+    switch (nd->kind) {
+    case N_AND:
+    case N_OR:
+        for (;;) {
+            for (k = 0; k < nd->n; k++)
+                if (!having_ok(q, q->kid[nd->a + k]))
+                    return 0;
+            if (nd->prev < 0)
+                return 1;
+            nd = &q->node[nd->prev];
+        }
+    case N_NOT:
+        return having_ok(q, nd->a);
+    default:
+        return row_col(q, q->path[nd->path]) != NO_PATH;
+    }
 }
 
 hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v)
@@ -877,9 +1067,12 @@ static void operand(const hxq_query *q, uint32_t vi, const uint8_t **p, size_t *
     }
 }
 
-/* Does doc[0..n) satisfy node i? HXQ_E_INVALID if it is malformed. */
+static void row_field(const uint8_t *p, uint32_t col, const uint8_t **item, uint32_t *n);
+
+/* Does doc[0..n) satisfy node i? HXQ_E_INVALID if it is malformed. With
+ * row (having), the values are that row's fields, which the paths name. */
 static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
-                       size_t n, int *out)
+                       size_t n, const uint8_t *row, int *out)
 {
     const qnode *nd = &q->node[i];
     const uint8_t *f, *o;
@@ -894,7 +1087,7 @@ static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
         int stop = nd->kind == N_OR; /* the result that settles it */
         for (;;) {
             for (k = 0; k < nd->n; k++) {
-                s = eval(q, q->kid[nd->a + k], doc, n, &r);
+                s = eval(q, q->kid[nd->a + k], doc, n, row, &r);
                 if (s != HXQ_OK)
                     return s;
                 if (r == stop) {
@@ -910,20 +1103,28 @@ static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
         return HXQ_OK;
     }
     case N_NOT:
-        s = eval(q, nd->a, doc, n, &r);
+        s = eval(q, nd->a, doc, n, row, &r);
         *out = !r;
         return s;
     default:
         break;
     }
-    s = hxq__cbor_find(doc, n, q->path[nd->path], &at, &size);
+    if (row) {
+        uint32_t il;
+        row_field(row, row_col(q, q->path[nd->path]), &f, &il);
+        s = f ? HXQ_OK : HXQ_NOT_FOUND;
+        at = 0;
+        size = il;
+    } else {
+        s = hxq__cbor_find(doc, n, q->path[nd->path], &at, &size);
+        f = s == HXQ_OK ? doc + at : NULL;
+    }
     if (s == HXQ_NOT_FOUND) {
         *out = nd->kind == N_CMP && nd->op == HXQ_NE;
         return HXQ_OK;
     }
     if (s != HXQ_OK)
         return s;
-    f = doc + at;
     if (nd->kind == N_EXISTS) {
         *out = 1;
         return HXQ_OK;
@@ -964,7 +1165,7 @@ static hxq_status matches(const hxq_query *q, const uint8_t *doc, size_t n, int 
         *m = 1;
         return HXQ_OK;
     }
-    s = eval(q, (uint32_t)q->root, doc, n, m);
+    s = eval(q, (uint32_t)q->root, doc, n, NULL, m);
     return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
 }
 
@@ -1166,6 +1367,7 @@ static void cursor_free(hxq_cursor *c)
     if (c->r)
         hxq__free(mem, c->r, (size_t)c->cr * sizeof *c->r);
     hxq__buf_free(&c->val);
+    hxq__buf_free(&c->row);
     hxq__free(mem, c, sizeof *c);
 }
 
@@ -1817,6 +2019,13 @@ static hxq_status make_rows(hxq_cursor *c, aggs *a)
         }
         if (a->tmp.nomem)
             return HXQ_E_NOMEM;
+        if (q->hroot >= 0) { /* having: only the rows it holds for */
+            int h;
+            if (eval(q, (uint32_t)q->hroot, NULL, 0, a->tmp.p, &h) != HXQ_OK)
+                return HXQ_E_CORRUPT;
+            if (!h)
+                continue;
+        }
         e = (sentry *)hxq__alloc(c->d->mem, sizeof *e + a->tmp.n);
         if (!e)
             return HXQ_E_NOMEM;
@@ -1965,8 +2174,14 @@ static hxq_status next_row(hxq_cursor *c, const void **id, uint32_t *idlen, cons
     hxq__buf_init(&t, c->d->mem);
     hxq__cbor_put_head(&t, 5, present);
     for (k = 0; k < nf; k++) {
-        size_t off = k < q->ngrp ? q->grp[k].name : q->agg[k - q->ngrp].name;
-        uint32_t nl = k < q->ngrp ? q->grp[k].nlen : q->agg[k - q->ngrp].nlen;
+        size_t off;
+        uint32_t nl;
+        if (k < q->ngrp) {
+            group_name(q, k, &off, &nl);
+        } else {
+            off = q->agg[k - q->ngrp].name;
+            nl = q->agg[k - q->ngrp].nlen;
+        }
         row_field(ENTRY_DATA(e), k, &item, &n);
         if (!item)
             continue;
@@ -2316,8 +2531,13 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
         for (i = 0; i < q->npar; i++)
             if (!q->par[i].p)
                 return HXQ_E_INVALID;
+        int why;
         if (hxq__query_bad_order(q) != NO_PATH)
             return HXQ_E_INVALID; /* an order key that is no field of the rows */
+        if (hxq__query_bad_field(q, &why) != NO_PATH)
+            return HXQ_E_INVALID;
+        if (q->hroot >= 0 && (!is_agg(q) || !having_ok(q, (uint32_t)q->hroot)))
+            return HXQ_E_INVALID;
     }
     s = ds ? hxq__dsnap_coll(ds, coll, &col) : hxq__docs_coll(docs, coll, &col);
     if (s != HXQ_OK)
@@ -2336,6 +2556,7 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
     c->skip = q ? q->offset : 0;
     c->left = q && q->has_limit ? q->limit : UINT64_MAX;
     hxq__buf_init(&c->val, docs->mem);
+    hxq__buf_init(&c->row, docs->mem);
     if (ds) { /* the indexes built now, of the collection now */
         const hxq__collection *now = NULL;
         s = hxq__docs_coll(docs, coll, &now);
@@ -2519,15 +2740,75 @@ static hxq_status next_sorted(hxq_cursor *c, const void **id, uint32_t *idlen,
     return HXQ_OK;
 }
 
+/* A projection's row of the document c->val, in c->row. */
+static hxq_status project(hxq_cursor *c)
+{
+    const hxq_query *q = c->q;
+    uint32_t f, present = 0;
+    size_t at, size;
+    hxq_buf t;
+    hxq_status s;
+    for (f = 0; f < q->nfld; f++) {
+        s = hxq__cbor_find(c->val.p, c->val.n, q->path[q->fld[f].path], &at, &size);
+        if (s != HXQ_OK && s != HXQ_NOT_FOUND)
+            return HXQ_E_CORRUPT;
+        present += s == HXQ_OK;
+    }
+    hxq__buf_init(&t, c->d->mem);
+    hxq__cbor_put_head(&t, 5, present);
+    for (f = 0; f < q->nfld; f++) {
+        if (hxq__cbor_find(c->val.p, c->val.n, q->path[q->fld[f].path], &at, &size) != HXQ_OK)
+            continue;
+        hxq__cbor_put_head(&t, 3, q->fld[f].nlen);
+        hxq__buf_put(&t, q->names.p + q->fld[f].name, q->fld[f].nlen);
+        hxq__buf_put(&t, c->val.p + at, size);
+    }
+    c->row.n = 0;
+    s = t.nomem ? HXQ_E_NOMEM
+                : hxq__cbor_canon(c->d->mem, t.p, t.n, 2 * HXQ_DOC_MAX_DEPTH + 1, &c->row, NULL);
+    hxq__buf_free(&t);
+    return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
+}
+
 hxq_status hxq_cursor_next(hxq_cursor *cur, const void **id, uint32_t *idlen,
                            const void **doc, size_t *len)
 {
+    const void *i;
+    uint32_t il;
+    hxq_status s;
     if (!cur)
         return HXQ_E_INVALID;
     if (cur->mode == M_AGG)
         return next_row(cur, id, idlen, doc, len);
-    return cur->mode == M_STREAM ? next_streamed(cur, id, idlen, doc, len)
-                                 : next_sorted(cur, id, idlen, doc, len);
+    if (!is_projection(cur->q))
+        return cur->mode == M_STREAM ? next_streamed(cur, id, idlen, doc, len)
+                                     : next_sorted(cur, id, idlen, doc, len);
+    /* a projection: the document's row; if that runs out of memory, the
+     * next call makes it again (the document is still in c->val) */
+    if (cur->ppending) {
+        i = cur->pid;
+        il = cur->pidl;
+    } else {
+        s = cur->mode == M_STREAM ? next_streamed(cur, &i, &il, NULL, NULL)
+                                  : next_sorted(cur, &i, &il, NULL, NULL);
+        if (s != HXQ_OK)
+            return s;
+    }
+    s = project(cur);
+    cur->ppending = s == HXQ_E_NOMEM;
+    cur->pid = i;
+    cur->pidl = il;
+    if (s != HXQ_OK)
+        return s;
+    if (id)
+        *id = i;
+    if (idlen)
+        *idlen = il;
+    if (doc)
+        *doc = cur->row.p;
+    if (len)
+        *len = cur->row.n;
+    return HXQ_OK;
 }
 
 void hxq_cursor_close(hxq_cursor *cur)

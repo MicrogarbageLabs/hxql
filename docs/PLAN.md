@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1805,3 +1805,66 @@ temp > 20 group by sensor select count(*), avg(temp) as mean, max(t) order by me
     Mutation checks: 14 of 15 planted bugs caught. The one that survives cannot change a row: an end read from the documents missing the path, which only costs the reads of those documents.
 
 Not in this phase: conditions on the rows (`having`), projecting documents (`select` of plain paths), expressions inside aggregates (`sum(a * b)`), `count(distinct p)`, and aggregates kept up to date as documents are written (materialized views).
+
+## 27. Phase 21: rows, finished
+
+Decided (2026-12-23): Phase 21 **finishes the rows** Phase 20 began: `select` of plain paths (a query that gives a few fields of each document instead of all of it, and names a group's field), `having` (conditions on the rows), and `count(distinct p)`. Each was set aside in section 26. The choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### No format step
+
+Nothing new is written; every database can be asked.
+
+### The language (`docs/QUERY.md` changes with it)
+
+```
+age >= 30 select name, address.city as city order by age desc limit 10
+group by sensor select sensor as s, count(distinct day) as days, avg(temp) as m having m > 25 and days >= 3
+```
+
+* **`select` items may be plain paths**: `item = agg [ "as" name ] | path [ "as" name ]`. A plain path is told from an aggregate by what follows its first word (an aggregate's word is followed by `(`).
+* **`having filter`**, a clause (at most once, in any order among the others): a filter whose paths name fields of the rows, as `order by`'s keys do (a group path, or a name written as one name); anything else is an error at the path ("not a field of the rows").
+* **`count(distinct path)`**: `distinct` is a word only right after `count(`; its default name is `count(distinct path)`.
+* **Still no new reserved words** *(default)*: `having` begins a clause anywhere a clause may begin except at the very start of the query, where it is a path (`having > 3` compares the field `having`); a query whose only clauses need it at the start writes another clause first, as their order is free. `select` at the start begins a clause unless an operator, `in`, `.` or `[` follows it, or nothing does (then it is a path, as now: `select > 1`, `select.x = 1`).
+* **The C builders**: `hxq_query_field(q, path, name)` (a plain item; name NULL for the path's text), `hxq_query_having(q, node)` (a node built with the `hxq_q_*` builders, as for `hxq_query_where`), and `HXQ_AGG_COUNT_DISTINCT` (appended to `hxq_agg`, so the others keep their numbers) for `hxq_query_agg`.
+
+### The meaning
+
+* **A projection** is a query with plain `select` items and no aggregate or `group by`: it selects, orders and slices **documents**, exactly as without the `select` (its `order by` names document paths, the planner and indexes as before), and gives each as a row of its items: a map with each item's name (its text as written, or the `as` name) and the document's value at the path, as stored (not in a canonical form: the row is one document's), absent when the path is missing. A cursor gives each row **with its document's id** *(default)*; two items with one name are an error, as for aggregates.
+* **In an aggregate query** a plain item must be a group path ("not a group path: use an aggregate" otherwise); it names that group's field (`group by sensor select sensor as s`), which is in the row with or without the item. Plain items and aggregates without `group by`: the same error.
+* **`having`** keeps the rows for which its filter holds, evaluated on the row by the filter rules (missing fields, classes, `exists`, `in`, `not`, parameters) **before** `order by`, `offset` and `limit`. It is an error in a query that is not an aggregate query (`HXQ_E_SYNTAX` "having needs group by or select"; `HXQ_E_INVALID` from `hxq_query_open`).
+* **`count(distinct p)`**: the number of distinct values present at `p` in the group, by the query's equality (`1` and `1.0` are one value, so is every NaN; null counts as a value). Each group keeps a set of the canonical values it met; `HXQ_E_NOMEM` if they do not fit, as for groups.
+* **Plans**: a projection is planned as its query without the `select`. `having` runs on finished rows, so it changes no plan: on an index's order (section 26) a run's rows are filtered before they are given, and a `limit` still stops early. `count(distinct p)` alone (or per group on the index's order), with `p` indexed and only ranges on `p`, counts a run of equal keys at a time: runs hold disjoint values, so only one run's set is in memory *(default)*.
+
+### The tool
+
+* `find COLL QUERY`: a projection's rows print as `{"id": ..., "doc": {row}}`, the same shape as documents (today a row with an id would print the whole document); aggregate rows as now.
+
+### Milestones (each a separate commit)
+
+51. **Projections and having**: plain `select` items (projections, and group paths named in aggregate queries), `having`, the builders, `QUERY.md`, the tool's `find`. Tests:
+    * `tests/query.c`: random projections (random filters, orders, limits and offsets, random items with and without `as`, paths missing in some documents) against `tests/query_model.h`, which learns them, in the QL too, with and without indexes and in the expiring rounds; random aggregate queries gain random `having` filters (over group fields and aggregates, with parameters) and group-path items, against `tests/agg_model.h`; the allocation sweep runs a projection and a `having`;
+    * `tests/ql.c`: the grammar, the contextual words (`having` and `select` as fields at the start, `having` after a filter, `select a` against `select > 1`), every new error;
+    * `tests/dindex.c`: a projection takes its query's plan; `having` on rows in an index's order with a `limit`;
+    * `tests/docsnap.c`: a snapshot's projections and `having` against its moment; `tests/tool.c`: `find` with a projection.
+
+    Done. The builders and the rules are in `src/hxq_query.c` (plain items, their names, `having` evaluated by the filter's own evaluator on a row's fields), the clauses in `src/hxq_ql.c`. Changes and findings:
+    * **A projection is its query, then a row**: the cursor runs the query as without the items and turns each document into its row as it is given (`hxq_cursor_next`); a row that runs out of memory is made again by the next call from the document still held, so no document is lost.
+    * **`having` runs where the rows are made**, before they are sorted or sliced, so it holds on every plan: on an index's order a run's rows are filtered before they are given.
+    * **Names are checked once the whole query is known** (at the open, and at the end of parsing, at the item): a plain item may name a group path that comes later in the text. A group path's own text stays taken when an item renames it, as it already was for aggregates, so `group by a, b select b as c, a as b` is a name used twice.
+    * **A name is the path as written**: `select "k"` gives a field named `"k"`, quotes included, as `group by` and the aggregates' default names already do. A path is UTF-8, so its text is always a valid name.
+    * The order-key error now reads "not a field of the rows: a group path or a name in select", since plain items' names count too; `tests/ql.c`'s old messages changed with it.
+    * The tool's `find` prints what the cursor gives (`hxq_doc_json`) instead of fetching the document again by its id, so a projection prints its row.
+
+    Tests:
+    * `tests/query.c`: `random_projections_against_a_model`, 1,200 random projections (random filters, orders, limits, offsets and items, some named), each built in C and against the same query without its items (the same documents in the same order), each row the model's for its document, written in the QL with the `select` anywhere among the clauses and run on a database with three indexes (726 of them on an index), and against the model's set; 34,341 rows. The random aggregate queries gain plain items naming group paths (533) and random `having` filters (440, with parameters) against `tests/agg_model.h`; the allocation sweep runs a projection and a `having` (825 points).
+    * `tests/ql.c`: `projections_and_having` (projections, items naming groups, `having` before order and slices, the filter rules on rows, parameters, the words as fields, the builders and what an open refuses), 28 new errors, the new words in the token soup.
+    * `tests/dindex.c`: `projections_and_having_on_indexes`: eight projections planned exactly as their queries, and `having` on rows in an index's order with limits and offsets, equal to a full read's.
+    * `tests/docsnap.c`: projections on held snapshots (3,447 rows) against their moments, and `having` in their aggregate queries; `tests/tool.c`: `find` with projections and `having`.
+
+    Mutation checks: 15 of 15 planted bugs caught, one only after a test was added for it (a `having` with no condition at all on a projection, which an open must refuse).
+52. **count(distinct p)**: the sets, their index plan, the tool, README, AGENTS.md, an example (`examples/doc_stats.c` gains distinct days per sensor and a `having`). Tests:
+    * `tests/agg_model.h` learns `count(distinct p)` (`tests/query.c` random queries with it, in the QL too, on indexes, in the allocation sweep);
+    * `tests/dindex.c`: the plan chosen when it should be, and the counts a full read's (values whose keys collide in every class, expired documents, empty ranges); its memory one run's;
+    * `tests/ql.c`: `distinct` as a field elsewhere, its errors.
+
+Not in this phase: `select *` and computed fields (`select a + b`), nesting a projection's fields (`a.b` stays one flat field named `a.b`), `distinct` on whole rows or on other aggregates (`sum(distinct p)`), and ordering a projection by an item's `as` name.

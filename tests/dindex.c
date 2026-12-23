@@ -402,9 +402,9 @@ static const char *rows(hxq_docs *d, const char *coll, const char *text, int *mo
     *ranges = hxq__cursor_plan(cur, mode, &nr) ? (int)nr : -1;
     while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
         char *json = NULL;
-        HXCHECK_EQ_UINT(idlen, 0);
         HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
-        at += (size_t)snprintf(out + at, sizeof out - at, "%s;", json);
+        at += (size_t)snprintf(out + at, sizeof out - at, "%.*s%s%s;", (int)idlen,
+                               (const char *)id, idlen ? ":" : "", json); /* (a projection's id) */
         hxq_doc_free(d, json);
     }
     HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
@@ -641,6 +641,83 @@ HXTEST(rows_in_the_index_order_hold_one_run)
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     hxq_close(db);
     HXCHECK_EQ_INT(c.live, 0);
+}
+
+/* The ";"-ended lines of s, sorted, in place. */
+static void sort_lines(char *s)
+{
+    static char *l[512];
+    static char buf[8192];
+    size_t n = 0, i, at = 0;
+    char *p = s;
+    while (*p && n < 512) {
+        char *e = strchr(p, ';');
+        if (!e)
+            break;
+        *e = 0;
+        l[n++] = p;
+        p = e + 1;
+    }
+    qsort(l, n, sizeof *l, str_cmp);
+    for (i = 0; i < n; i++)
+        at += (size_t)snprintf(buf + at, sizeof buf - at, "%s;", l[i]);
+    memcpy(s, buf, at + 1);
+}
+
+/* A projection is planned as its query without the items; having keeps
+ * rows in an index's order, and a limit there still stops early. */
+HXTEST(projections_and_having_on_indexes)
+{
+    static const char *const plain[] = {
+        "v = 1", "v in [1, true, \"b\"]", "v > 0 and v < 4", "order by v desc limit 3",
+        "w = 2 order by n", "n > 3", "", "v >= \"a\" order by v limit 2 offset 1",
+    };
+    static const char *const having[] = {
+        "group by v select count(*) as c, sum(n) as s having c > 1 or s > 15",
+        "group by v select count(*) as c having c > 1 limit 2",
+        "group by v select v as value, max(n) as m having value != 1 and m < 18 order by "
+        "value desc limit 3 offset 1",
+        "group by w select sum(n) as s having s > 60",
+        "v > 0 group by v having exists(v) limit 3",
+    };
+    hxq_db *db0 = open_ram_clock(0), *db1 = open_ram_clock(0);
+    hxq_docs *d0 = docs_of(db0), *d1 = docs_of(db1);
+    int k, mode, nr, mode2, nr2;
+    agg_docs(d0, 0);
+    HXREQUIRE_EQ_INT(hxq_index_create(d1, "r", "v"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d1, "r", "w"), HXQ_OK);
+    agg_docs(d1, 0);
+    for (k = 0; k < (int)(sizeof plain / sizeof plain[0]); k++) {
+        char text[256], want[8192], plan1[128], plan2[128];
+        snprintf(text, sizeof text, "%s select v, n as m", plain[k]);
+        char got[8192];
+        snprintf(want, sizeof want, "%s", rows(d0, "r", text, &mode, &nr));
+        snprintf(got, sizeof got, "%s", rows(d1, "r", text, &mode2, &nr2));
+        if (!strstr(text, "order")) { /* in no order: another one */
+            sort_lines(want);
+            sort_lines(got);
+        }
+        HXCHECK_EQ_STR(got, want);
+        ql(d1, "r", plain[k], plan1);
+        ql(d1, "r", text, plan2);
+        HXCHECK_EQ_STR(plan2, plan1);
+        HXCHECK(strncmp(plan1, "index", 5) == 0 || k >= 5);
+    }
+    for (k = 0; k < (int)(sizeof having / sizeof having[0]); k++) {
+        char want[8192];
+        snprintf(want, sizeof want, "%s", rows(d0, "r", having[k], &mode, &nr));
+        HXCHECK_EQ_INT(mode, 3);
+        HXCHECK_EQ_STR(rows(d1, "r", having[k], &mode2, &nr2), want);
+        HXCHECK_EQ_INT(mode2, 5); /* rows in the index's order */
+        HXCHECK(want[0] != 0);
+    }
+    HXCHECK_EQ_STR(rows(d1, "r", "group by v select count(*) as c having c > 1 limit 2", &mode,
+                        &nr),
+                   "{\"c\":2,\"v\":true};{\"c\":2,\"v\":-5};");
+    HXCHECK_EQ_INT(hxq_docs_close(d0), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(d1), HXQ_OK);
+    hxq_close(db0);
+    hxq_close(db1);
 }
 
 HXTEST(colliding_keys_keep_their_order)

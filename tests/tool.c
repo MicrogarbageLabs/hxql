@@ -1562,6 +1562,23 @@ HXTEST(aggregate_rows)
     HXCHECK(strstr(err_buf, "not a field of the rows") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);
     HXCHECK(strstr(out_buf, "group by") != NULL);
+    /* projections (milestone 51): each document's fields, with its id */
+    HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r", "t > 5 select s, t as temp order by t",
+                       NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 3, \"doc\": {\"s\":\"a\",\"temp\":19.5}}\n"
+                            "{\"id\": 1, \"doc\": {\"s\":\"a\",\"temp\":20.5}}\n"
+                            "{\"id\": 2, \"doc\": {\"s\":\"b\",\"temp\":22}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r", "select s order by t limit 1", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 4, \"doc\": {}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r",
+                       "group by s select s as k, count(*) as n having n > 1", NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "{\"k\":\"a\",\"n\":2}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r", "select s, count(*)", NULL), 1);
+    HXCHECK(strstr(err_buf, "not a group path") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);
+    HXCHECK(strstr(out_buf, "select a, b.c") != NULL);
 }
 
 HXTEST(expiring_documents)

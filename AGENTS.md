@@ -63,7 +63,10 @@ its milestones in order, one commit each.
   answer them from an index (an end for `min`/`max`, the index's order
   for `group by`, the collection's count for `count(*)`) are checked in
   `tests/dindex.c` (each chosen when it should be, the rows a full
-  read's) and counted in `tests/query.c`.
+  read's) and counted in `tests/query.c`. Projections (`select` of plain
+  paths) must give the documents of the same query without the items,
+  in its order, each row the model's for its document; `having` and
+  plain items naming group paths are in `tests/agg_model.h`.
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`

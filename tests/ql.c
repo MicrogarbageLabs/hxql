@@ -482,6 +482,178 @@ HXTEST(aggregate_clauses)
     hxq_close(db);
 }
 
+/* Rows with their ids: "id:json;" each (an aggregate row's id is empty). */
+static const char *idrows(hxq_docs *d, const char *coll, const char *text)
+{
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    size_t at = 99999, len, n = 0;
+    const char *msg = "?";
+    const void *id, *doc;
+    uint32_t idlen;
+    hxq_status s = hxq_query_parse(d, text, strlen(text), &q, &at, &msg);
+    result[0] = 0;
+    if (s == HXQ_E_SYNTAX) {
+        snprintf(result, sizeof result, "syntax error at %zu: %s", at, msg);
+        return result;
+    }
+    if (s == HXQ_OK)
+        s = hxq_query_open(d, coll, q, &cur);
+    while (s == HXQ_OK && (s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        char *json = NULL;
+        HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+        n += (size_t)snprintf(result + n, sizeof result - n, "%.*s:%s;", (int)idlen,
+                              (const char *)id, json);
+        hxq_doc_free(d, json);
+    }
+    if (cur)
+        hxq_cursor_close(cur);
+    if (s != HXQ_NOT_FOUND)
+        snprintf(result, sizeof result, "<%s>", hxq_status_str(s));
+    hxq_query_free(q);
+    return result;
+}
+
+HXTEST(projections_and_having)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    putj(d, "s", "1", "{\"k\": \"a\", \"v\": 1, \"having\": 1, \"select\": 3}");
+    putj(d, "s", "2", "{\"k\": \"a\", \"v\": 2.5, \"n\": {\"x\": [1, 2]}}");
+    putj(d, "s", "3", "{\"k\": \"b\", \"v\": -1.0}");
+    putj(d, "s", "4", "{\"k\": \"b\", \"v\": \"text\", \"n\": {\"x\": 1.0}}");
+    putj(d, "s", "5", "{\"v\": null}");
+    /* a projection: its query's documents, each a row of its items */
+    HXCHECK_EQ_STR(idrows(d, "s", "select k, n.x"),
+                   "1:{\"k\":\"a\"};2:{\"k\":\"a\",\"n.x\":[1,2]};3:{\"k\":\"b\"};"
+                   "4:{\"k\":\"b\",\"n.x\":1.0};5:{};");
+    HXCHECK_EQ_STR(idrows(d, "s", "exists(k) select v as value, k order by v desc limit 2 "
+                                  "offset 1"),
+                   "2:{\"k\":\"a\",\"value\":2.5};1:{\"k\":\"a\",\"value\":1};");
+    HXCHECK_EQ_STR(idrows(d, "s", "select v order by k desc, v"),
+                   "3:{\"v\":-1.0};4:{\"v\":\"text\"};1:{\"v\":1};2:{\"v\":2.5};5:{\"v\":null};");
+    HXCHECK_EQ_STR(idrows(d, "s", "select \"n\".x, n.x[1] as z where"),
+                   "syntax error at 26: expected 'order by', 'group by', 'select', 'having', "
+                   "'limit' or 'offset'");
+    HXCHECK_EQ_STR(idrows(d, "s", "k = \"zzz\" select k"), "");
+    HXCHECK_EQ_STR(idrows(d, "s", "k = \"b\" select k, \"k\", \"k\" as kk"), /* as written */
+                   "3:{\"k\":\"b\",\"kk\":\"b\",\"\\\"k\\\"\":\"b\"};"
+                   "4:{\"k\":\"b\",\"kk\":\"b\",\"\\\"k\\\"\":\"b\"};");
+    /* a group path named by a plain item; order and having by that name */
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select k as key, count(*) as n order by key desc"),
+                   "{\"n\":2,\"key\":\"b\"};{\"n\":2,\"key\":\"a\"};{\"n\":1};");
+    HXCHECK_EQ_STR(rows(d, "s", "select k, sum(v) as t group by k"),
+                   "{\"t\":0};{\"k\":\"a\",\"t\":3.5};{\"k\":\"b\",\"t\":-1.0};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select k as key, count(*) as n having key = \"a\" "
+                                "or not exists(k)"),
+                   "{\"n\":1};{\"n\":2,\"key\":\"a\"};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by \"k\" select k having k = \"b\""), "{\"k\":\"b\"};");
+    /* having: before order, offset and limit; the filter rules on rows */
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select sum(v) as t having t > 0"),
+                   "{\"k\":\"a\",\"t\":3.5};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select sum(v) as t having t != 0 order by t "
+                                "limit 1"),
+                   "{\"k\":\"b\",\"t\":-1.0};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k select sum(v) as t having t >= -1 offset 1"),
+                   "{\"k\":\"a\",\"t\":3.5};{\"k\":\"b\",\"t\":-1.0};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k having k > 1"), ""); /* (classes differ) */
+    HXCHECK_EQ_STR(rows(d, "s", "group by k having k != 1"), "{};{\"k\":\"a\"};{\"k\":\"b\"};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k having not exists(k)"), "{};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by k having k in [\"b\", 2]"), "{\"k\":\"b\"};");
+    HXCHECK_EQ_STR(rows(d, "s", "select count(*) having \"count(*)\" > 9"), "");
+    HXCHECK_EQ_STR(rows(d, "s", "select count(*) as n having n = 5 and (n < 9 or n > 99)"),
+                   "{\"n\":5};");
+    HXCHECK_EQ_STR(rows(d, "s", "having k = 1 group by k"), /* at the start: a path */
+                   "syntax error at 7: expected an operator or 'in'");
+    /* the words stay names */
+    HXCHECK_EQ_STR(ql(d, "s", "having = 1 or select = 3"), "1");
+    HXCHECK_EQ_STR(ql(d, "s", "select.x = 1 or select = 3"), "1");
+    HXCHECK_EQ_STR(ql(d, "s", "select in [3]"), "1");
+    HXCHECK_EQ_STR(idrows(d, "s", "having = 1 select having, select"),
+                   "1:{\"having\":1,\"select\":3};");
+    HXCHECK_EQ_STR(rows(d, "s", "group by having having having = 1"), "{\"having\":1};");
+    /* parameters in having */
+    {
+        hxq_query *q = NULL;
+        const char *t = "group by k select count(*) as n having n = ?1 and k != ?2";
+        HXREQUIRE_EQ_INT(hxq_query_parse(d, t, strlen(t), &q, NULL, NULL), HXQ_OK);
+        HXCHECK_EQ_STR(run(d, "s", q, 0), "<invalid argument>"); /* unbound */
+        HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_int(2)), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_bind(q, 2, hxq_v_text("a")), HXQ_OK);
+        {
+            hxq_cursor *cur = NULL;
+            const void *id, *doc;
+            uint32_t idlen;
+            size_t len;
+            char *json = NULL;
+            HXREQUIRE_EQ_INT(hxq_query_open(d, "s", q, &cur), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+            HXCHECK_EQ_STR(json, "{\"k\":\"b\",\"n\":2}");
+            hxq_doc_free(d, json);
+            HXCHECK_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_NOT_FOUND);
+            hxq_cursor_close(cur);
+        }
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
+    /* the builders: the same rows; what the open refuses */
+    {
+        hxq_query *q = NULL;
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_field(q, NULL, NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_field(q, "a..b", NULL), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_field(q, "k", ""), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_field(q, "k", "\xff"), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_field(q, "v", "value"), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_field(q, "k", NULL), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_exists(q, "k")), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_order(q, "v", 1), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_limit(q, 2), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_offset(q, 1), HXQ_OK);
+        HXCHECK_EQ_STR(run(d, "s", q, 0), "2,1");
+        HXCHECK_EQ_INT(hxq_query_having(q, hxq_q_exists(q, "k")), HXQ_OK);
+        HXCHECK_EQ_STR(run(d, "s", q, 0), "<invalid argument>"); /* not an aggregate query */
+        HXCHECK_EQ_INT(hxq_query_having(q, hxq_q_all(q, NULL, 0)), HXQ_OK); /* no leaf */
+        HXCHECK_EQ_STR(run(d, "s", q, 0), "<invalid argument>");
+        HXCHECK_EQ_INT(hxq_query_having(q, 99), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_having(NULL, 0), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_field(q, "k", "key"), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_COUNT, NULL, "n"), HXQ_OK);
+        HXCHECK_EQ_STR(run(d, "s", q, 0), "<invalid argument>"); /* k: no group path yet */
+        HXCHECK_EQ_INT(hxq_query_group(q, "k"), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_having(q, hxq_q_cmp(q, "key", HXQ_NE, hxq_v_text("b"))),
+                       HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_order(q, "n", 0), HXQ_OK);
+        {
+            hxq_cursor *cur = NULL;
+            const void *id, *doc;
+            uint32_t idlen;
+            size_t len;
+            char *json = NULL;
+            HXREQUIRE_EQ_INT(hxq_query_open(d, "s", q, &cur), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_query_field(q, "x", NULL), HXQ_E_BUSY);
+            HXCHECK_EQ_INT(hxq_query_having(q, 0), HXQ_E_BUSY);
+            HXREQUIRE_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+            HXCHECK_EQ_STR(json, "{\"n\":1}");
+            hxq_doc_free(d, json);
+            HXREQUIRE_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+            HXCHECK_EQ_STR(json, "{\"n\":2,\"key\":\"a\"}");
+            hxq_doc_free(d, json);
+            HXCHECK_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_NOT_FOUND);
+            hxq_cursor_close(cur);
+        }
+        HXCHECK_EQ_INT(hxq_query_having(q, hxq_q_cmp(q, "v", HXQ_EQ, hxq_v_int(1))), HXQ_OK);
+        HXCHECK_EQ_STR(run(d, "s", q, 0), "<invalid argument>"); /* v: no row field */
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* ---- errors ------------------------------------------------------------------------------- */
 
 static const struct
@@ -502,8 +674,8 @@ static const struct
     { "a = 1 or ", 9, "expected a path" },
     { "not", 3, "expected a path" },
     { "a = 1 and not", 13, "expected a path" },
-    { "a = 1 b = 2", 6, "expected 'and', 'or', 'order by', 'group by', 'select', 'limit' or 'offset'" },
-    { "a = 1)", 5, "expected 'and', 'or', 'order by', 'group by', 'select', 'limit' or 'offset'" },
+    { "a = 1 b = 2", 6, "expected 'and', 'or', 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
+    { "a = 1)", 5, "expected 'and', 'or', 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
     { "(a = 1", 6, "expected ')'" },
     { "(a = 1 or (b = 2)", 17, "expected ')'" },
     { "a in 1", 5, "expected '['" },
@@ -543,7 +715,7 @@ static const struct
     { "order by", 8, "expected a path" },
     { "order by a,", 11, "expected a path" },
     { "order by a.. desc", 11, "bad path" },
-    { "order by a sideways", 11, "expected 'order by', 'group by', 'select', 'limit' or 'offset'" },
+    { "order by a sideways", 11, "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
     { "order by a order by b", 11, "a second 'order by'" },
     { "limit", 5, "expected a count" },
     { "limit x", 6, "expected a count" },
@@ -552,8 +724,8 @@ static const struct
     { "limit 18446744073709551616", 6, "count too large" },
     { "limit 1 limit 2", 8, "a second 'limit'" },
     { "offset 1 offset 2", 9, "a second 'offset'" },
-    { "limit 1 a = 1", 8, "expected 'order by', 'group by', 'select', 'limit' or 'offset'" },
-    { "a = 1 limit 1 and b = 2", 14, "expected 'order by', 'group by', 'select', 'limit' or 'offset'" },
+    { "limit 1 a = 1", 8, "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
+    { "a = 1 limit 1 and b = 2", 14, "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
     /* aggregates (milestone 49) */
     { "group x", 6, "expected an operator or 'in'" }, /* "group" alone is a path */
     { "a = 1 group x", 12, "expected 'by'" },
@@ -563,11 +735,12 @@ static const struct
     { "group by a, a", 12, "name used twice" },
     { "group by a group by b", 11, "a second 'group by'" },
     { "select", 6, "expected an operator or 'in'" }, /* a path again */
-    { "a = 1 select", 12, "expected count, sum, min, max or avg and '('" },
-    { "a = 1 select a", 13, "expected count, sum, min, max or avg and '('" },
-    { "select median(a)", 7, "expected an operator or 'in'" }, /* not one: a path */
+    { "a = 1 select", 12, "expected a path" },
+    { "a = 1 select a, count(*)", 13, "not a group path: use an aggregate" },
+    { "select median(a)", 13,
+      "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
     { "select count(*) select sum(a)", 16, "a second 'select'" },
-    { "select count(*), ", 17, "expected count, sum, min, max or avg and '('" },
+    { "select count(*), ", 17, "expected a path" },
     { "select sum(*)", 11, "only count takes '*'" },
     { "select count(a", 14, "expected ')'" },
     { "select count()", 13, "expected a path" },
@@ -580,13 +753,45 @@ static const struct
     { "select sum(a) as x.y", 17, "a name is one word, or quoted" },
     { "select sum(a) as \"\"", 17, "a name must be UTF-8, and not empty" },
     { "select sum(a) as \"\xff\"", 19, "bad name" },
-    { "select count(*) order by c", 25, "not a field of the rows: a group path or an aggregate's name" },
+    { "select count(*) order by c", 25, "not a field of the rows: a group path or a name in select" },
     { "order by b, sum group by b select sum(x)", 12,
-      "not a field of the rows: a group path or an aggregate's name" },
+      "not a field of the rows: a group path or a name in select" },
     { "select sum(v) as t order by t.u", 28,
-      "not a field of the rows: a group path or an aggregate's name" },
+      "not a field of the rows: a group path or a name in select" },
     { "select count(*) as n order by \"count(*)\"", 30,
-      "not a field of the rows: a group path or an aggregate's name" },
+      "not a field of the rows: a group path or a name in select" },
+    /* plain items and having (milestone 51) */
+    { "select a, a", 10, "name used twice" },
+    { "select a as x, b as x", 15, "name used twice" },
+    { "select a, count(*)", 7, "not a group path: use an aggregate" },
+    { "group by a select b", 18, "not a group path: use an aggregate" },
+    { "group by a select a.b", 18, "not a group path: use an aggregate" },
+    { "group by a select a, a as b", 21, "name used twice" },
+    { "group by a, b select a as b", 21, "name used twice" },
+    { "group by a, b select b as c, a as b", 29, "name used twice" }, /* b's text is taken */
+    { "group by a select a as m, count(*) as m", 18, "name used twice" },
+    { "select a as", 11, "expected a path" },
+    { "select a as x.y", 12, "a name is one word, or quoted" },
+    { "select a as \"\"", 12, "a name must be UTF-8, and not empty" },
+    { "select a..b", 9, "bad path" },
+    { "select \"\xff\"", 9, "bad path" },
+    { "select \xff", 7, "bad path" }, /* (a path is UTF-8, so its text is a name) */
+    { "select a order", 14, "expected 'by'" },
+    { "having", 6, "expected an operator or 'in'" }, /* a path at the start */
+    { "having x", 7, "expected an operator or 'in'" },
+    { "a = 1 having", 12, "expected a path" },
+    { "a = 1 having x = 1", 6, "having needs group by or select" },
+    { "select a having a = 1", 9, "having needs group by or select" },
+    { "group by a having b = 1", 18, "not a field of the rows: a group path or a name in select" },
+    { "group by a having a = 1 and exists(c)", 35,
+      "not a field of the rows: a group path or a name in select" },
+    { "select count(*) as n having not n in [1] or n.x = 1", 44,
+      "not a field of the rows: a group path or a name in select" },
+    { "group by a having a = 1 having a = 2", 24, "a second 'having'" },
+    { "group by a having a = ", 22, "expected a value" },
+    { "group by a having (a = 1", 24, "expected ')'" },
+    { "group by a having a = 1 x", 24,
+      "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
 };
 
 HXTEST(errors_say_where)
@@ -664,6 +869,7 @@ HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
         "null", "nan", "-inf", "?", "?2", " ", "  ", "\t", "\"", "\\", "0", "[1]",
         "1e999", "\xff", "\xc3\xa9", ".", "..", "18446744073709551616",
         "group", "select", "count(", "sum(", "avg", "*", "as", "count(*)", "max(a)",
+        "having", "select a", "as x", "having a = 1",
     };
     counting c;
     hxq_allocator al = counting_allocator(&c, -1);

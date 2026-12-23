@@ -407,6 +407,19 @@ hxq_status hxq__query_agg_n(hxq_query *q, int kind, const char *path, size_t ple
                             const char *name, size_t nlen, size_t *path_err);
 int hxq__query_has_name(const hxq_query *q, const char *name, size_t n);
 uint32_t hxq__query_bad_order(const hxq_query *q);
+/* select's plain items (milestone 51): a name for path (name NULL: its
+ * text); path_err (size_t)-1: the name was refused. */
+hxq_status hxq__query_field_n(hxq_query *q, const char *path, size_t plen, const char *name,
+                              size_t nlen, size_t *path_err);
+/* The first plain item that is wrong (NO_PATH, 0xFFFFFFFF: none), *why 1
+ * when it is no group path of an aggregate query, 2 when its name is
+ * used twice. */
+uint32_t hxq__query_bad_field(const hxq_query *q, int *why);
+/* Does the path of leaf (a comparison, in or exists) name a field of the
+ * rows, as having's paths must? */
+int hxq__query_leaf_row(const hxq_query *q, hxq_qn leaf);
+/* Has q a group path or an aggregate? */
+int hxq__query_is_agg(const hxq_query *q);
 hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,
                               int desc, size_t *path_err);
 

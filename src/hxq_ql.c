@@ -42,6 +42,9 @@ typedef struct ql
     hxq_buf ops;     /* operands of the leaf being read */
     hxq_buf vals;    /* the same as hxq_values */
     hxq_buf ord_at;  /* where each order key began (size_t each) */
+    hxq_buf fld_at;  /* where each plain select item began (size_t each) */
+    hxq_buf leaf_at; /* having's leaves: the node, then where its path began */
+    int in_having;
 } ql;
 
 /* ---- errors ------------------------------------------------------------------------- */
@@ -151,8 +154,16 @@ static int clause_at(const ql *p, size_t i)
         return 1;
     if (word_at(p, i, "group"))
         return word_at(p, after_word(p, i, 5), "by");
-    if (word_at(p, i, "select"))
-        return agg_at(p, after_word(p, i, 6)) >= 0;
+    if (word_at(p, i, "select")) { /* unless a filter's path: select = 1, select.x */
+        size_t j = after_word(p, i, 6);
+        uint8_t c;
+        if (i + 6 < p->n && (p->s[i + 6] == '.' || p->s[i + 6] == '['))
+            return 0;
+        if (j >= p->n)
+            return 0;
+        c = p->s[j];
+        return c != '=' && c != '!' && c != '<' && c != '>' && !word_at(p, j, "in");
+    }
     return 0;
 }
 
@@ -395,6 +406,15 @@ static hxq_status deeper(ql *p, size_t at)
     return HXQ_OK;
 }
 
+/* A leaf made: in having, where its path began, checked at the end. */
+static hxq_status leaf_taken(ql *p, hxq_qn leaf, size_t pstart)
+{
+    if (p->in_having && (hxq__buf_put(&p->leaf_at, &leaf, sizeof leaf) != 0 ||
+                         hxq__buf_put(&p->leaf_at, &pstart, sizeof pstart) != 0))
+        return HXQ_E_NOMEM;
+    return HXQ_OK;
+}
+
 /* path op value | path in [values] | exists(path) | ( expr ) */
 static hxq_status primary(ql *p, hxq_qn *out)
 {
@@ -432,7 +452,7 @@ static hxq_status primary(ql *p, hxq_qn *out)
             return bad(p, p->i, "expected ')'");
         *out = hxq__q_leaf(p->q, HXQ__Q_EXISTS, HXQ_EQ, (const char *)p->s + pstart,
                            plen, NULL, 0, &perr);
-        return *out >= 0 ? HXQ_OK : built(p, at, pstart, perr);
+        return *out >= 0 ? leaf_taken(p, *out, pstart) : built(p, at, pstart, perr);
     }
     s = path_span(p, &pstart, &plen);
     if (s != HXQ_OK)
@@ -487,7 +507,7 @@ static hxq_status primary(ql *p, hxq_qn *out)
     if (s != HXQ_OK)
         return s;
     *out = hxq__q_leaf(p->q, kind, op, (const char *)p->s + pstart, plen, v, nv, &perr);
-    return *out >= 0 ? HXQ_OK : built(p, at, pstart, perr);
+    return *out >= 0 ? leaf_taken(p, *out, pstart) : built(p, at, pstart, perr);
 }
 
 static hxq_status expr_not(ql *p, hxq_qn *out)
@@ -647,7 +667,8 @@ static hxq_status as_name(ql *p, hxq_path **path, const char **name, size_t *nle
     return HXQ_OK;
 }
 
-/* select item {, item} ("select" taken): agg ( * | path ) [ as name ] */
+/* select item {, item} ("select" taken): agg ( * | path ) [ as name ],
+ * or path [ as name ] */
 static hxq_status select_(ql *p)
 {
     hxq_status s;
@@ -659,8 +680,29 @@ static hxq_status select_(ql *p)
         ws(p);
         at = p->i;
         kind = agg_at(p, at);
-        if (kind < 0)
-            return bad(p, at, "expected count, sum, min, max or avg and '('");
+        if (kind < 0) { /* a plain item: path [ as name ] */
+            s = path_span(p, &pstart, &plen);
+            if (s != HXQ_OK)
+                return s;
+            if (hxq__buf_put(&p->fld_at, &pstart, sizeof pstart) != 0)
+                return HXQ_E_NOMEM;
+            ws(p);
+            if (word_at(p, p->i, "as")) {
+                p->i += 2;
+                s = as_name(p, &np, &name, &nlen);
+                if (s != HXQ_OK)
+                    return s;
+            }
+            s = hxq__query_field_n(p->q, (const char *)p->s + pstart, plen, name, nlen, &perr);
+            if (np)
+                hxq__path_free(p->mem, np);
+            if (s == HXQ_E_INVALID)
+                return perr == (size_t)-1 ? bad(p, at, "a name must be UTF-8, and not empty")
+                                          : bad(p, pstart + perr, "bad path");
+            if (s != HXQ_OK)
+                return s;
+            continue;
+        }
         p->i = after_word(p, at, strlen(agg_words[kind])) + 1; /* past '(' */
         ws(p);
         if (kind == HXQ_AGG_COUNT && p->i < p->n && p->s[p->i] == '*') {
@@ -699,6 +741,8 @@ static hxq_status query(ql *p)
 {
     hxq_status s = HXQ_OK;
     int had_order = 0, had_limit = 0, had_offset = 0, had_group = 0, had_select = 0;
+    int had_having = 0;
+    size_t having_at = 0;
     uint64_t v;
     ws(p);
     if (p->i < p->n && !clause_at(p, p->i)) {
@@ -737,12 +781,47 @@ static hxq_status query(ql *p)
             if (had_select++)
                 return bad(p, at, "a second 'select'");
             s = select_(p);
+        } else if (keyword(p, "having")) {
+            hxq_qn root;
+            if (had_having++)
+                return bad(p, at, "a second 'having'");
+            having_at = at;
+            p->in_having = 1;
+            s = expr_or(p, &root);
+            p->in_having = 0;
+            if (s == HXQ_OK)
+                s = hxq_query_having(p->q, root);
         } else {
-            return bad(p, at, had_order || had_limit || had_offset || had_group || had_select
-                                  ? "expected 'order by', 'group by', 'select', 'limit' or "
-                                    "'offset'"
+            return bad(p, at, had_order || had_limit || had_offset || had_group || had_select ||
+                                      had_having
+                                  ? "expected 'order by', 'group by', 'select', 'having', "
+                                    "'limit' or 'offset'"
                                   : "expected 'and', 'or', 'order by', 'group by', 'select', "
-                                    "'limit' or 'offset'");
+                                    "'having', 'limit' or 'offset'");
+        }
+    }
+    if (s == HXQ_OK) { /* select's plain items: a projection's, or group paths */
+        int why;
+        uint32_t k = hxq__query_bad_field(p->q, &why);
+        if (k != 0xFFFFFFFFu) {
+            size_t kat;
+            memcpy(&kat, p->fld_at.p + (size_t)k * sizeof kat, sizeof kat);
+            return bad(p, kat, why == 1 ? "not a group path: use an aggregate"
+                                        : "name used twice");
+        }
+    }
+    if (s == HXQ_OK && had_having) { /* on rows: their fields */
+        size_t k, n = p->leaf_at.n / (sizeof(hxq_qn) + sizeof(size_t));
+        if (!hxq__query_is_agg(p->q))
+            return bad(p, having_at, "having needs group by or select");
+        for (k = 0; k < n; k++) {
+            hxq_qn leaf;
+            size_t lat;
+            const uint8_t *e = p->leaf_at.p + k * (sizeof leaf + sizeof lat);
+            memcpy(&leaf, e, sizeof leaf);
+            memcpy(&lat, e + sizeof leaf, sizeof lat);
+            if (!hxq__query_leaf_row(p->q, leaf))
+                return bad(p, lat, "not a field of the rows: a group path or a name in select");
         }
     }
     if (s == HXQ_OK) { /* an aggregate query orders its rows: by their fields */
@@ -750,7 +829,7 @@ static hxq_status query(ql *p)
         if (k != 0xFFFFFFFFu) {
             size_t kat;
             memcpy(&kat, p->ord_at.p + (size_t)k * sizeof kat, sizeof kat);
-            return bad(p, kat, "not a field of the rows: a group path or an aggregate's name");
+            return bad(p, kat, "not a field of the rows: a group path or a name in select");
         }
     }
     return s;
@@ -781,7 +860,11 @@ hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
     hxq__buf_init(&p.ops, p.mem);
     hxq__buf_init(&p.vals, p.mem);
     hxq__buf_init(&p.ord_at, p.mem);
+    hxq__buf_init(&p.fld_at, p.mem);
+    hxq__buf_init(&p.leaf_at, p.mem);
     s = query(&p);
+    hxq__buf_free(&p.fld_at);
+    hxq__buf_free(&p.leaf_at);
     hxq__buf_free(&p.lit);
     hxq__buf_free(&p.ops);
     hxq__buf_free(&p.vals);

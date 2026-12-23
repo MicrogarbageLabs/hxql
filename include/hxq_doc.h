@@ -445,6 +445,25 @@ typedef enum hxq_agg
 hxq_status hxq_query_group(hxq_query *q, const char *path);
 hxq_status hxq_query_agg(hxq_query *q, hxq_agg kind, const char *path, const char *name);
 
+/*
+ * A plain item of select (docs/QUERY.md): path, named name (NULL: the
+ * path as written). Without a group path or an aggregate, the query is a
+ * projection: its documents, filtered, ordered and sliced as without the
+ * items, each given (with its id) as a canonical map of the items present
+ * in it, their values as the document has them. In an aggregate query an
+ * item must be a group path, and names that group's field in the rows.
+ * A name used twice, or an item that is no group path of an aggregate
+ * query: HXQ_E_INVALID at the open.
+ */
+hxq_status hxq_query_field(hxq_query *q, const char *path, const char *name);
+
+/* Keep only the rows of an aggregate query that satisfy the filter rooted
+ * at node (built with hxq_q_*), whose paths name fields of the rows as
+ * order by's do; checked before order, offset and limit. HXQ_E_INVALID at
+ * the open in a query that is not an aggregate one, or for a path that
+ * names no field of the rows. */
+hxq_status hxq_query_having(hxq_query *q, hxq_qn node);
+
 /* Give parameter i (as in hxq_v_param(i)) a value; HXQ_E_INVALID if no
  * node uses it, or v is itself a parameter. Rebinding is fine. */
 hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v);

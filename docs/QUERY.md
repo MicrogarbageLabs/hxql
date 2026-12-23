@@ -19,6 +19,13 @@ or, with `group by` or `select`, gives rows computed from them instead
 temp > 20 group by sensor select count(*), avg(temp) as mean order by mean desc limit 3
 ```
 
+and `select` of plain paths gives a few fields of each document (a
+projection, section 3, "Projections"):
+
+```
+age >= 30 select name, address.city as city order by age desc limit 10
+```
+
 ```c
 hxq_query *q;
 hxq_cursor *cur;
@@ -51,12 +58,16 @@ and  or  not  in  exists  order  by  asc  desc  limit  offset
 
 The value words `true`, `false`, `null`, `nan`, `inf` are keywords only
 where a value is expected; elsewhere they are names (`null = 1` compares
-the field called `null`). So are the aggregates' words, which are **not
-reserved**: `group` begins a clause only when `by` follows it, `select`
-only before an aggregate (`count`, `sum`, `min`, `max` or `avg` and
-`(`) or where a clause may begin, `as` only after an aggregate; anywhere
-else each is a name (`group = 1`, `select > 2` and `count = 3` compare
-fields).
+the field called `null`). So are the words of rows, which are **not
+reserved**: `group` begins a clause only when `by` follows it; `select`
+begins one where a clause may begin, and at the very start of a query
+unless an operator, `in`, `.` or `[` follows it, or nothing does;
+`having` begins one where a clause may begin except at the very start
+(there it is a path); `as` is a word only after a `select` item, and the
+aggregates' names only before `(` inside `select`. Anywhere else each
+is a name (`group = 1`, `select > 2`, `having = 1` and `count = 3`
+compare fields). A query whose only clause would be a `having` at the
+start writes another clause first, as their order is free.
 
 A **name byte** is an ASCII letter or digit, `_`, `$`, `-`, or any byte
 from 0x80 up.
@@ -70,8 +81,9 @@ clause     = "order" "by" key { "," key }
            | "offset" count
            | "group" "by" path { "," path }
            | "select" item { "," item }
+           | "having" filter
 key        = path [ "asc" | "desc" ]
-item       = agg [ "as" name ]
+item       = agg [ "as" name ] | path [ "as" name ]
 agg        = "count" "(" "*" ")"
            | ( "count" | "sum" | "min" | "max" | "avg" ) "(" path ")"
 name       = one path segment: a name, or quoted
@@ -202,6 +214,20 @@ ties in ascending order.
 the rest. They apply after ordering; without an order they apply to the
 unordered results.
 
+### Projections
+
+A query with `select` items that are all plain paths, and no `group by`,
+is a **projection**: it selects, orders and slices documents exactly as
+it would without the `select` (its `order by` names document paths, and
+it uses indexes as that query does), and gives each document as a
+**row** of its items: a map (in the deterministic encoding) with each
+item's name (its text as written, `n.x` or `"a"`, or its `as` name) and
+the document's value at the path, as the document has it (not in the
+canonical form below: the row is one document's), absent when the path
+is missing there. A cursor gives each row with its document's id. Two
+items with one name are an error (`name used twice`); a path's field
+stays one flat field (`a.b`, not `a` holding `b`).
+
 ### Aggregates
 
 A query with `group by` or `select` (or, in C, `hxq_query_group` or
@@ -229,6 +255,13 @@ keys in that order) with
 Two fields of a row may not have the same name (`name used twice`). A
 cursor gives each row with an empty id.
 
+A plain path among the `select` items must be a group path (`not a group
+path: use an aggregate`), and gives that group's field its name:
+`group by sensor select sensor as s, count(*)` has fields `s` and
+`count(*)`. The field is in the row with or without the item. A group
+path's own text stays taken: no other field may be named so. Plain
+items and aggregates without `group by` are the same error.
+
 **Canonical values.** A group's value, and a `min` or `max`, is written
 in one form for all the values equal to it, so that a row never depends
 on which document was read first: a number that is integral and fits
@@ -255,10 +288,19 @@ the exact mean rounded to the nearest double. Either is NaN when a NaN
 was among the numbers, or both infinities; infinite when one infinity
 was. `sum` over no numbers is `0`.
 
+**Having** keeps the rows that satisfy its filter, before `order by`,
+`offset` and `limit`. Its paths name fields of the rows as `order by`'s
+keys do (below); the filter rules are the same as on documents (a
+missing field, classes, `exists`, `in`, `not`, parameters):
+`group by sensor select avg(temp) as m, count(*) as n having m > 25 and
+n >= 3`. It is an error in a query that is not an aggregate query
+("having needs group by or select").
+
 **Order, limit, offset** apply to the rows. `order by` names a field of
-the rows: a group path (the same path, however written), or an
-aggregate's name written as one name (`order by mean`, `order by
-"count(*)"`); anything else is an error ("not a field of the rows"). A
+the rows: a group path (the same path, however written), or a name in
+`select` written as one name (an aggregate's, `order by mean`, `order by
+"count(*)"`, or a plain item's for its group); anything else is an error
+("not a field of the rows"). A
 missing field comes first, as for documents. Rows that tie, and every
 row of a query without `order by`, go by their group values (in
 `group by` order, missing first), so the rows' order is always defined.
@@ -374,6 +416,8 @@ identical results (the tests check this on random queries):
 | `limit 10 offset 20`                | `hxq_query_limit(q, 10); hxq_query_offset(q, 20)`          |
 | `group by a, b.c`                   | `hxq_query_group(q, "a"); hxq_query_group(q, "b.c")`       |
 | `select count(*), sum(x) as t`      | `hxq_query_agg(q, HXQ_AGG_COUNT, NULL, NULL); hxq_query_agg(q, HXQ_AGG_SUM, "x", "t")` |
+| `select a, b.c as c`                | `hxq_query_field(q, "a", NULL); hxq_query_field(q, "b.c", "c")` |
+| `having n > 1`                      | `hxq_query_having(q, hxq_q_cmp(q, "n", HXQ_GT, hxq_v_int(1)))` |
 
 The builders also have `hxq_q_all` / `hxq_q_any` (an and / or of a list,
 true / false when it is empty), which the QL writes as a chain.
