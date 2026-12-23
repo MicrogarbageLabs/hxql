@@ -238,6 +238,7 @@ static const char *drain(hxq_cursor *cur, hxq_status open_s, int sort)
 }
 
 static int ix_plans; /* snapshot queries that took candidates from an index */
+static int count_plans; /* aggregate queries answered by a snapshot's count */
 
 static const char *run_snap(hxq_dsnap *ds, const char *coll, hxq_query *q, int sort)
 {
@@ -472,7 +473,9 @@ static int check_aggs(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
         HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
         nmn = 0;
         nbind = 0;
-        if (rnd() % 3) {
+        ag_shape = rnd() % 4 == 0 ? 1 + (int)(rnd() % 2) : 0; /* (min, max; count(*)) */
+        ag_shape_path = (int)(rnd() % NPATH);
+        if (!ag_shape && rnd() % 3) {
             hxq_qn f = gen_filter(q, 2, &m);
             HXREQUIRE(f >= 0);
             HXREQUIRE_EQ_INT(hxq_query_where(q, f), HXQ_OK);
@@ -482,7 +485,12 @@ static int check_aggs(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
         gen_agg(q);
         ng = m_agg(w->r, m);
         HXREQUIRE_EQ_INT(hxq_dsnap_query_open(ds, "r", q, &cur), HXQ_OK);
-        ix_plans += hxq__cursor_plan(cur, NULL, NULL) != NULL;
+        {
+            int mode;
+            ix_plans += hxq__cursor_plan(cur, &mode, NULL) != NULL;
+            HXCHECK(mode == 3 || mode == 6); /* (never an index's end or order) */
+            count_plans += mode == 6;
+        }
         while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
             HXREQUIRE(n < MAXROWS && len <= sizeof got[0] && idlen == 0);
             memcpy(got[n], doc, len);
@@ -606,6 +614,8 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
                  "on an index",
                  taken, queries, aggs, ix_plans);
     HXCHECK(aggs > 200);
+    hxtests_note("%d aggregate queries answered by the snapshot's count", count_plans);
+    HXCHECK(count_plans > 10);
     HXCHECK(taken >= 15);
     HXCHECK(ix_plans > queries / 4);
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);

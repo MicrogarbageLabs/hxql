@@ -264,7 +264,9 @@ row of a query without `order by`, go by their group values (in
 `group by` order, missing first), so the rows' order is always defined.
 
 **Memory**: every group is held in memory while the rows are computed
-(`HXQ_E_NOMEM` if they do not fit), as an order's matches are.
+(`HXQ_E_NOMEM` if they do not fit), as an order's matches are, except
+when the groups come in an index's order (section 5): then one group's
+values at a time.
 
 ### Nesting
 
@@ -318,6 +320,27 @@ top-level `and`s on an indexed path, chosen in this order:
    only the documents in the range are read.
 
 `!=`, `exists`, `not` and conditions under an `or` do not use an index.
+
+An aggregate query chooses the same way (its `order by` orders the
+rows, not the documents), except that, before that, an index can answer
+it more directly:
+
+* `min(p)` or `max(p)` alone, with `p` indexed and no condition other
+  than ranges on `p`: the index is read from that end (the ranges' part
+  of it), a run of equal keys at a time, until a run holds a document
+  that matches and has not expired, instead of every document;
+* `group by p, ...` with `p` indexed, no `=` or `in` on an indexed path,
+  and no `order by` or one whose first key is `p`: documents are read in
+  the index's order, a run of equal keys at a time, so only that run's
+  groups are in memory, and a `limit` stops the reading early;
+* `count(*)` alone (once or more), with no filter and no `group by`, on a
+  database without a clock (none can be hidden): the collection's count,
+  with nothing read. With a clock, its count holds expired documents,
+  so every one is read.
+
+A document snapshot's query never reads an index's end or order: the
+documents changed since come after the index's, out of its order.
+
 Each document read is checked against the whole filter, and dropped if
 it has expired: an index holds an expired document until it is deleted,
 so its entry only costs a read.

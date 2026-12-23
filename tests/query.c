@@ -1253,10 +1253,39 @@ static int rows_equal(int n, int from, int to, const char *text)
  * without indexes and written in the QL on one with indexes on a, b and
  * n.x, through writes; rounds 4 and 5 expiring.
  */
+/* An and of one or two ranges on paths[p], into the filter model. */
+static hxq_qn gen_ranges(hxq_query *q, int p, int *m)
+{
+    mnode *x = &mn[*m = nmn++];
+    hxq_qn k[2];
+    int i, use;
+    memset(x, 0, sizeof *x);
+    memset(param_of[*m], 0, sizeof param_of[*m]);
+    x->kind = M_AND;
+    x->nk = 1 + (int)(rnd() % 2);
+    for (i = 0; i < x->nk; i++) {
+        int kid = nmn++;
+        mnode *y = &mn[kid];
+        hxq_value v;
+        memset(y, 0, sizeof *y);
+        memset(param_of[kid], 0, sizeof param_of[kid]);
+        y->kind = M_CMP;
+        y->path = p;
+        y->op = 2 + (int)(rnd() % 4); /* <, <=, >, >= */
+        y->v[0] = (int)(rnd() % NOPERAND);
+        v = operand_for(q, y->v[0], &use);
+        param_of[kid][0] = use ? nbind : 0;
+        mn[*m].kid[i] = kid;
+        k[i] = hxq_q_cmp(q, paths[p], (hxq_op)y->op, v);
+    }
+    return hxq_q_all(q, k, (uint32_t)x->nk);
+}
+
 HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
 {
     static char text[16384];
     int round, t, i, queries = 0, rows = 0, multi = 0, on_index = 0;
+    int plans[7] = { 0 };
     for (round = 0; round < 6; round++) {
         hxq_db *db1, *db2;
         hxq_docs *d[2];
@@ -1300,7 +1329,13 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
             q1 = nq(d[0]);
             nmn = 0;
             nbind = 0;
-            if (rnd() % 4) {
+            ag_shape = rnd() % 5 == 0 ? 1 + (int)(rnd() % 2) : 0;
+            ag_shape_path = (int)(rnd() % 3); /* (an indexed one) */
+            if (ag_shape == 1 && rnd() % 2) {
+                f = gen_ranges(q1, ag_shape_path, &m);
+                HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+                render(m, text, sizeof text, &at);
+            } else if (!ag_shape && rnd() % 4) {
                 f = gen_filter(q1, 3, &m);
                 HXREQUIRE(f >= 0);
                 HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
@@ -1343,7 +1378,12 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
                 break;
             }
             HXREQUIRE_EQ_INT(hxq_query_open(d[1], "r", q2, &cur), HXQ_OK);
-            on_index += hxq__cursor_plan(cur, NULL, NULL) != NULL;
+            {
+                int mode = -1;
+                on_index += hxq__cursor_plan(cur, &mode, NULL) != NULL;
+                HXREQUIRE(mode >= 3 && mode <= 6);
+                plans[mode]++;
+            }
             hxq_cursor_close(cur);
             queries++;
             rows += n;
@@ -1359,12 +1399,16 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
     expiring = 0;
     hxtests_note("%d aggregate queries, %d rows, %d with several groups, %d on an index",
                  queries, rows, multi, on_index);
+    hxtests_note("plans: %d read everything, %d an index's end, %d rows in an index's order, "
+                 "%d the collection's count", plans[3], plans[4], plans[5], plans[6]);
     HXCHECK(queries == 1800 && multi > 600 && on_index > 100);
+    HXCHECK(plans[4] > 50 && plans[5] > 200 && plans[6] > 30);
 }
 
 /* ---- allocation failure ------------------------------------------------------------------------ */
 
 static char exp_sorted[512], exp_plain[512], exp_scan[512], exp_rows[2048], exp_rows2[2048];
+static char exp_plans[3][1024];
 
 /* An aggregate cursor's rows, as JSON (hxq_doc_json), one after another;
  * a next or a conversion that ran out of memory is retried as drain does. */
@@ -1459,6 +1503,7 @@ static int qscript(long fail, int once, int record)
                  i % 7, i % 3 ? "x" : "y", i % 4, 1 + i % 40, 0);
         putj(d, "c", id, json);
     }
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "a"), HXQ_OK);
     /* from here, allocations are counted and may fail */
     c.calls = 0;
     c.fail_after = fail;
@@ -1583,6 +1628,35 @@ static int qscript(long fail, int once, int record)
             HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
         }
     }
+    { /* aggregates on the index (milestone 50): rows a run at a time, an
+       * end, the collection's count */
+        static const char *const texts[3] = {
+            "group by a select count(*), sum(n.x), max(pad) as p limit 4 offset 1",
+            "a < 5 select max(a)", "select count(*), count(*) as n"
+        };
+        static char rows[1024];
+        int k;
+        for (k = 0; k < 3; k++) {
+            hxq_query *q3 = NULL;
+            STEP(hxq_query_parse(d, texts[k], strlen(texts[k]), &q3, NULL, NULL));
+            if (s != HXQ_OK)
+                continue;
+            STEP(hxq_query_open(d, "c", q3, &cur));
+            if (s == HXQ_OK) {
+                int mode = -1;
+                hxq__cursor_plan(cur, &mode, NULL);
+                HXCHECK_EQ_INT(mode, k == 0 ? 5 : k == 1 ? 4 : 6); /* rows, an end, the count */
+                if (drain_rows(d, cur, rows, sizeof rows, once, &nomems)) {
+                    if (record)
+                        snprintf(exp_plans[k], sizeof exp_plans[k], "%s", rows);
+                    else if (once || c.failures == 0)
+                        HXCHECK_EQ_STR(rows, exp_plans[k]);
+                }
+                hxq_cursor_close(cur);
+            }
+            HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
+        }
+    }
 #undef STEP
     (void)spoiled;
     c.paused = 1;
@@ -1606,7 +1680,10 @@ HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
     hxtests_note("sorted: %s; plain: %s", exp_sorted, exp_plain);
     hxtests_note("rows: %s", exp_rows);
     hxtests_note("rows: %s", exp_rows2);
+    hxtests_note("on the index: %s; %s; %s", exp_plans[0], exp_plans[1], exp_plans[2]);
     HXCHECK(strlen(exp_rows) > 100 && strlen(exp_rows2) > 50);
+    HXCHECK_EQ_STR(exp_plans[1], "{\"max(a)\":4};");
+    HXCHECK_EQ_STR(exp_plans[2], "{\"n\":30,\"count(*)\":30};");
     for (once = 0; once < 2; once++) {
         for (fail = 0; fail < 5000; fail++)
             if (qscript(fail, once, 0))

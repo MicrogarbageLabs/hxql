@@ -153,6 +153,8 @@ struct hxq_cursor
     uint8_t *key;        /* document keys are built or read here */
     size_t *kat;         /* each order field's offset and size */
     uint32_t *col;       /* AGG: the row field each order key names */
+    int aplan;           /* AGG: AP_* (see "plans") */
+    uint64_t total;      /* the collection's documents (AP_COUNT) */
 };
 
 /* ---- values ---------------------------------------------------------------------------- */
@@ -1099,11 +1101,22 @@ static hxq_status make_entry(hxq_cursor *c, const uint8_t *id, uint32_t idlen,
  *   GROUPED  ordered by the index's path: candidates come in key order, a
  *            group of equal keys at a time, each group sorted by the full
  *            order, so only one group is held (bounded by offset + limit).
- *   AGG      an aggregate query: every match goes into its group when the
- *            cursor opens; the rows are made and sorted then.
+ *   AGG      an aggregate query, one of (AP_*):
+ *            ALL    every match goes into its group when the cursor opens;
+ *                   the rows are made and sorted then;
+ *            ENDS   min or max alone: the index of its path read from that
+ *                   end, a run of equal keys at a time, until a run holds
+ *                   a match (every later one holds greater values);
+ *            ROWS   grouped by the index's path: a run of equal keys at a
+ *                   time (its values differ from every other run's, and
+ *                   come in order), so one run's groups are in memory and
+ *                   its rows are the next ones;
+ *            COUNT  count(*) of every document, with no clock to hide any:
+ *                   the collection's count, nothing read.
  */
 enum { SRC_SCAN, SRC_INDEX };
 enum { M_STREAM, M_SORTED, M_GROUPED, M_AGG };
+enum { AP_ALL, AP_ENDS, AP_ROWS, AP_COUNT };
 
 
 static int key_cmp(const uint8_t *a, const uint8_t *b)
@@ -1757,79 +1770,60 @@ static void row_sift(const hxq_cursor *c, sentry **e, size_t i, size_t n)
     }
 }
 
-/* AGG: run the whole query now; the rows in c->e[pos..end). */
-static hxq_status agg_collect(hxq_cursor *c)
+static void aggs_init(hxq_cursor *c, aggs *a)
+{
+    memset(a, 0, sizeof *a);
+    hxq__buf_init(&a->key, c->d->mem);
+    hxq__buf_init(&a->tmp, c->d->mem);
+}
+
+/* The matching candidate c->val (if it matches) into its group. */
+static hxq_status agg_take(hxq_cursor *c, aggs *a)
+{
+    int m;
+    hxq_status s = matches(c->q, c->val.p, c->val.n, &m);
+    return s == HXQ_OK && m ? aggregate(c, a) : s;
+}
+
+/* The groups' rows, sorted, in c->e[0..ne) (empty before). */
+static hxq_status make_rows(hxq_cursor *c, aggs *a)
 {
     const hxq_query *q = c->q;
-    const uint8_t *id;
-    uint32_t idlen, k;
-    aggs a;
     size_t i;
-    hxq_status s;
-
-    c->done = 1;
-    memset(&a, 0, sizeof a);
-    hxq__buf_init(&a.key, c->d->mem);
-    hxq__buf_init(&a.tmp, c->d->mem);
-    if (q->ngrp == 0) { /* one row, also over nothing */
-        agroup *g;
-        s = group_of(c, &a, &g);
-        if (s != HXQ_OK)
-            goto out;
+    uint32_t k;
+    if (a->ng > c->ce) {
+        sentry **ne;
+        if (a->ng > (size_t)-1 / sizeof *ne)
+            return HXQ_E_NOMEM;
+        ne = (sentry **)hxq__realloc(c->d->mem, c->e, c->ce * sizeof *ne, a->ng * sizeof *ne);
+        if (!ne)
+            return HXQ_E_NOMEM;
+        c->e = ne;
+        c->ce = a->ng;
     }
-    while ((s = candidate(c, &id, &idlen)) == HXQ_OK) {
-        int m;
-        if (!id)
-            continue;
-        s = matches(q, c->val.p, c->val.n, &m);
-        if (s == HXQ_OK && m)
-            s = aggregate(c, &a);
-        if (s != HXQ_OK)
-            goto out;
-    }
-    if (s != HXQ_NOT_FOUND)
-        goto out;
-    s = HXQ_OK;
-    /* the rows */
-    if (a.ng > (size_t)-1 / sizeof *c->e) {
-        s = HXQ_E_NOMEM;
-        goto out;
-    }
-    if (a.ng) {
-        c->e = (sentry **)hxq__alloc(c->d->mem, a.ng * sizeof *c->e);
-        if (!c->e) {
-            s = HXQ_E_NOMEM;
-            goto out;
-        }
-        c->ce = a.ng;
-    }
-    for (i = 0; i < a.ng; i++) {
-        agroup *g = a.g[i];
+    for (i = 0; i < a->ng; i++) {
+        agroup *g = a->g[i];
         sentry *e;
-        a.tmp.n = 0;
-        hxq__buf_put(&a.tmp, GROUP_KEY(q, g), g->klen);
+        a->tmp.n = 0;
+        hxq__buf_put(&a->tmp, GROUP_KEY(q, g), g->klen);
         for (k = 0; k < q->nagg; k++) {
-            size_t lat = a.tmp.n;
+            size_t lat = a->tmp.n;
             uint32_t l;
-            put32(&a.tmp, 0);
-            agg_result(&q->agg[k], &g->st[k], &a.tmp);
-            l = (uint32_t)(a.tmp.n - lat - 4);
-            if (!a.tmp.nomem)
-                memcpy(a.tmp.p + lat, &l, 4);
+            put32(&a->tmp, 0);
+            agg_result(&q->agg[k], &g->st[k], &a->tmp);
+            l = (uint32_t)(a->tmp.n - lat - 4);
+            if (!a->tmp.nomem)
+                memcpy(a->tmp.p + lat, &l, 4);
         }
-        if (a.tmp.nomem) {
-            s = HXQ_E_NOMEM;
-            goto out;
-        }
-        e = (sentry *)hxq__alloc(c->d->mem, sizeof *e + a.tmp.n);
-        if (!e) {
-            s = HXQ_E_NOMEM;
-            goto out;
-        }
-        e->size = sizeof *e + a.tmp.n;
+        if (a->tmp.nomem)
+            return HXQ_E_NOMEM;
+        e = (sentry *)hxq__alloc(c->d->mem, sizeof *e + a->tmp.n);
+        if (!e)
+            return HXQ_E_NOMEM;
+        e->size = sizeof *e + a->tmp.n;
         e->idlen = 0;
-        e->idoff = (uint32_t)a.tmp.n;
-        memcpy(ENTRY_DATA(e), a.tmp.p, a.tmp.n);
+        e->idoff = (uint32_t)a->tmp.n;
+        memcpy(ENTRY_DATA(e), a->tmp.p, a->tmp.n);
         c->e[c->ne++] = e;
     }
     /* in order (a heap sort: rows are distinct, so any sort gives one order) */
@@ -1842,6 +1836,58 @@ static hxq_status agg_collect(hxq_cursor *c)
         c->e[i] = t;
         row_sift(c, c->e, 0, i);
     }
+    return HXQ_OK;
+}
+
+/* AGG (but ROWS): run the whole query now; the rows in c->e[pos..end). */
+static hxq_status agg_collect(hxq_cursor *c)
+{
+    const hxq_query *q = c->q;
+    const uint8_t *id;
+    uint32_t idlen, k;
+    aggs a;
+    hxq_status s;
+
+    c->done = 1;
+    aggs_init(c, &a);
+    if (q->ngrp == 0) { /* one row, also over nothing */
+        agroup *g;
+        s = group_of(c, &a, &g);
+        if (s != HXQ_OK)
+            goto out;
+    }
+    if (c->aplan == AP_COUNT) {
+        for (k = 0; k < q->nagg; k++)
+            a.g[0]->st[k].count = c->total;
+        s = HXQ_NOT_FOUND;
+    } else if (c->aplan == AP_ENDS) {
+        const uint8_t *key;
+        uint8_t run[HXQ_IKEY];
+        s = HXQ_NOT_FOUND;
+        while (!a.g[0]->st[0].v && (key = ix_peek(c, NULL)) != NULL) {
+            memcpy(run, key, HXQ_IKEY);
+            while ((key = ix_peek(c, NULL)) != NULL && key_cmp(key, run) == 0) {
+                s = candidate(c, &id, &idlen);
+                if (s == HXQ_OK && id)
+                    s = agg_take(c, &a);
+                if (s != HXQ_OK)
+                    goto out;
+            }
+            s = HXQ_NOT_FOUND;
+        }
+    } else {
+        while ((s = candidate(c, &id, &idlen)) == HXQ_OK) {
+            if (id)
+                s = agg_take(c, &a);
+            if (s != HXQ_OK)
+                goto out;
+        }
+    }
+    if (s != HXQ_NOT_FOUND)
+        goto out;
+    s = make_rows(c, &a);
+    if (s != HXQ_OK)
+        goto out;
     c->pos = q->offset < c->ne ? (size_t)q->offset : c->ne;
     c->end = c->ne;
     if (q->has_limit && q->limit < c->end - c->pos)
@@ -1849,6 +1895,49 @@ static hxq_status agg_collect(hxq_cursor *c)
 out:
     aggs_free(c, &a);
     return s;
+}
+
+/* ROWS: the rows of the next run of equal keys, sorted, in c->e[pos..end),
+ * past what is left to skip. A failure goes back to the run's start. */
+static hxq_status next_rows(hxq_cursor *c)
+{
+    uint8_t run[HXQ_IKEY];
+    const uint8_t *k, *id;
+    uint32_t idlen;
+    uint64_t n;
+    ipos start;
+    aggs a;
+    hxq_status s = HXQ_OK;
+
+    free_group(c);
+    k = ix_peek(c, NULL);
+    if (!k) {
+        c->done = 1;
+        return HXQ_OK;
+    }
+    memcpy(run, k, HXQ_IKEY);
+    start = c->at;
+    aggs_init(c, &a);
+    while (s == HXQ_OK && (k = ix_peek(c, NULL)) != NULL && key_cmp(k, run) == 0) {
+        s = candidate(c, &id, &idlen);
+        if (s == HXQ_OK && id)
+            s = agg_take(c, &a);
+    }
+    if (s == HXQ_OK)
+        s = make_rows(c, &a);
+    aggs_free(c, &a);
+    if (s != HXQ_OK) {
+        free_group(c);
+        c->at = start;
+        return s;
+    }
+    n = c->skip < c->ne ? c->skip : c->ne;
+    c->skip -= n;
+    c->pos = (size_t)n;
+    c->end = c->ne;
+    if (c->left != UINT64_MAX && c->left < c->end - c->pos)
+        c->end = c->pos + (size_t)c->left;
+    return HXQ_OK;
 }
 
 /* AGG: the next row, as a canonical map of its fields. */
@@ -1861,8 +1950,13 @@ static hxq_status next_row(hxq_cursor *c, const void **id, uint32_t *idlen, cons
     uint32_t n, k, present = 0, nf = q->ngrp + q->nagg;
     hxq_buf t;
     hxq_status s;
-    if (c->pos >= c->end)
-        return HXQ_NOT_FOUND;
+    while (c->pos >= c->end) {
+        if (c->aplan != AP_ROWS || c->done || c->left == 0)
+            return HXQ_NOT_FOUND;
+        s = next_rows(c);
+        if (s != HXQ_OK)
+            return s;
+    }
     e = c->e[c->pos];
     for (k = 0; k < nf; k++) {
         row_field(ENTRY_DATA(e), k, &item, &n);
@@ -1887,6 +1981,8 @@ static hxq_status next_row(hxq_cursor *c, const void **id, uint32_t *idlen, cons
     if (s != HXQ_OK)
         return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
     c->pos++;
+    if (c->aplan == AP_ROWS && c->left != UINT64_MAX)
+        c->left--;
     if (id)
         *id = NULL;
     if (idlen)
@@ -1905,6 +2001,176 @@ static int usable(const hxq_cursor *c, const hxq__collection *col, uint32_t i)
     return !c->ds || col->ix[i].ix != NULL;
 }
 
+/* The top-level conditions of q's filter (the kids of its and, or the
+ * one condition), each passed to fn until it returns nonzero: that. */
+static int each_cond(const hxq_query *q, int (*fn)(const hxq_query *, const qnode *, void *),
+                     void *ctx)
+{
+    const qnode *nd;
+    int single, r;
+    if (q->root < 0)
+        return 0;
+    nd = &q->node[q->root];
+    single = nd->kind != N_AND;
+    for (;;) {
+        uint32_t j, cnt = single ? 1 : nd->n;
+        for (j = 0; j < cnt; j++)
+            if ((r = fn(q, single ? nd : &q->node[q->kid[nd->a + j]], ctx)) != 0)
+                return r;
+        if (single || nd->prev < 0)
+            return 0;
+        nd = &q->node[nd->prev];
+    }
+}
+
+static int is_range(const qnode *leaf)
+{
+    return leaf->kind == N_CMP && leaf->op != HXQ_EQ && leaf->op != HXQ_NE;
+}
+
+typedef struct rangeat
+{
+    hxq_cursor *c;
+    uint32_t path;
+    int empty, cls;
+} rangeat;
+
+/* A range on the path narrows c->r[0]. */
+static int narrow(const hxq_query *q, const qnode *leaf, void *ctx)
+{
+    rangeat *ra = (rangeat *)ctx;
+    irange *r = &ra->c->r[0];
+    const uint8_t *o;
+    size_t on;
+    uint8_t key[HXQ_IKEY];
+    if (!is_range(leaf) || !hxq__path_eq(q->path[leaf->path], q->path[ra->path]))
+        return 0;
+    operand(q, leaf->a, &o, &on);
+    hxq__ikey_item(o, key);
+    if (ra->cls < 0) {
+        ra->cls = key[0];
+        memset(r->lo + 1, 0x00, HXQ_IKEY - 1);
+        memset(r->hi + 1, 0xFF, HXQ_IKEY - 1);
+        r->lo[0] = r->hi[0] = (uint8_t)ra->cls;
+    } else if (ra->cls != key[0]) {
+        ra->empty = 1; /* one value cannot be of two classes */
+    }
+    if ((leaf->op == HXQ_GT || leaf->op == HXQ_GE) && key_cmp(key, r->lo) > 0)
+        memcpy(r->lo, key, HXQ_IKEY);
+    if ((leaf->op == HXQ_LT || leaf->op == HXQ_LE) && key_cmp(key, r->hi) < 0)
+        memcpy(r->hi, key, HXQ_IKEY);
+    return 0;
+}
+
+/* One range of keys: every key, narrowed by each range on the path (they
+ * are all and-ed). */
+static hxq_status path_range(hxq_cursor *c, uint32_t path)
+{
+    rangeat ra;
+    c->cr = 1;
+    c->r = (irange *)hxq__alloc(c->d->mem, sizeof *c->r);
+    if (!c->r)
+        return HXQ_E_NOMEM;
+    memset(c->r[0].lo, 0x00, HXQ_IKEY);
+    memset(c->r[0].hi, 0xFF, HXQ_IKEY);
+    ra.c = c;
+    ra.path = path;
+    ra.empty = 0;
+    ra.cls = -1;
+    each_cond(c->q, narrow, &ra);
+    c->nr = ra.empty || key_cmp(c->r[0].lo, c->r[0].hi) > 0 ? 0 : 1;
+    return HXQ_OK;
+}
+
+/* A condition other than a range on the path *ctx? */
+static int not_range_on(const hxq_query *q, const qnode *leaf, void *ctx)
+{
+    return !is_range(leaf) || !hxq__path_eq(q->path[leaf->path], q->path[*(uint32_t *)ctx]);
+}
+
+typedef struct eqat
+{
+    const hxq_cursor *c;
+    const hxq__collection *col;
+} eqat;
+
+/* An = or in on a path the plan may use an index of? */
+static int eqin_indexed(const hxq_query *q, const qnode *leaf, void *ctx)
+{
+    const eqat *e = (const eqat *)ctx;
+    uint32_t i;
+    if (!(leaf->kind == N_IN || (leaf->kind == N_CMP && leaf->op == HXQ_EQ)))
+        return 0;
+    for (i = 0; i < e->col->nix; i++)
+        if (usable(e->c, e->col, i) && hxq__path_eq(q->path[leaf->path], e->col->ix[i].path))
+            return 1;
+    return 0;
+}
+
+/* Every aggregate count(*)? */
+static int counts_only(const hxq_query *q)
+{
+    uint32_t k;
+    for (k = 0; k < q->nagg; k++)
+        if (q->agg[k].path != NO_PATH)
+            return 0;
+    return q->nagg > 0;
+}
+
+/* An aggregate query answered from an index (ENDS, ROWS), if one can be:
+ * *done when planned. A snapshot's cursor never: its index is the
+ * database's, and the documents changed since come after it, out of the
+ * index's order. */
+static hxq_status agg_plan(hxq_cursor *c, hxq__collection *col, int *done)
+{
+    const hxq_query *q = c->q;
+    uint32_t path = NO_PATH, i;
+    int rows = 0;
+    eqat e;
+    hxq_status s;
+    *done = 0;
+    if (c->ds)
+        return HXQ_OK;
+    e.c = c;
+    e.col = col;
+    if (q->ngrp == 0 && q->nagg == 1 &&
+        (q->agg[0].kind == HXQ_AGG_MIN || q->agg[0].kind == HXQ_AGG_MAX)) {
+        path = q->agg[0].path;
+        if (each_cond(q, not_range_on, &path))
+            return HXQ_OK; /* another condition: some end may hold no match */
+    } else if (q->ngrp && (q->nord == 0 || order_col(q, 0) == 0) &&
+               !each_cond(q, eqin_indexed, &e)) {
+        path = q->grp[0].path;
+        rows = 1;
+    } else {
+        return HXQ_OK;
+    }
+    for (i = 0; i < col->nix; i++)
+        if (usable(c, col, i) && hxq__path_eq(q->path[path], col->ix[i].path))
+            break;
+    if (i == col->nix)
+        return HXQ_OK;
+    s = path_range(c, path);
+    if (s != HXQ_OK)
+        return s;
+    if (!rows && c->r[0].lo[0] == 0) { /* min, max: not where it is missing */
+        memset(c->r[0].lo, 0, HXQ_IKEY);
+        c->r[0].lo[0] = 1;
+    }
+    if (!col->ix[i].ix) {
+        s = hxq__docs_ix_build(c->d, col);
+        if (s != HXQ_OK)
+            return s;
+    }
+    c->src = SRC_INDEX;
+    c->ix = col->ix[i].ix;
+    c->ixtext = col->ix[i].text;
+    c->aplan = rows ? AP_ROWS : AP_ENDS;
+    c->rev = rows ? q->nord && q->ord[0].desc : q->agg[0].kind == HXQ_AGG_MAX;
+    *done = 1;
+    return HXQ_OK;
+}
+
 /* Index-path conditions among the top-level ands: choose a plan. col: the
  * collection whose indexes may be used (none: NULL). */
 static hxq_status plan(hxq_cursor *c, hxq__collection *col)
@@ -1917,8 +2183,20 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
 
     c->src = SRC_SCAN;
     c->mode = is_agg(q) ? M_AGG : q && q->nord ? M_SORTED : M_STREAM;
+    c->aplan = AP_ALL;
+    if (is_agg(q) && q->ngrp == 0 && q->root < 0 && counts_only(q) &&
+        !hxq__db_has_clock(c->d->db)) {
+        c->aplan = AP_COUNT; /* (c->total is the count) */
+        return HXQ_OK;
+    }
     if (!q || !col || col->nix == 0)
         return HXQ_OK;
+    if (is_agg(q)) {
+        int done;
+        hxq_status s = agg_plan(c, col, &done);
+        if (s != HXQ_OK || done)
+            return s;
+    }
     nord = is_agg(q) ? 0 : q->nord; /* (an aggregate query orders its rows) */
 
     /* 1: = or in on an indexed path; 2: order by an indexed path;
@@ -1991,50 +2269,9 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
         }
         c->nr = sort_keys(c->r, nv);
     } else {
-        int empty = 0, cls = -1;
-        c->cr = 1;
-        c->r = (irange *)hxq__alloc(c->d->mem, sizeof *c->r);
-        if (!c->r)
-            return HXQ_E_NOMEM;
-        memset(c->r[0].lo, 0x00, HXQ_IKEY);
-        memset(c->r[0].hi, 0xFF, HXQ_IKEY);
-        /* every range on the path narrows it (they are all and-ed) */
-        for (k = 0; root && k < 1; k++) {
-            const qnode *nd = root;
-            int single = root->kind != N_AND;
-            for (;;) {
-                uint32_t j, cnt = single ? 1 : nd->n;
-                for (j = 0; j < cnt; j++) {
-                    const qnode *leaf = single ? nd : &q->node[q->kid[nd->a + j]];
-                    const uint8_t *o;
-                    size_t on;
-                    uint8_t key[HXQ_IKEY];
-                    if (leaf->kind != N_CMP || leaf->op == HXQ_EQ || leaf->op == HXQ_NE ||
-                        !hxq__path_eq(q->path[leaf->path], q->path[rpath]))
-                        continue;
-                    operand(q, leaf->a, &o, &on);
-                    hxq__ikey_item(o, key);
-                    if (cls < 0) {
-                        cls = key[0];
-                        memset(c->r[0].lo + 1, 0x00, HXQ_IKEY - 1);
-                        memset(c->r[0].hi + 1, 0xFF, HXQ_IKEY - 1);
-                        c->r[0].lo[0] = c->r[0].hi[0] = (uint8_t)cls;
-                    } else if (cls != key[0]) {
-                        empty = 1; /* one value cannot be of two classes */
-                    }
-                    if ((leaf->op == HXQ_GT || leaf->op == HXQ_GE) &&
-                        key_cmp(key, c->r[0].lo) > 0)
-                        memcpy(c->r[0].lo, key, HXQ_IKEY);
-                    if ((leaf->op == HXQ_LT || leaf->op == HXQ_LE) &&
-                        key_cmp(key, c->r[0].hi) < 0)
-                        memcpy(c->r[0].hi, key, HXQ_IKEY);
-                }
-                if (single || nd->prev < 0)
-                    break;
-                nd = &q->node[nd->prev];
-            }
-        }
-        c->nr = empty || key_cmp(c->r[0].lo, c->r[0].hi) > 0 ? 0 : 1;
+        hxq_status s = path_range(c, rpath);
+        if (s != HXQ_OK)
+            return s;
     }
 
     if (!col->ix[ix].ix) {
@@ -2095,6 +2332,7 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
     c->name = col->name; /* the list cannot change while a cursor is open (a
                             snapshot's never does) */
     c->nlen = col->len;
+    c->total = col->count;
     c->skip = q ? q->offset : 0;
     c->left = q && q->has_limit ? q->limit : UINT64_MAX;
     hxq__buf_init(&c->val, docs->mem);
@@ -2112,7 +2350,7 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
     } else {
         s = plan(c, (hxq__collection *)col);
     }
-    if (s == HXQ_OK && c->src == SRC_SCAN)
+    if (s == HXQ_OK && c->src == SRC_SCAN && !(c->mode == M_AGG && c->aplan == AP_COUNT))
         s = ds ? hxq__dsnap_iter(ds, col->name, col->len, &c->it)
                : hxq__docs_iter(docs, col->name, col->len, 0, &c->it);
     if (s == HXQ_OK && (c->src == SRC_INDEX || c->mode != M_STREAM)) {
@@ -2133,7 +2371,7 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
             for (i = 0; s == HXQ_OK && i < q->nord; i++)
                 c->col[i] = order_col(q, i);
         }
-        if (s == HXQ_OK)
+        if (s == HXQ_OK && c->aplan != AP_ROWS)
             s = agg_collect(c);
         if (s == HXQ_OK && c->it) {
             hxq_iter_close(c->it);
@@ -2308,7 +2546,7 @@ void hxq_cursor_close(hxq_cursor *cur)
 const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges)
 {
     if (mode)
-        *mode = c->mode;
+        *mode = c->mode == M_AGG ? M_AGG + c->aplan : c->mode;
     if (ranges)
         *ranges = c->nr;
     if (c->ixused)

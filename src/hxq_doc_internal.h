@@ -363,7 +363,10 @@ hxq_status hxq__docs_ix_load(hxq_docs *d, hxq__cindex *x, const uint8_t *e, size
                              uint64_t limit);
 
 /* For tests: the cursor's plan. The index's path (NULL: no index), *mode
- * (0 stream, 1 sorted, 2 grouped by the index), *ranges of keys. */
+ * (0 stream, 1 sorted, 2 grouped by the index; an aggregate query's: 3
+ * every candidate read, 4 min or max from an index's end, 5 rows in an
+ * index's order, 6 count(*) from the collection's count), *ranges of
+ * keys. */
 const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges);
 
 /* Do two parsed paths name the same value? */

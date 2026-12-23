@@ -6,8 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** sixteen phases are done, and the seventeenth (indexes in
-checkpoints) has begun.
+**Status:** twenty phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -69,6 +68,10 @@ checkpoints) has begun.
     and purged through the documents layer, out of their counts and
     indexes, a step at a time or as writes go
     ([examples/doc_readings.c](examples/doc_readings.c)).
+18. **Aggregates**: queries that give rows computed from the documents
+    they select, `count`, `sum`, `min`, `max` and `avg`, over the whole
+    match or per group (`group by`), with exact sums and means; on an
+    index where one helps ([examples/doc_stats.c](examples/doc_stats.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -183,6 +186,16 @@ one.
   expired documents (and keys) as ordinary document deletes; with
   `purge_step_bytes`, every write runs a step of it. `hxq_purge_step`
   alone leaves documents to the layer.
+* **Ask the store for totals.** `temp > 20 group by sensor select
+  count(*), avg(temp) as mean order by mean desc` gives one row a sensor
+  instead of every reading (`hxq_query_group` and `hxq_query_agg` in C).
+  A row is a document with no id (`idlen` 0), and `hxq_doc_json` turns
+  it, or any document's CBOR, into JSON. Sums and means are exact,
+  whatever order the documents come in. Groups are held in memory, except
+  when grouping by an indexed path (rows then come in its order, one
+  group at a time); `min` or `max` alone of an indexed path reads from the
+  index's end, and `count(*)` of everything, without a clock, is the
+  collection's count.
 * **Compact when it pays.** Overwrites and deletes add records, so the log
   grows. `hxq_get_stats` gives the log's size and what the live records
   need; `hxq_compact` rewrites the log with only those (a temp file renamed
@@ -330,6 +343,7 @@ hxql my.db doc-put people ann '{"name": "Ann", "age": 31}'
 hxql my.db doc-get people '#1'       # #N: a number id
 hxql my.db index-create people age
 hxql my.db find people 'age >= 30 order by age desc limit 10'
+hxql my.db find people 'group by city select count(*), avg(age)'   # rows
 hxql my.db collections               # names, counts, indexes
 hxql --ttl 60 my.db doc-insert readings '{"t": 21.5}'   # gone in a minute (8.0)
 hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0),

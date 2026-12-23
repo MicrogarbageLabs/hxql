@@ -23,6 +23,7 @@ typedef struct
     long failures;   /* calls that were made to fail */
     long live;       /* blocks outstanding */
     size_t bytes;    /* bytes outstanding, by the sizes hxql passes */
+    size_t peak;     /* the most bytes outstanding (a test may reset it) */
     long fail_after; /* < 0: never; otherwise the first call to fail */
     int fail_once;   /* only call fail_after fails */
     int paused;      /* not numbered, never fails */
@@ -51,6 +52,8 @@ static void *c_alloc(void *user, size_t size)
     if (p) {
         c->live++;
         c->bytes += size;
+        if (c->bytes > c->peak)
+            c->peak = c->bytes;
     }
     return p;
 }
@@ -62,8 +65,11 @@ static void *c_realloc(void *user, void *p, size_t old_size, size_t new_size)
     if (c_fails(c))
         return NULL;
     q = realloc(p, new_size);
-    if (q)
+    if (q) {
         c->bytes = c->bytes - old_size + new_size;
+        if (c->bytes > c->peak)
+            c->peak = c->bytes;
+    }
     return q;
 }
 

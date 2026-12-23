@@ -59,7 +59,11 @@ its milestones in order, one commit each.
   queries (`group by`, `select`) are checked the same way against
   `tests/agg_model.h`, row for row; `tests/agg.c` checks the exact sums
   and means (`src/hxq_agg.c`) against a big-integer model: every result
-  the nearest double, whatever the order of the numbers.
+  the nearest double, whatever the order of the numbers. The plans that
+  answer them from an index (an end for `min`/`max`, the index's order
+  for `group by`, the collection's count for `count(*)`) are checked in
+  `tests/dindex.c` (each chosen when it should be, the rows a full
+  read's) and counted in `tests/query.c`.
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`

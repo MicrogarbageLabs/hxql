@@ -357,6 +357,292 @@ HXTEST(which_plan)
 }
 
 /* Values whose keys collide still come out in their order. */
+/* ---- aggregates on an index (milestone 50) ----------------------------------------- */
+
+static uint64_t agg_now = 10;
+
+static uint64_t agg_clock(void *ctx)
+{
+    (void)ctx;
+    return agg_now;
+}
+
+static hxq_db *open_ram_clock(int clock)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    if (clock)
+        o.clock = agg_clock;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    return db;
+}
+
+/* An aggregate query's rows as JSON, each followed by ";", or "<status>";
+ * *mode its plan's mode and *ranges its ranges (an index's, else -1). */
+static const char *rows(hxq_docs *d, const char *coll, const char *text, int *mode,
+                        int *ranges)
+{
+    static char out[8192];
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    const void *id, *doc;
+    uint32_t idlen, nr;
+    size_t len, at = 0;
+    hxq_status s = hxq_query_parse(d, text, strlen(text), &q, NULL, NULL);
+    out[0] = 0;
+    if (s == HXQ_OK)
+        s = hxq_query_open(d, coll, q, &cur);
+    if (s != HXQ_OK) {
+        snprintf(out, sizeof out, "<%s>", hxq_status_str(s));
+        hxq_query_free(q);
+        return out;
+    }
+    *ranges = hxq__cursor_plan(cur, mode, &nr) ? (int)nr : -1;
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        char *json = NULL;
+        HXCHECK_EQ_UINT(idlen, 0);
+        HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+        at += (size_t)snprintf(out + at, sizeof out - at, "%s;", json);
+        hxq_doc_free(d, json);
+    }
+    HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+    hxq_cursor_close(cur);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    return out;
+}
+
+/* Values of v whose index keys collide, of every class; n and w beside. */
+static void agg_docs(hxq_docs *d, int expiring)
+{
+    static const char *const v[] = {
+        "false", "true", "-5", "0", "-0.0", "1", "1.0", "9007199254740993",
+        "9007199254740992", "3.5", "\"abcdefghijklmnopq1\"", "\"abcdefghijklmnopq2\"",
+        "\"b\"", "[1,2]", "[1]", "{\"a\":1}", NULL, "1", "true", "-5"
+    };
+    int i;
+    for (i = 0; i < 20; i++) {
+        char id[16], json[160];
+        snprintf(id, sizeof id, "k%02d", i);
+        if (v[i])
+            snprintf(json, sizeof json, "{\"v\":%s,\"n\":%d,\"w\":%d}", v[i], i, i % 3);
+        else
+            snprintf(json, sizeof json, "{\"n\":%d,\"w\":%d}", i, i % 3);
+        putj(d, "r", id, json);
+    }
+    /* NaN: one group, above every number */
+    puthex(d, "r", "nan", "a3 6176 fb7ff8000000000000 616e 01 6177 00");
+    for (i = 0; i < 9; i++) { /* every document of "one" has v 7, of "none" none */
+        char id[16], json[64];
+        snprintf(id, sizeof id, "o%d", i);
+        snprintf(json, sizeof json, "{\"v\":%s,\"n\":%d}", i % 2 ? "7" : "7.0", i);
+        putj(d, "one", id, json);
+        snprintf(json, sizeof json, "{\"n\":%d}", i);
+        putj(d, "none", id, json);
+    }
+    if (expiring) { /* expired, at both ends of v's index and inside */
+        static const char *const e[] = { "{\"v\":null,\"n\":1}", "{\"v\":{\"zz\":1},\"n\":1}",
+                                         "{\"v\":-5,\"n\":100}", "{\"v\":-99,\"n\":1}",
+                                         "{\"v\":7,\"n\":5}" };
+        for (i = 0; i < 5; i++) {
+            char id[16];
+            snprintf(id, sizeof id, "x%d", i);
+            HXREQUIRE_EQ_INT(hxq_doc_put_json_expiring(d, i == 4 ? "one" : "r", id, 2, e[i],
+                                                       strlen(e[i]), 5, NULL),
+                             HXQ_OK);
+        }
+    }
+}
+
+HXTEST(aggregates_on_an_index)
+{
+    /* {query, collection, the plan with v and w indexed (mode, ranges: -1 no
+     * index), and with the clock} */
+    static const struct
+    {
+        const char *q, *coll;
+        int mode, ranges, mode_clock;
+    } cases[] = {
+        /* min, max from an end */
+        { "select min(v)", "r", 4, 1, 4 },
+        { "select max(v)", "r", 4, 1, 4 },
+        { "select max(v) as top order by top limit 1", "r", 4, 1, 4 },
+        { "v > 0 select min(v)", "r", 4, 1, 4 },
+        { "v >= -5 and v < 3.5 select max(v)", "r", 4, 1, 4 },
+        { "v < 3.5 and v > -5 select min(v)", "r", 4, 1, 4 },
+        { "v > \"abcdefghijklmnop\" select min(v)", "r", 4, 1, 4 },
+        { "v < \"abcdefghijklmnopq2\" select max(v)", "r", 4, 1, 4 },
+        { "v > 5 and v < 2 select min(v)", "r", 4, 0, 4 },      /* empty */
+        { "v > 1 and v < \"z\" select max(v)", "r", 4, 0, 4 }, /* two classes */
+        { "select min(v)", "none", 4, 1, 4 },
+        { "select max(v)", "one", 4, 1, 4 },
+        { "select min(v) offset 1", "r", 4, 1, 4 },
+        /* not from an end */
+        { "w = 1 select min(v)", "r", 3, 1, 3 },
+        { "n > 3 select max(v)", "r", 3, -1, 3 },
+        { "v = 1 select min(v)", "r", 3, 1, 3 },
+        { "v != 1 select min(v)", "r", 3, -1, 3 },
+        { "not v < 1 select min(v)", "r", 3, -1, 3 },
+        { "v > 0 or v < 0 select min(v)", "r", 3, -1, 3 },
+        { "select min(v), max(v)", "r", 3, -1, 3 },
+        { "select min(n)", "r", 3, -1, 3 },
+        { "select sum(v)", "r", 3, -1, 3 },
+        { "w > 0 select min(w)", "r", 4, 1, 4 },
+        /* rows in the index's order */
+        { "group by v select count(*), sum(n), min(n) as lo", "r", 5, 1, 5 },
+        { "group by v select count(*) order by v desc", "r", 5, 1, 5 },
+        { "group by v, w select count(*) order by v desc, w", "r", 5, 1, 5 },
+        { "group by v, w select count(*) order by v, w desc", "r", 5, 1, 5 },
+        { "group by v select avg(n) as m order by v, m desc limit 3 offset 2", "r", 5, 1, 5 },
+        { "group by v limit 4", "r", 5, 1, 5 },
+        { "group by v offset 7 limit 2", "r", 5, 1, 5 },
+        { "group by v limit 0", "r", 5, 1, 5 },
+        { "group by v offset 100", "r", 5, 1, 5 },
+        { "v >= 1 group by v select max(n)", "r", 5, 1, 5 },
+        { "v > 2 and v < 1 group by v select max(n)", "r", 5, 0, 5 },
+        { "n > 5 group by v select count(*)", "r", 5, 1, 5 },
+        { "w > 0 group by v select count(*)", "r", 5, 1, 5 },
+        { "group by v select count(*), sum(n)", "one", 5, 1, 5 },
+        { "group by v select count(*), sum(n)", "none", 5, 1, 5 },
+        { "group by w select sum(n)", "r", 5, 1, 5 },
+        /* not in the index's order */
+        { "group by v select count(*) as c order by c", "r", 3, -1, 3 },
+        { "group by v, w select count(*) order by w", "r", 3, -1, 3 },
+        { "group by n, v select count(*)", "r", 3, -1, 3 },
+        { "w = 1 group by v select count(*)", "r", 3, 1, 3 },
+        { "w in [0, 2] group by v select count(*)", "r", 3, 2, 3 },
+        /* the collection's count, without a clock */
+        { "select count(*)", "r", 6, -1, 3 },
+        { "select count(*), count(*) as n order by n", "r", 6, -1, 3 },
+        { "select count(*) limit 0", "r", 6, -1, 3 },
+        { "select count(*) offset 1", "r", 6, -1, 3 },
+        { "select count(*)", "one", 6, -1, 3 },
+        { "select count(*), count(v)", "r", 3, -1, 3 },
+        { "n >= 0 select count(*)", "r", 3, -1, 3 },
+        { "group by v select count(*)", "r", 5, 1, 5 },
+    };
+    int clock, k, ends = 0, nrows = 0;
+    for (clock = 0; clock < 2; clock++) {
+        hxq_db *db0 = open_ram_clock(clock), *db1 = open_ram_clock(clock);
+        hxq_docs *d0 = docs_of(db0), *d1 = docs_of(db1);
+        agg_docs(d0, clock);
+        HXREQUIRE_EQ_INT(hxq_index_create(d1, "r", "v"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create(d1, "r", "w"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create(d1, "one", "v"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create(d1, "none", "v"), HXQ_OK);
+        agg_docs(d1, clock);
+        for (k = 0; k < (int)(sizeof cases / sizeof cases[0]); k++) {
+            char plain[8192];
+            int mode, nr, want = clock ? cases[k].mode_clock : cases[k].mode;
+            snprintf(plain, sizeof plain, "%s", rows(d0, cases[k].coll, cases[k].q, &mode, &nr));
+            HXCHECK(mode == 3 || mode == 6); /* no index */
+            HXCHECK_EQ_INT(nr, -1);
+            if (strcmp(rows(d1, cases[k].coll, cases[k].q, &mode, &nr), plain) != 0 ||
+                mode != want || (want != 6 && want != 3 && nr != cases[k].ranges) ||
+                (want == 6 && nr != -1)) {
+                hxtests_note("%s (clock %d): mode %d ranges %d, %s against %s", cases[k].q,
+                             clock, mode, nr, rows(d1, cases[k].coll, cases[k].q, &mode, &nr),
+                             plain);
+                HXCHECK(0);
+            }
+            ends += mode == 4;
+            nrows += plain[0] != '<';
+        }
+        /* the rows themselves, where an end or the expired ones matter */
+        {
+            int mode, nr;
+            HXCHECK_EQ_STR(rows(d1, "r", "select min(v)", &mode, &nr), "{\"min(v)\":false};");
+            HXCHECK_EQ_STR(rows(d1, "r", "select max(v)", &mode, &nr),
+                           "{\"max(v)\":{\"a\":1}};");
+            HXCHECK_EQ_STR(rows(d1, "r", "v < 3.5 and v > -5 select min(v)", &mode, &nr),
+                           "{\"min(v)\":0};");
+            HXCHECK_EQ_STR(rows(d1, "r", "v < \"abcdefghijklmnopq2\" select max(v)", &mode, &nr),
+                           "{\"max(v)\":\"abcdefghijklmnopq1\"};");
+            HXCHECK_EQ_STR(rows(d1, "r", "v > 5 and v < 2 select min(v)", &mode, &nr),
+                           "{\"min(v)\":null};");
+            HXCHECK_EQ_STR(rows(d1, "none", "select min(v)", &mode, &nr), "{\"min(v)\":null};");
+            HXCHECK_EQ_STR(rows(d1, "r", "select count(*)", &mode, &nr),
+                           clock ? "{\"count(*)\":21};" : "{\"count(*)\":21};");
+            HXCHECK_EQ_STR(rows(d1, "one", "group by v select count(*), sum(n)", &mode, &nr),
+                           "{\"v\":7,\"sum(n)\":36,\"count(*)\":9};");
+            HXCHECK_EQ_STR(rows(d1, "none", "group by v select count(*), sum(n)", &mode, &nr),
+                           "{\"sum(n)\":36,\"count(*)\":9};");
+            HXCHECK_EQ_STR(rows(d1, "r", "group by v limit 4", &mode, &nr),
+                           "{};{\"v\":false};{\"v\":true};{\"v\":-5};");
+            HXCHECK_EQ_STR(rows(d1, "r", "v >= 1 group by v select max(n) order by v desc "
+                                         "limit 3", &mode, &nr),
+                           "{\"v\":null,\"max(n)\":1};{\"v\":9007199254740993,\"max(n)\":7};"
+                           "{\"v\":9007199254740992,\"max(n)\":8};");
+        }
+        HXCHECK_EQ_INT(hxq_docs_close(d0), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_docs_close(d1), HXQ_OK);
+        hxq_close(db0);
+        hxq_close(db1);
+    }
+    hxtests_note("%d queries with rows, %d from an end", nrows, ends);
+}
+
+/* Rows in the index's order hold one run's groups at a time, and a limit
+ * stops the reading: the memory and the reads of a query by both plans. */
+HXTEST(rows_in_the_index_order_hold_one_run)
+{
+    counting c;
+    hxq_allocator a = counting_allocator(&c, -1);
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d;
+    static const char *const text[4] = {
+        "group by v select count(*), sum(n), max(n)",                 /* rows: one run */
+        "group by v select count(*), sum(n), max(n) as m order by m", /* every group */
+        "group by v select count(*) limit 2",                       /* two runs read */
+        "group by v select count(*) as k order by k limit 2",       /* every document */
+    };
+    size_t peak[4];
+    long calls[4];
+    int i, k;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.alloc = &a;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "r", "v"), HXQ_OK);
+    for (i = 0; i < 3000; i++) {
+        char id[16], json[64];
+        snprintf(id, sizeof id, "d%04d", i);
+        snprintf(json, sizeof json, "{\"v\":%d,\"n\":%d}", (i * 7919) % 3000, i);
+        putj(d, "r", id, json);
+    }
+    HXCHECK_EQ_STR(ql(d, "r", "v = 5", NULL), "d2395"); /* (the index built) */
+    for (k = 0; k < 4; k++) {
+        hxq_query *q = NULL;
+        hxq_cursor *cur = NULL;
+        size_t base;
+        int mode, n = 0;
+        HXREQUIRE_EQ_INT(hxq_query_parse(d, text[k], strlen(text[k]), &q, NULL, NULL), HXQ_OK);
+        base = c.peak = c.bytes;
+        calls[k] = c.calls;
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "r", q, &cur), HXQ_OK);
+        hxq__cursor_plan(cur, &mode, NULL);
+        HXCHECK_EQ_INT(mode, k % 2 ? 3 : 5);
+        while (hxq_cursor_next(cur, NULL, NULL, NULL, NULL) == HXQ_OK)
+            n++;
+        HXCHECK_EQ_INT(n, k < 2 ? 3000 : 2);
+        peak[k] = c.peak - base;
+        calls[k] = c.calls - calls[k];
+        hxq_cursor_close(cur);
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
+    hxtests_note("peak bytes: %zu in the index's order, %zu every group; allocations with a "
+                 "limit: %ld in the index's order, %ld every document",
+                 peak[0], peak[1], calls[2], calls[3]);
+    HXCHECK(peak[0] * 20 < peak[1]);
+    HXCHECK(calls[2] * 100 < calls[3]);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+    HXCHECK_EQ_INT(c.live, 0);
+}
+
 HXTEST(colliding_keys_keep_their_order)
 {
     hxq_db *db1 = open_ram(), *db2 = open_ram();

@@ -32,6 +32,10 @@ static int ag_nord, ag_ocol[2], ag_odesc[2];
 static char ag_name[AG_MAXC][16]; /* each row field's name */
 static char ag_key[AG_MAXC][20];  /* ... as an order key (quoted when it must be) */
 static const char *const ag_word[5] = { "count", "sum", "min", "max", "avg" };
+/* The next query's shape (then back to 0): 0 any; 1 min or max alone, of
+ * paths[ag_shape_path]; 2 count(*) alone, once or more (milestone 50's
+ * plans answer those from an index's end, or the collection's count). */
+static int ag_shape, ag_shape_path;
 
 typedef struct mrow
 {
@@ -60,6 +64,10 @@ static void gen_agg(hxq_query *q)
         ag_ngrp = (int)(rnd() % (MAXG + 1));
         ag_nagg = (int)(rnd() % (MAXA + 1));
     } while (ag_ngrp + ag_nagg == 0);
+    if (ag_shape) {
+        ag_ngrp = 0;
+        ag_nagg = ag_shape == 1 ? 1 : 1 + (int)(rnd() % MAXA);
+    }
     for (k = 0; k < ag_ngrp; k++) {
         do
             ag_grp[k] = (int)(rnd() % NPATH);
@@ -74,6 +82,13 @@ static void gen_agg(hxq_query *q)
         do {
             ag_kind[k] = (int)(rnd() % 5);
             ag_path[k] = ag_kind[k] == 0 && rnd() % 2 ? -1 : (int)(rnd() % NPATH);
+            if (ag_shape == 1) {
+                ag_kind[k] = HXQ_AGG_MIN + (int)(rnd() % 2);
+                ag_path[k] = ag_shape_path;
+            } else if (ag_shape == 2) {
+                ag_kind[k] = HXQ_AGG_COUNT;
+                ag_path[k] = -1;
+            }
             alias = rnd() % 3 == 0;
             if (alias)
                 snprintf(nm, 16, "x%d", k);
@@ -97,6 +112,7 @@ static void gen_agg(hxq_query *q)
         ag_odesc[k] = (int)(rnd() % 2);
         HXREQUIRE_EQ_INT(hxq_query_order(q, ag_key[ag_ocol[k]], ag_odesc[k]), HXQ_OK);
     }
+    ag_shape = 0;
 }
 
 /* The clauses in the QL, in a random order among themselves. */
