@@ -108,7 +108,8 @@ static const char *ql(hxq_docs *d, const char *coll, const char *text, char *pla
     }
     while ((s = hxq_cursor_next(cur, &id, &idlen, NULL, NULL)) == HXQ_OK && n < 20000) {
         ids[n] = (char *)malloc(idlen + 1);
-        memcpy(ids[n], id, idlen);
+        if (idlen) /* (a row has none) */
+            memcpy(ids[n], id, idlen);
         ids[n++][idlen] = 0;
     }
     hxq_cursor_close(cur);
@@ -689,6 +690,68 @@ HXTEST(rows_in_the_index_order_hold_one_run)
     HXCHECK_EQ_INT(c.live, 0);
 }
 
+/* On an index of two paths, after an = on the first: an order by the
+ * second with a limit reads one run, and count(distinct) holds one run's
+ * values, not the whole combination's. */
+HXTEST(compound_plans_hold_one_run)
+{
+    counting c;
+    hxq_allocator a = counting_allocator(&c, -1);
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d;
+    static const char *const text[4] = {
+        "a = 1 order by b limit 1",                        /* one run */
+        "a = 1 order by n limit 1",                        /* every one of a = 1 */
+        "a = 1 select count(distinct b)",                  /* a run's values at a time */
+        "a = 1 and n >= 0 select count(distinct b)",       /* every value in one set */
+    };
+    static const int modes[4] = { 2, 1, 7, 3 };
+    size_t peak[4];
+    long calls[4];
+    int i, k;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES;
+    o.alloc = &a;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "r", "a, b"), HXQ_OK);
+    for (i = 0; i < 3000; i++) {
+        char id[16], json[64];
+        snprintf(id, sizeof id, "d%04d", i);
+        snprintf(json, sizeof json, "{\"a\":%d,\"b\":%d,\"n\":%d}", i % 3, (i * 7919) % 3000, i);
+        putj(d, "r", id, json);
+    }
+    HXCHECK_EQ_STR(ql(d, "r", "a = 1 and b = 5", NULL), "d2395"); /* (the index built) */
+    for (k = 0; k < 4; k++) {
+        hxq_query *q = NULL;
+        hxq_cursor *cur = NULL;
+        size_t base;
+        int mode, n = 0;
+        HXREQUIRE_EQ_INT(hxq_query_parse(d, text[k], strlen(text[k]), &q, NULL, NULL), HXQ_OK);
+        base = c.peak = c.bytes;
+        calls[k] = c.calls;
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "r", q, &cur), HXQ_OK);
+        hxq__cursor_plan(cur, &mode, NULL);
+        HXCHECK_EQ_INT(mode, modes[k]);
+        while (hxq_cursor_next(cur, NULL, NULL, NULL, NULL) == HXQ_OK)
+            n++;
+        HXCHECK_EQ_INT(n, 1);
+        peak[k] = c.peak - base;
+        calls[k] = c.calls - calls[k];
+        hxq_cursor_close(cur);
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
+    hxtests_note("allocations: %ld for one run in order, %ld for a sorted read; peak bytes of "
+                 "count(distinct b): %zu a run at a time, %zu in one set",
+                 calls[0], calls[1], peak[2], peak[3]);
+    HXCHECK(calls[0] * 20 < calls[1]);
+    HXCHECK(peak[2] * 10 < peak[3]);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+    HXCHECK_EQ_INT(c.live, 0);
+}
+
 /* The ";"-ended lines of s, sorted, in place. */
 static void sort_lines(char *s)
 {
@@ -892,6 +955,332 @@ HXTEST(large_collections, .timeout_ms = 120000)
 }
 
 /* ---- allocation failure -------------------------------------------------------------------- */
+
+/* ---- compound indexes (milestone 53) ---------------------------------------------- */
+
+static hxq_db *open_ram9(void)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    return db;
+}
+
+HXTEST(compound_declarations)
+{
+    hxq_db *db = open_ram9(), *old = open_ram();
+    hxq_docs *d = docs_of(db), *od = docs_of(old);
+    hxq_stats st;
+    uint8_t v[128];
+    uint32_t vl = 0;
+    static const uint8_t mkey[] = { 0, 'm', 'c' };
+    /* {"indexes": ["a", {"paths": ["a", "n.x"], "unique": false}]} */
+    static const uint8_t want[] = { 0xA1, 0x67, 'i', 'n', 'd', 'e', 'x', 'e', 's', 0x82,
+                                    0x61, 'a', 0xA2, 0x65, 'p', 'a', 't', 'h', 's', 0x82,
+                                    0x61, 'a', 0x63, 'n', '.', 'x', 0x66, 'u', 'n', 'i',
+                                    'q', 'u', 'e', 0xF4 };
+
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.format_major, 9);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a,n.x"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_get(db, mkey, 3, v, sizeof v, &vl), HXQ_OK);
+    HXCHECK(vl == sizeof want && memcmp(v, want, vl) == 0);
+    HXCHECK_EQ_STR(indexes(d, "c"), "a|a, n.x|"); /* the list joined by ", " */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", " \"a\" ,\tn.\"x\" "), HXQ_OK); /* the same */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "n.x, a"), HXQ_OK); /* another order: another */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "\"a,b\", \"c d\", e[3], f.g"), HXQ_OK);
+    HXCHECK_EQ_STR(indexes(d, "c"), "a|a, n.x|n.x, a|\"a,b\", \"c d\", e[3], f.g|");
+    /* errors */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, b, c, d, e"), HXQ_E_TOO_LARGE);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a,,b"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a,"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", ",a"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a b"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, \"a\""), HXQ_E_INVALID); /* a path twice */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, \"b"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", " "), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "a,b,"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "n.x"), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "a, n.x, b"), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "a,\"n\".x"), HXQ_OK);
+    HXCHECK_EQ_STR(indexes(d, "c"), "a|n.x, a|\"a,b\", \"c d\", e[3], f.g|");
+    /* below 9.0 several paths are refused, one is fine */
+    HXCHECK_EQ_INT(hxq_index_create(od, "c", "a, b"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_coll_info(od, "c", NULL), HXQ_NOT_FOUND); /* not made */
+    HXCHECK_EQ_INT(hxq_index_create(od, "c", " a "), HXQ_OK);
+    HXCHECK_EQ_STR(indexes(od, "c"), "a|");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(od), HXQ_OK);
+    hxq_close(db);
+    hxq_close(old);
+}
+
+/* A declaration that is a map must be exactly {"paths": [1 to 4 paths, no
+ * path twice], "unique": bool} ("unique" may be left out). */
+HXTEST(bad_compound_declarations_are_corrupt)
+{
+#define PFX 0xA1, 0x67, 'i', 'n', 'd', 'e', 'x', 'e', 's', 0x81
+#define PATHS 0x65, 'p', 'a', 't', 'h', 's'
+#define UNIQ 0x66, 'u', 'n', 'i', 'q', 'u', 'e'
+    static const struct
+    {
+        const char *what;
+        uint8_t v[48];
+        uint32_t n;
+        int ok;
+    } cases[] = {
+        { "paths and unique", { PFX, 0xA2, PATHS, 0x82, 0x61, 'a', 0x61, 'b', UNIQ, 0xF4 }, 30, 1 },
+        { "paths alone", { PFX, 0xA1, PATHS, 0x81, 0x61, 'a' }, 20, 1 },
+        { "unique true", { PFX, 0xA2, PATHS, 0x81, 0x61, 'a', UNIQ, 0xF5 }, 28, 1 },
+        { "no paths", { PFX, 0xA1, UNIQ, 0xF4 }, 19, 0 },
+        { "empty map", { PFX, 0xA0 }, 11, 0 },
+        { "paths empty", { PFX, 0xA1, PATHS, 0x80 }, 18, 0 },
+        { "five paths", { PFX, 0xA1, PATHS, 0x85, 0x61, 'a', 0x61, 'b', 0x61, 'c', 0x61, 'd',
+                          0x61, 'e' }, 28, 0 },
+        { "a path twice", { PFX, 0xA1, PATHS, 0x82, 0x61, 'a', 0x63, '"', 'a', '"' }, 24, 0 },
+        { "a bad path", { PFX, 0xA1, PATHS, 0x81, 0x62, 'a', '.' }, 21, 0 },
+        { "a path not text", { PFX, 0xA1, PATHS, 0x81, 0x01 }, 19, 0 },
+        { "paths not an array", { PFX, 0xA1, PATHS, 0x61, 'a' }, 19, 0 },
+        { "unique not a bool", { PFX, 0xA2, PATHS, 0x81, 0x61, 'a', UNIQ, 0x01 }, 28, 0 },
+        { "another key", { PFX, 0xA2, PATHS, 0x81, 0x61, 'a', 0x61, 'z', 0xF4 }, 23, 0 },
+        { "keys out of order", { PFX, 0xA2, UNIQ, 0xF4, PATHS, 0x81, 0x61, 'a' }, 28, 0 },
+        { "three entries", { PFX, 0xA3, PATHS, 0x81, 0x61, 'a', UNIQ, 0xF4, 0x61, 'z', 0xF4 }, 31, 0 },
+        { "cut short", { PFX, 0xA2, PATHS, 0x82, 0x61, 'a', 0x61, 'b', UNIQ }, 29, 0 },
+        { "a list in a text", { PFX, 0x64, 'a', ',', ' ', 'b' }, 16, 0 },
+    };
+#undef PFX
+#undef PATHS
+#undef UNIQ
+    static const uint8_t mkey[] = { 0, 'm', 'p' };
+    size_t k;
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        hxq_db *db = open_ram9();
+        hxq_docs *d = NULL;
+        hxq_status s;
+        HXREQUIRE_EQ_INT(hxq__put_raw(db, mkey, 3, cases[k].v, cases[k].n), HXQ_OK);
+        s = hxq_docs_open(db, &d);
+        if (s != (cases[k].ok ? HXQ_OK : HXQ_E_CORRUPT)) {
+            hxtests_note("%s: %s", cases[k].what, hxq_status_str(s));
+            HXCHECK(0);
+        }
+        if (d) {
+            const hxq__collection *c = NULL;
+            HXREQUIRE_EQ_INT(hxq__docs_coll(d, "p", &c), HXQ_OK);
+            HXCHECK_EQ_INT(c->ix[0].unique, k == 2);
+            HXCHECK_EQ_STR(indexes(d, "p"), k == 0 ? "a, b|" : "a|");
+            HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+        }
+        hxq_close(db);
+    }
+}
+
+/* A declaration's "unique" (read in 9.0; milestone 54 gives it its
+ * meaning) is written back when the metadata is rewritten. */
+HXTEST(unique_is_kept_through_rewrites)
+{
+    static const uint8_t mkey[] = { 0, 'm', 'p' };
+    /* {"indexes": [{"paths": ["a"], "unique": true}]} */
+    static const uint8_t meta[] = { 0xA1, 0x67, 'i', 'n', 'd', 'e', 'x', 'e', 's', 0x81,
+                                    0xA2, 0x65, 'p', 'a', 't', 'h', 's', 0x81, 0x61, 'a',
+                                    0x66, 'u', 'n', 'i', 'q', 'u', 'e', 0xF5 };
+    hxq_db *db = open_ram9();
+    hxq_docs *d;
+    const hxq__collection *c = NULL;
+    uint8_t v[64];
+    uint32_t vl = 0;
+    HXREQUIRE_EQ_INT(hxq__put_raw(db, mkey, 3, meta, sizeof meta), HXQ_OK);
+    d = docs_of(db);
+    HXCHECK_EQ_INT(hxq_index_create(d, "p", "b"), HXQ_OK); /* rewrites the metadata */
+    HXCHECK_EQ_INT(hxq_get(db, mkey, 3, v, sizeof v, &vl), HXQ_OK);
+    HXCHECK(vl == sizeof meta + 2 && memcmp(v + 10, meta + 10, sizeof meta - 10) == 0);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "p", "b"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_get(db, mkey, 3, v, sizeof v, &vl), HXQ_OK);
+    HXCHECK(vl == sizeof meta && memcmp(v, meta, vl) == 0);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    d = docs_of(db);
+    HXREQUIRE_EQ_INT(hxq__docs_coll(d, "p", &c), HXQ_OK);
+    HXCHECK(c->nix == 1 && c->ix[0].unique && c->ix[0].np == 1);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+HXTEST(compound_kept_and_converted)
+{
+    const char *path = test_path("compound.hxq");
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d;
+    hxq_stats st;
+    char plan[128];
+
+    /* an 8.0 file: no compound index until a compaction with the flag */
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE;
+    o.clock = agg_clock;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    putj(d, "p", "1", "{\"a\":2,\"b\":1}");
+    putj(d, "p", "2", "{\"a\":1,\"b\":3}");
+    putj(d, "p", "3", "{\"a\":1,\"b\":2}");
+    HXCHECK_EQ_INT(hxq_index_create(d, "p", "a, b"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    o.flags = HXQ_OPEN_COMPOUND_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.format_major, 8); /* (the flag converts at a compaction) */
+    HXCHECK_EQ_INT(hxq_index_create(d, "p", "a, b"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.format_major, 9);
+    HXCHECK_EQ_INT(hxq_index_create(d, "p", "a, b"), HXQ_OK);
+    HXCHECK_EQ_STR(ql(d, "p", "a = 1 order by b", plan), "3,2");
+    HXCHECK_EQ_STR(plan, "index a, b mode 2 ranges 1");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+
+    /* reopened without the flag: still 9.0, declared, and compacted it stays */
+    o.flags = 0;
+    o.clock = NULL;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    HXCHECK_EQ_STR(indexes(d, "p"), "a, b|");
+    HXCHECK_EQ_INT(hxq_index_create(d, "p", "b, a"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    HXCHECK_EQ_UINT(st.format_major, 9);
+    HXCHECK_EQ_STR(ql(d, "p", "b > 1 and a = 1 order by b desc", plan), "2,3");
+    HXCHECK_EQ_STR(plan, "index a, b mode 2 ranges 1");
+    HXCHECK_EQ_STR(ql(d, "p", "b = 1", plan), "1");
+    HXCHECK_EQ_STR(plan, "index b, a mode 0 ranges 1");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+/* Documents for the compound plans: a has values whose keys collide (1
+ * and 1.0 are one value; long texts sharing a prefix), b too (integers
+ * past 2^53), some missing either; c and d small numbers. */
+static void compound_docs(hxq_docs *d, const char *coll)
+{
+    static const char *const av[] = { "0", "1", "1.0", "2", "\"abcdefghijklmnopq1\"",
+                                      "\"abcdefghijklmnopq2\"", "null" };
+    static const char *const bv[] = { "0", "1", "2", "9007199254740993", "9007199254740992",
+                                      "3.5", "\"x\"", "true" };
+    int i;
+    for (i = 0; i < 120; i++) {
+        char id[16], json[200];
+        size_t at = 0;
+        snprintf(id, sizeof id, "%03d", i);
+        at += (size_t)snprintf(json + at, sizeof json - at, "{\"c\":%d,\"d\":%d", i % 5, i % 3);
+        if (i % 13 != 0)
+            at += (size_t)snprintf(json + at, sizeof json - at, ",\"a\":%s", av[i % 7]);
+        if (i % 11 != 0)
+            at += (size_t)snprintf(json + at, sizeof json - at, ",\"b\":%s", bv[(i / 7) % 8]);
+        snprintf(json + at, sizeof json - at, "}");
+        putj(d, coll, id, json);
+    }
+}
+
+HXTEST(compound_plans)
+{
+    /* {query, the plan with indexes "a, b", "b" and "a, b, c" (in that
+     * order), or NULL: a scan} */
+    static const struct
+    {
+        const char *q, *plan;
+    } cases[] = {
+        { "a = 1", "index a, b mode 0 ranges 1" }, /* (a tie: the first declared) */
+        { "a = 1 and b = 2", "index a, b mode 0 ranges 1" },
+        { "b = 2 and a = 1", "index a, b mode 0 ranges 1" },
+        { "a = 1 and b = 2 and c = 1", "index a, b, c mode 0 ranges 1" },
+        { "a in [1, 2] and b in [0, 1, 2]", "index a, b mode 0 ranges 6" },
+        { "a in [1, 1.0, 2] and b in [0, 0]", "index a, b mode 0 ranges 2" },
+        { "a = 1 and b in [] and c = 0", "index a, b, c mode 0 ranges 0" },
+        /* past 256 combinations: only the first path's list */
+        { "a in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20] and "
+          "b in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] and c = 1",
+          "index a, b mode 0 ranges 20" },
+        { "a in [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18] and "
+          "b in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] and c = 1",
+          "index a, b, c mode 0 ranges 252" },
+        { "a = 1 and b > 1", "index a, b mode 0 ranges 1" },
+        { "a = 1 and b > 1 and b <= 9007199254740992", "index a, b mode 0 ranges 1" },
+        { "a = 1 and b > 1 and b < \"x\"", "index a, b mode 0 ranges 0" },
+        { "a = 1 and c = 2", "index a, b mode 0 ranges 1" },
+        { "a = \"abcdefghijklmnopq1\" and b = 9007199254740993", "index a, b mode 0 ranges 1" },
+        { "a = null and b >= 0", "index a, b mode 0 ranges 1" },
+        { "b = 1", "index b mode 0 ranges 1" },
+        { "b = 1 and a > 0", "index b mode 0 ranges 1" },
+        { "a > 0 and b = 1", "index b mode 0 ranges 1" },
+        { "a > 0", "index a, b mode 0 ranges 1" },
+        { "c = 1", NULL },
+        /* orders */
+        { "a = 1 order by b", "index a, b mode 2 ranges 1" },
+        { "a = 1 order by b desc limit 3", "index a, b mode 2 ranges 1" },
+        { "a = 1 and b < 3 order by b, c limit 4 offset 2", "index a, b mode 2 ranges 1" },
+        { "a = 1 and b = 2 order by c desc", "index a, b, c mode 2 ranges 1" },
+        { "a = 1 and b = 2 order by b, d", "index a, b mode 2 ranges 1" },
+        { "a in [1, 2] order by b", "index a, b mode 1 ranges 2" },
+        { "a in [0, 2] order by a desc, b limit 5", "index a, b mode 2 ranges 2" },
+        { "a in [0, 2] and b in [1, 2] order by a, c", "index a, b mode 2 ranges 4" },
+        { "order by a, b", "index a, b mode 2 ranges 1" },
+        { "order by b desc limit 7", "index b mode 2 ranges 1" },
+        { "order by c", NULL },
+        { "a = 1 order by c", "index a, b mode 1 ranges 1" },
+        { "b > 0 order by a limit 3", "index a, b mode 2 ranges 1" },
+        /* aggregates */
+        { "a = 1 select max(b)", "index a, b mode 4 ranges 1" },
+        { "a = 1 select min(b)", "index a, b mode 4 ranges 1" },
+        { "a = 1 and b < 3 select max(b)", "index a, b mode 4 ranges 1" },
+        { "a = 2 and b = 1 select max(c)", "index a, b, c mode 4 ranges 1" },
+        { "a = 1 select count(distinct b)", "index a, b mode 7 ranges 1" },
+        { "a = \"abcdefghijklmnopq2\" select count(distinct b)", "index a, b mode 7 ranges 1" },
+        { "a = 1 and c = 2 select max(b)", "index a, b mode 3 ranges 1" },
+        { "a in [1, 2] select max(b)", "index a, b mode 3 ranges 2" },
+        { "a > 0 select max(b)", "index a, b mode 3 ranges 1" },
+        { "select max(a)", "index a, b mode 4 ranges 1" },
+        { "select min(b)", "index b mode 4 ranges 1" },
+        { "select count(distinct a)", "index a, b mode 7 ranges 1" },
+        { "group by a select count(*), max(b)", "index a, b mode 5 ranges 1" },
+        { "group by a, b select count(*) order by a desc", "index a, b mode 5 ranges 1" },
+        { "group by c select count(*)", NULL },
+        { "a = 1 group by b select count(*)", "index a, b mode 3 ranges 1" },
+    };
+    hxq_db *db = open_ram9();
+    hxq_docs *d = docs_of(db);
+    static char plain[65536];
+    char plan[160];
+    size_t k;
+    compound_docs(d, "t");
+    compound_docs(d, "u"); /* no indexes */
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "a, b"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "b"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "a, b, c"), HXQ_OK);
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        const char *q = cases[k].q;
+        int agg = strstr(q, "select") != NULL, mode, nr;
+        if (agg) { /* the rows; the plan from ql, which plans the same */
+            snprintf(plain, sizeof plain, "%s", rows(d, "u", q, &mode, &nr));
+            HXCHECK_EQ_STR(rows(d, "t", q, &mode, &nr), plain);
+            ql(d, "t", q, plan);
+        } else {
+            snprintf(plain, sizeof plain, "%s", ql(d, "u", q, NULL));
+            HXCHECK_EQ_STR(ql(d, "t", q, plan), plain);
+        }
+        if (cases[k].plan ? strcmp(plan, cases[k].plan) != 0 : strncmp(plan, "scan", 4) != 0) {
+            hxtests_note("%s: %s", q, plan);
+            HXCHECK(0);
+        }
+        if (strlen(plain) < 3 && strstr(q, "in []") == NULL && strstr(q, "< \"x\"") == NULL)
+            hxtests_note("%s: few results (%s)", q, plain);
+    }
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
 
 static char exp_out[16][4096];
 

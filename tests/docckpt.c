@@ -84,7 +84,7 @@ static void run(hxq_docs *d, const char *coll, const char *text, char *out,
     hxq_query_free(q);
 }
 
-/* The collections, counts, index declarations, and three queries each
+/* The collections, counts, index declarations, and four queries each
  * (which use built indexes when there are). */
 static const char *view(hxq_docs *d)
 {
@@ -107,6 +107,8 @@ static const char *view(hxq_docs *d)
         run(d, nm, "n >= 10 and n < 30 order by n desc", out, &at, sizeof out);
         at += (size_t)sprintf(out + at, "|");
         run(d, nm, "s = \"b\" order by s", out, &at, sizeof out);
+        at += (size_t)sprintf(out + at, "|");
+        run(d, nm, "s = \"a\" and n < 25 order by n desc", out, &at, sizeof out);
         at += (size_t)sprintf(out + at, ";");
     }
     return out;
@@ -136,7 +138,10 @@ static uint32_t rnd(void)
 }
 
 static const char *const colls[3] = { "c", "d", "e" };
-static const char *const paths[2] = { "n", "s" };
+/* compound rounds (wide, format 9.0) declare indexes of two paths too */
+static const char *const paths[4] = { "n", "s", "n, s", "s, n" };
+static int wide;
+static int wide_checked; /* indexes of two paths checked entry by entry */
 
 /* One random step of a writer. */
 static void step(hxq_db *db, hxq_docs *w, int *in_txn, int *syncs)
@@ -155,9 +160,9 @@ static void step(hxq_db *db, hxq_docs *w, int *in_txn, int *syncs)
         hxq_status s = hxq_doc_delete(w, c, id, (uint32_t)strlen(id));
         HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
     } else if (k < 65) {
-        HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % 2]), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % (wide ? 4 : 2)]), HXQ_OK);
     } else if (k < 67) {
-        hxq_status s = hxq_index_drop(w, c, paths[rnd() % 2]);
+        hxq_status s = hxq_index_drop(w, c, paths[rnd() % (wide ? 4 : 2)]);
         HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
     } else if (k < 68) {
         hxq_status s = hxq_coll_drop(w, c);
@@ -193,14 +198,17 @@ HXTEST(docs_open_from_a_checkpoint_is_a_full_read, .timeout_ms = 300000)
     char fastv[1 << 15];
     uint32_t seed;
     int compared = 0, from_ckpt = 0;
-    for (seed = 1; seed <= 8; seed++) {
+    for (seed = 1; seed <= 10; seed++) {
         hxq_db *db = NULL;
         hxq_docs *w = NULL;
         int i, in_txn = 0, syncs = 0;
         uint32_t every = seed % 2 ? 1 : 4000;
         remove(p);
         rng = seed * 2654435761u;
-        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, every, NULL, &db, &w), HXQ_OK);
+        wide = seed > 8;
+        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | (wide ? HXQ_OPEN_COMPOUND_INDEXES : 0),
+                                   every, NULL, &db, &w),
+                         HXQ_OK);
         for (i = 0; i < 1200; i++) {
             step(db, w, &in_txn, &syncs);
             if (i % 60 == 59 && !in_txn) { /* close, and open both ways */
@@ -234,6 +242,7 @@ HXTEST(docs_open_from_a_checkpoint_is_a_full_read, .timeout_ms = 300000)
             HXREQUIRE_EQ_INT(hxq_docs_rollback(w), HXQ_OK);
         close_both(db, w);
     }
+    wide = 0;
     hxtests_note("%d opens compared, %d of them from a checkpoint's collections",
                  compared, from_ckpt);
     HXCHECK(compared >= 100 && from_ckpt > compared / 2);
@@ -262,6 +271,7 @@ static int same_indexes(hxq_docs *fast, hxq_docs *full)
             HXREQUIRE(!a.nomem && !b.nomem);
             HXREQUIRE_EQ_UINT(a.n, b.n);
             HXREQUIRE(a.n == 0 || memcmp(a.p, b.p, a.n) == 0);
+            wide_checked += fast->c[i].ix[j].np > 1;
             n++;
         }
     }
@@ -289,7 +299,9 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
     char fastv[1 << 15];
     uint32_t seed;
     int compared = 0, loaded = 0, same = 0;
-    for (seed = 1; seed <= 8; seed++) {
+    wide_checked = 0;
+    for (seed = 1; seed <= 11; seed++) {
+        /* 9 to 11: compound indexes, 9.0 (which saves them as 7.0 does) */
         hxq_db *db = NULL;
         hxq_docs *w = NULL;
         hxq_stats st;
@@ -297,11 +309,13 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
         uint32_t every = seed % 2 ? 1 : 4000;
         remove(p);
         rng = seed * 2246822519u;
-        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | HXQ_OPEN_SAVE_INDEXES, every, NULL,
-                                   &db, &w),
+        wide = seed > 8;
+        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | (wide ? HXQ_OPEN_COMPOUND_INDEXES
+                                                             : HXQ_OPEN_SAVE_INDEXES),
+                                   every, NULL, &db, &w),
                          HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-        HXCHECK_EQ_UINT(st.format_major, 7);
+        HXCHECK_EQ_UINT(st.format_major, wide ? 9 : 7);
         for (i = 0; i < 1200; i++) {
             step(db, w, &in_txn, &syncs);
             if (i % 20 == 7 && !in_txn)
@@ -338,9 +352,11 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
             HXREQUIRE_EQ_INT(hxq_docs_rollback(w), HXQ_OK);
         close_both(db, w);
     }
+    wide = 0;
     hxtests_note("%d opens compared; %d indexes loaded from checkpoints, %d of them checked "
-                 "entry by entry",
-                 compared, loaded, same);
+                 "entry by entry (%d of two paths)",
+                 compared, loaded, same, wide_checked);
+    HXCHECK(wide_checked > 30);
     HXCHECK(compared >= 100 && loaded > 100 && same >= loaded);
 }
 
@@ -668,6 +684,68 @@ HXTEST(saved_section_golden)
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
 }
 
+/* The same with an index of two paths (9.0, docs/FORMAT.md shows it):
+ * its declaration a map, its entries 32 bytes of keys and the offset. */
+HXTEST(compound_saved_section_golden)
+{
+    static const uint8_t want[] = {
+        0x81, 0x86, 0x61, 0x63, 0x02, 0x01, 0xF5, 0x81,       /* [["c", 2, 1, true, [ */
+        0xA2, 0x65, 'p', 'a', 't', 'h', 's', 0x82, 0x61, 'n', /* {"paths": ["n", */
+        0x61, 'm', 0x66, 'u', 'n', 'i', 'q', 'u', 'e', 0xF4,  /* "m"], "unique": false}], */
+        0x81, 0x58, 0x50,                                     /* [h'(80 bytes)'] */
+        0x03, 0xBF, 0xF0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* n = 1.0 */
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,          /* m missing */
+        0x76, 0, 0, 0, 0, 0, 0, 0,                               /* at 118: "b" */
+        0x03, 0xC0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, /* n = 2.0 */
+        0x04, 'x', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01,  /* m = "x" */
+        0x55, 0, 0, 0, 0, 0, 0, 0,                               /* at 85: "a" */
+    };
+    static uint8_t img[4096];
+    hxq_storage ram, copy;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    uint64_t size = 0, off = 0, so = 0;
+    uint32_t sl = 0;
+    char out[64];
+    size_t at = 0;
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &ram;
+    o.flags = HXQ_OPEN_COMPOUND_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n, m"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(d, "c", "a", "{\"n\":2,\"m\":\"x\"}"), HXQ_OK);
+    HXREQUIRE_EQ_INT(put(d, "c", "b", "{\"n\":1}"), HXQ_OK);
+    run(d, "c", "n = 1", out, &at, sizeof out);
+    HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(ram.size(ram.ctx, &size), 0);
+    HXREQUIRE(size <= sizeof img);
+    HXREQUIRE_EQ_INT(ram.read(ram.ctx, 0, img, (size_t)size), 0);
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+    HXCHECK_EQ_UINT(img[8], 9); /* the header's major */
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &copy), HXQ_OK);
+    HXREQUIRE_EQ_INT(copy.append(copy.ctx, img, (size_t)size, &off), 0);
+    o.storage = &copy;
+    o.flags = HXQ_OPEN_READONLY;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq__db_section(db, &so, &sl), 1);
+    HXCHECK_EQ_UINT(sl, sizeof want);
+    HXCHECK_EQ_MEM(img + so, want, sizeof want);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK); /* loaded from it */
+    {
+        uint32_t flags = 0;
+        uint64_t n = 0;
+        HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, &flags, &n), HXQ_OK);
+        HXCHECK(flags == (HXQ_INDEX_BUILT | HXQ_INDEX_LOADED) && n == 2);
+        HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
 /* An older database: opened with the flag, it stays as it is (and saves
  * no index) until a compaction converts it to 7.0; then its checkpoints
  * save, and a docs open loads. A compaction's own checkpoint saves none
@@ -763,6 +841,7 @@ HXTEST(bad_saved_entries_are_refused)
         hxq__put_u64(e + i * 24 + 16, 100u * (uint32_t)(i + 1));
     }
     memset(&x, 0, sizeof x);
+    x.np = 1; /* one path: 16-byte keys */
     HXCHECK_EQ_INT(hxq__docs_ix_load(d, &x, e, sizeof e, 1000), HXQ_OK);
     HXCHECK(x.ix != NULL && hxq__dix_count(x.ix) == 3);
     hxq__docs_ix_unbuild_one(d, &x);
@@ -1092,7 +1171,10 @@ static int checked_built(hxq_docs *d)
         strcpy(nm, name);
         for (j = 0; hxq_index_state(d, nm, j, &flags, NULL) == HXQ_OK; j++)
             if (flags & HXQ_INDEX_BUILT) {
+                const char *ip = NULL;
                 HXCHECK_EQ_INT(hxq_index_check(d, nm, j), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_index_at(d, nm, j, &ip), HXQ_OK);
+                wide_checked += strchr(ip, ',') != NULL;
                 n++;
             }
     }
@@ -1125,14 +1207,21 @@ HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
     char want[1 << 15];
     uint32_t seed;
     int compactions = 0, kept = 0, stepped = 0, loaded = 0;
-    for (seed = 1; seed <= 6; seed++) {
+    wide_checked = 0;
+    for (seed = 1; seed <= 8; seed++) {
+        /* 7 and 8: compound indexes (9.0 keeps them as 7.0 does) */
         hxq_db *db = NULL;
         hxq_docs *w = NULL;
-        int i, in_txn = 0, syncs = 0, save = seed % 3 != 0;
+        int i, in_txn = 0, syncs = 0, save;
         remove(p);
         rng = seed * 3266489917u;
-        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | (save ? HXQ_OPEN_SAVE_INDEXES : 0), 0,
-                                   NULL, &db, &w),
+        wide = seed > 6;
+        save = wide || seed % 3 != 0;
+        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE |
+                                          (wide   ? HXQ_OPEN_COMPOUND_INDEXES
+                                           : save ? HXQ_OPEN_SAVE_INDEXES
+                                                  : 0),
+                                   0, NULL, &db, &w),
                          HXQ_OK);
         for (i = 0; i < 900; i++) {
             int built, done = 0, n = 0;
@@ -1175,9 +1264,11 @@ HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
             HXREQUIRE_EQ_INT(hxq_docs_rollback(w), HXQ_OK);
         close_both(db, w);
     }
+    wide = 0;
     hxtests_note("%d compactions (%d in several steps): %d indexes kept, %d loaded from "
-                 "their checkpoints, each checked against a build",
-                 compactions, stepped, kept, loaded);
+                 "their checkpoints, each checked against a build (%d checks of two paths)",
+                 compactions, stepped, kept, loaded, wide_checked);
+    HXCHECK(wide_checked > 30);
     HXCHECK(compactions > 100 && stepped > 30 && kept > 100 && loaded == kept);
 }
 
@@ -1492,13 +1583,15 @@ HXTEST(a_refresh_follows_the_notes, .timeout_ms = 300000)
     char at_sync[1 << 15];
     uint32_t seed;
     int refreshes = 0, kept = 0;
-    for (seed = 1; seed <= 6; seed++) {
+    for (seed = 1; seed <= 8; seed++) {
         hxq_db *db = NULL, *rdb = NULL;
         hxq_docs *w = NULL, *r = NULL;
         int i, in_txn = 0, syncs = 0;
         remove(p);
         rng = seed * 2246822519u;
-        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE, seed % 2 ? 1 : 0, NULL, &db, &w),
+        wide = seed > 6; /* (compound indexes) */
+        HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | (wide ? HXQ_OPEN_COMPOUND_INDEXES : 0),
+                                   seed % 2 ? 1 : 0, NULL, &db, &w),
                          HXQ_OK);
         strcpy(at_sync, view(w));
         HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SHARED, 0, NULL, &rdb, &r), HXQ_OK);
@@ -1548,6 +1641,7 @@ HXTEST(a_refresh_follows_the_notes, .timeout_ms = 300000)
         close_both(rdb, r);
         close_both(db, w);
     }
+    wide = 0;
     hxtests_note("%d refreshes checked, %d kept a built index", refreshes, kept);
     HXCHECK(refreshes > 600 && kept > 100);
 }

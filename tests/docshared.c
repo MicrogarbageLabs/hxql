@@ -112,6 +112,8 @@ static const char *view(hxq_docs *d)
         run(d, nm, "n >= 10 and n < 30 order by n desc", out, &at, sizeof out);
         at += (size_t)sprintf(out + at, "|");
         run(d, nm, "s = \"b\" or n = 3 order by n", out, &at, sizeof out);
+        at += (size_t)sprintf(out + at, "|");
+        run(d, nm, "s = \"a\" and n < 25 order by n desc", out, &at, sizeof out);
         at += (size_t)sprintf(out + at, ";");
     }
     return out;
@@ -294,14 +296,15 @@ static uint32_t rnd(void)
 
 static int loaded_runs, compared_ix, at_once, at_once_ix;
 
-static void random_run(uint32_t seed, int *refreshes, int *compactions)
+/* wide: compound indexes too (9.0, which saves them as 7.0 does) */
+static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions)
 {
     (void)compactions; /* none on Windows */
-    uint32_t save = seed % 2 ? HXQ_OPEN_SAVE_INDEXES : 0;
+    uint32_t save = wide ? HXQ_OPEN_COMPOUND_INDEXES : seed % 2 ? HXQ_OPEN_SAVE_INDEXES : 0;
     int synced = 1, compacted = 0, fresh = 0, kept = 0, refresh_next = 0;
     static char at_sync[1 << 15];
     static const char *const colls[3] = { "c", "d", "e" };
-    static const char *const paths[2] = { "n", "s" };
+    static const char *const paths[4] = { "n", "s", "n, s", "s, n" };
     const char *p = test_path("docshared3.db");
     hxq_db *wdb = NULL, *rdb = NULL;
     hxq_docs *w = NULL, *r = NULL;
@@ -330,9 +333,9 @@ static void random_run(uint32_t seed, int *refreshes, int *compactions)
             hxq_status s = hxq_doc_delete(w, c, id, (uint32_t)strlen(id));
             HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
         } else if (k < 65) {
-            HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % 2]), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % (wide ? 4 : 2)]), HXQ_OK);
         } else if (k < 67) {
-            hxq_status s = hxq_index_drop(w, c, paths[rnd() % 2]);
+            hxq_status s = hxq_index_drop(w, c, paths[rnd() % (wide ? 4 : 2)]);
             HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
         } else if (k < 68) {
             hxq_status s = hxq_coll_drop(w, c);
@@ -413,8 +416,8 @@ HXTEST(random_runs_against_the_writer, .timeout_ms = 300000)
 {
     int refreshes = 0, compactions = 0;
     uint32_t seed;
-    for (seed = 1; seed <= 6; seed++)
-        random_run(seed * 2654435761u, &refreshes, &compactions);
+    for (seed = 1; seed <= 8; seed++)
+        random_run(seed * 2654435761u, seed > 6, &refreshes, &compactions);
     hxtests_note("%d refreshes checked, %d compactions under the reader", refreshes,
                  compactions);
     hxtests_note("%d refreshes after a compaction loaded saved indexes, %d compared with "

@@ -847,7 +847,7 @@ HXTEST(arguments_and_edges)
     {
         hxq_options o;
         hxq_options_init(&o);
-        o.flags = HXQ_OPEN_RAM | 0x200u;
+        o.flags = HXQ_OPEN_RAM | 0x400u;
         HXCHECK_EQ_INT(hxq_open(NULL, &o, &db), HXQ_E_INVALID);
     }
 }

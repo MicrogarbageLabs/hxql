@@ -51,12 +51,13 @@ uint64_t hxq__get_u64(const uint8_t *p);
  * the concatenation. */
 uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 
-#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 8 are read */
+#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 9 are read */
 #define HXQ_FORMAT_COMPRESSED 5 /* 5.0: a database that compresses values */
 #define HXQ_FORMAT_EXPIRY 6     /* 6.0: a database with a clock: keys may expire */
 #define HXQ_FORMAT_SAVED_IX 7   /* 7.0: checkpoints may save documents' indexes */
 #define HXQ_FORMAT_DOC_EXPIRY 8 /* 8.0: 7.0, and documents may expire */
-#define HXQ_FORMAT_MAJOR_MAX 8
+#define HXQ_FORMAT_INDEXES 9    /* 9.0: 8.0, and indexes of several paths, or unique */
+#define HXQ_FORMAT_MAJOR_MAX 9
 #define HXQ_REC_COMPRESSED 0x01 /* record flags (5.0): a PUT's value is compressed:
                                    u32 its length, then the stream (hxq_lz.c) */
 #define HXQ_REC_EXPIRES 0x02    /* (6.0): a PUT's stored value starts with its

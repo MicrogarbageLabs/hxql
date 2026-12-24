@@ -1000,13 +1000,16 @@ static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end,
  * writable open starts it again; *blank tells. A complete, valid header is
  * not blank.
  */
-/* The format a new database (or a compaction's copy) is written as: 8.0
- * with a clock (keys and documents may expire), or for a copy of an 8.0
+/* The format a new database (or a compaction's copy) is written as: 9.0
+ * with compound indexes, or for a copy of a 9.0 database; 8.0 with a
+ * clock (keys and documents may expire), or for a copy of an 8.0
  * database; 7.0 with saved indexes; 6.0 for a copy of a 6.0 database; 5.0
  * when values are compressed (compress_min), or the copy holds compressed
  * records; else 4.1. */
 static uint16_t new_major(const hxq_db *db)
 {
+    if ((db->opt.flags & HXQ_OPEN_COMPOUND_INDEXES) || db->major >= HXQ_FORMAT_INDEXES)
+        return HXQ_FORMAT_INDEXES; /* (9.0 is 8.0 and more) */
     if (db->opt.clock || db->major >= HXQ_FORMAT_DOC_EXPIRY)
         return HXQ_FORMAT_DOC_EXPIRY; /* (8.0 is 7.0 and more) */
     if ((db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX)
@@ -3546,12 +3549,15 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
     c->how = how;
     s = new_index(db, &c->dst, &c->nix);
     if (s == HXQ_OK) {
-        /* a clock: 8.0; saved indexes: 7.0; expiring records: 6.0
-         * (compressed records stay so, and plain ones from compress_min on
-         * are squeezed); compress_min: 5.0, every value from it on
-         * compressed where that pays; else 4.1, every value plain
-         * (readable by 4.x hxql again) */
-        c->major = db->opt.clock || db->major >= HXQ_FORMAT_DOC_EXPIRY ? HXQ_FORMAT_DOC_EXPIRY
+        /* compound indexes: 9.0; a clock: 8.0; saved indexes: 7.0;
+         * expiring records: 6.0 (compressed records stay so, and plain
+         * ones from compress_min on are squeezed); compress_min: 5.0,
+         * every value from it on compressed where that pays; else 4.1,
+         * every value plain (readable by 4.x hxql again) */
+        c->major = (db->opt.flags & HXQ_OPEN_COMPOUND_INDEXES) ||
+                           db->major >= HXQ_FORMAT_INDEXES
+                       ? HXQ_FORMAT_INDEXES
+                   : db->opt.clock || db->major >= HXQ_FORMAT_DOC_EXPIRY ? HXQ_FORMAT_DOC_EXPIRY
                    : (db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX
                        ? HXQ_FORMAT_SAVED_IX
                    : db->major >= HXQ_FORMAT_EXPIRY ? HXQ_FORMAT_EXPIRY

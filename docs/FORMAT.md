@@ -1,4 +1,4 @@
-# hxql on-disk format, version 8.0
+# hxql on-disk format, version 9.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -26,14 +26,20 @@ under Documents, below). Version 8.0 lets **documents expire**: their
 records are 6.0's expiring PUTs, but a reader before 8.0 would hide an
 expired document in some reads and not others, and compact it away under
 its collection's count (Expiring documents, under Documents, below); 8.0
-is 7.0 and more. Everything else is unchanged. hxql writes new
-databases as 4.1, as 5.0 when it is asked to compress values, as 7.0 when
-it is asked to save indexes, or as 8.0 when it is given a clock (it wrote
-6.0 then before 8.0 existed). It still reads and writes every older file
+is 7.0 and more. Version 9.0 lets a documents' index have **several
+paths** (and declares whether one is unique): its declaration is a map,
+which every reader before 9.0 refuses, and which a writer before 9.0
+would drop the next time it rewrote the metadata (Metadata, under
+Documents, below); 9.0 is 8.0 and more. Everything else is unchanged.
+hxql writes new databases as 4.1, as 5.0 when it is asked to compress
+values, as 7.0 when it is asked to save indexes, as 8.0 when it is given
+a clock (it wrote 6.0 then before 8.0 existed), or as 9.0 when it is
+asked for compound indexes. It still reads and writes every older file
 as what it is: 1.0 without markers, only 3.0 and later with transactions,
 1.0 to 3.0 without checkpoints or epochs, only 5.0 and later with
-compressed values, only 6.0 and later with expiring keys, and only 8.0
-with expiring documents. Where the versions differ, this document says
+compressed values, only 6.0 and later with expiring keys, only 8.0
+and later with expiring documents, and only 9.0 with declarations of
+several paths. Where the versions differ, this document says
 so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
@@ -69,7 +75,7 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too (1, 2 or 3 for an older file) |
+| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too; 9 for one whose indexes may have several paths (1, 2 or 3 for an older file) |
 | 10 | 2 | format minor | 1 for 4.1; 0 for 5.0, 6.0, 7.0, 8.0 and any older file |
 | 12 | 4 | flags | 0 |
 | 16 | 8 | epoch (4.1 and later) | 0 for a new database; reserved, 0, before 4.1 |
@@ -543,8 +549,8 @@ collection, in any order. Each entry is a 5-element array:
 2. the number of documents;
 3. the next number id (0: every id is taken);
 4. `true` if the metadata key is there;
-5. an array of text strings, the declared index paths, in the order of
-   the metadata.
+5. an array of the declared indexes, in the order of the metadata, each
+   as the metadata has it (a text string, or in 9.0 a map).
 
 No name appears twice. A reader that starts from it applies the document
 and metadata keys after the checkpoint in log order. A PUT of a document
@@ -558,11 +564,12 @@ before it was applied.
 **Saved indexes (7.0).** In a 7.0 stream, an entry may have a sixth
 element: an array with one item per declared index, in the order of the
 fifth: `null` for an index not built when the checkpoint was written, or
-a byte string of its entries, 24 bytes each: the value's 16-byte key (as
-the documents layer orders values: a class byte, then the value), then the
-document's record offset (u64), in order of key, then offset. Every offset
-is a document of the collection, before the checkpoint, whose value at the
-path has that key. A reader that starts from the checkpoint may build the
+a byte string of its entries, `16k + 8` bytes each for an index of `k`
+paths (24 for one): each path's value's 16-byte key in turn (as the
+documents layer orders values: a class byte, then the value; a missing
+value is 16 zero bytes), then the document's record offset (u64), in
+order of key, then offset. Every offset is a document of the collection,
+before the checkpoint, whose values at the paths have those keys. A reader that starts from the checkpoint may build the
 index from them, reading no document, and then apply the records after
 the checkpoint as for the rest. A reader before 7.0 refuses a sixth
 element (8.0 is 7.0 and more: the same). hxql saves the indexes built in the checkpoints of the stream
@@ -582,7 +589,27 @@ saved:
 03 C0 00 00 00 00 00 00 00 00 00 00 00 00 00 00   key: the number 2.0
 43 00 00 00 00 00 00 00                            at 67 ("a")
                                      ]]]
-``` hxql writes a section only while one documents
+```
+
+And in 9.0, the same with `a` `{"n": 2, "m": "x"}` at offset 85 and `b`
+`{"n": 1}` at offset 118, its index on `n` then `m` saved (`tests/docckpt.c`
+pins both):
+
+```
+81 86 61 63 02 01 F5 81              [["c", 2, 1, true, [
+A2 65 70 61 74 68 73 82 61 6E 61 6D  {"paths": ["n", "m"],
+66 75 6E 69 71 75 65 F4               "unique": false}],
+81 58 50                             [h'... (80 bytes)'
+03 BF F0 00 00 00 00 00 00 00 00 00 00 00 00 00   n: the number 1.0
+00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00   m: missing
+76 00 00 00 00 00 00 00                            at 118 ("b")
+03 C0 00 00 00 00 00 00 00 00 00 00 00 00 00 00   n: the number 2.0
+04 78 00 00 00 00 00 00 00 00 00 00 00 00 00 01   m: the text "x"
+55 00 00 00 00 00 00 00                            at 85 ("a")
+                                     ]]]
+```
+
+hxql writes a section only while one documents
 handle is attached to the writer, which is then what that handle knows;
 and in the checkpoint of a document snapshot's copy, where it is the
 collections as the snapshot had them.
@@ -625,14 +652,28 @@ value  a2 63 61 67 65 18 1f 64 6e 61 6d 65 63 41 6e 6e  {"age": 31, "name": "Ann
 ```
 
 **Metadata.** A CBOR map. The key `"indexes"`, if there, is an array of
-at most 32 text strings, each a field path (`docs/QUERY.md`) on which the
-collection has a secondary index, in the order they were declared; with
-no indexes the map is empty (`a0`). A reader ignores keys it does not
-know. The indexes themselves are not stored: they are built in memory from
-the documents. Example, indexes on `a` and `n.x`:
+at most 32 declarations, one for each secondary index of the collection,
+in the order they were declared; with no indexes the map is empty
+(`a0`). A reader ignores keys it does not know. A declaration is a text
+string, a field path (`docs/QUERY.md`): an index on that path. In 9.0 it
+may also be a map with the key `"paths"`, an array of 1 to 4 text
+strings, each a field path, no path twice (an index ordered by the first
+path's values, then the next's), and optionally `"unique"`, `true` or
+`false`, in that order and nothing else; hxql writes a map only for
+several paths or a unique index, always with both keys. A reader before
+9.0 refuses a map. The indexes themselves are not stored: they are built
+in memory from the documents. Example, indexes on `a` and `n.x`:
 
 ```
 value  a1 67 69 6e 64 65 78 65 73 82 61 61 63 6e 2e 78  {"indexes": ["a", "n.x"]}
+```
+
+and in 9.0, indexes on `a` and on `a` then `n.x`:
+
+```
+value  a1 67 69 6e 64 65 78 65 73 82 61 61              {"indexes": ["a",
+       a2 65 70 61 74 68 73 82 61 61 63 6e 2e 78          {"paths": ["a", "n.x"],
+       66 75 6e 69 71 75 65 f4                             "unique": false}]}
 ```
 
 ## Not in the format

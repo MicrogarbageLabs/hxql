@@ -208,13 +208,16 @@ hxq_status hxq__cbor_canon_value(hxq_mem *mem, const uint8_t *item, size_t n, hx
 /* ---- secondary indexes (hxq_dindex.c) ------------------------------------------- */
 
 /*
- * An index orders a collection's documents by the value at one path: an
- * entry is a 16-byte key that preserves the order of values (as order by
- * orders them, missing first; equal values have equal keys, but unequal
- * values may share one) and the document's record offset. Kept in memory
+ * An index orders a collection's documents by the values at its paths
+ * (one to HXQ_IX_PATHS; several from format 9.0): an entry is each path's
+ * 16-byte key in turn, a key that preserves the order of values (as order
+ * by orders them, missing first; equal values have equal keys, but unequal
+ * values may share one), and the document's record offset. Kept in memory
  * in hxds' AVL tree, built when first needed.
  */
-#define HXQ_IKEY 16
+#define HXQ_IKEY 16 /* one path's key */
+#define HXQ_IX_PATHS 4 /* an index's paths, at most */
+#define HXQ_IKEY_MAX (HXQ_IX_PATHS * HXQ_IKEY)
 #define HXQ_MAX_INDEXES 32 /* per collection */
 
 typedef struct hxq__dix hxq__dix;
@@ -230,11 +233,13 @@ void hxq__ikey_item(const uint8_t *item, uint8_t k[HXQ_IKEY]);
 hxq_status hxq__ikey_doc(const uint8_t *doc, size_t n, const hxq_path *path,
                          uint8_t k[HXQ_IKEY]);
 
-/* The first entry whose key is >= k (upper: > k); the end if none. */
-hxq__ixpos hxq__dix_lower(const hxq__dix *x, const uint8_t k[HXQ_IKEY]);
-hxq__ixpos hxq__dix_upper(const hxq__dix *x, const uint8_t k[HXQ_IKEY]);
-/* The entry at pos: its key into k, and *off; 0 at the end. */
-int hxq__dix_at(const hxq__dix *x, hxq__ixpos pos, uint8_t k[HXQ_IKEY], uint64_t *off);
+/* Keys are hxq__dix_width(x) bytes (16 a path). The first entry whose key
+ * is >= k (upper: > k); the end if none. */
+hxq__ixpos hxq__dix_lower(const hxq__dix *x, const uint8_t *k);
+hxq__ixpos hxq__dix_upper(const hxq__dix *x, const uint8_t *k);
+/* The entry at pos: its key into k (the width), and *off; 0 at the end. */
+int hxq__dix_at(const hxq__dix *x, hxq__ixpos pos, uint8_t *k, uint64_t *off);
+size_t hxq__dix_width(const hxq__dix *x);
 void hxq__dix_next(const hxq__dix *x, hxq__ixpos *pos);
 /* Step back; 0 (pos unchanged) at the first entry. */
 int hxq__dix_prev(const hxq__dix *x, hxq__ixpos *pos);
@@ -242,9 +247,12 @@ size_t hxq__dix_count(const hxq__dix *x);
 
 typedef struct hxq__cindex
 {
-    char *text;       /* the path as declared, NUL-terminated */
+    char *text;       /* the paths as declared, NUL-terminated: one path as
+                         written, several joined by ", " */
     size_t tlen;
-    hxq_path *path;
+    hxq_path *path[HXQ_IX_PATHS]; /* path[0..np) */
+    uint32_t np;
+    int unique;       /* (format 9.0) */
     hxq__dix *ix;     /* NULL until built */
     int loaded;       /* ix came from a checkpoint's saved entries */
     hxq__dix *mapped; /* ix at the offsets of a compaction's copy, while
@@ -326,6 +334,26 @@ void hxq__docs_ix_drop_mapped(hxq_docs *d);
 /* c's i-th index (built) against one built from the documents now:
  * HXQ_E_CORRUPT if they differ. */
 hxq_status hxq__docs_ix_check(hxq_docs *d, hxq__collection *c, uint32_t i);
+/* Declarations. decl: x (zeroed by the caller) from text[0..len), one
+ * path or a list of 1 to HXQ_IX_PATHS separated by commas (blanks around
+ * them allowed): HXQ_E_INVALID (*err_at the offending byte, if not NULL),
+ * HXQ_E_TOO_LARGE for too many paths. decl_cbor: x from the CBOR item at
+ * p[0..n) (a text string, one path; or, format 9.0, a map {"paths":
+ * [text, ...], "unique": bool}), *used its bytes; HXQ_E_CORRUPT if it is
+ * not one. decl_put: x's item appended to b (a text string for one path,
+ * not unique; the map else). decl_free: what decl made. same: the same
+ * paths in the same order. */
+hxq_status hxq__ix_decl(hxq_mem *mem, const char *text, size_t len, hxq__cindex *x,
+                        size_t *err_at);
+hxq_status hxq__ix_decl_cbor(hxq_mem *mem, const uint8_t *p, size_t n, size_t *used,
+                             hxq__cindex *x);
+void hxq__ix_decl_put(const hxq__cindex *x, hxq_buf *b);
+void hxq__ix_decl_free(hxq_mem *mem, hxq__cindex *x);
+int hxq__ix_same(const hxq__cindex *a, const hxq__cindex *b);
+/* Is the declaration a 9.0 one (several paths, or unique)? */
+int hxq__ix_wide(const hxq__cindex *x);
+/* The keys of a document's values at x's paths: 16 bytes each, into k. */
+hxq_status hxq__ikeys_doc(const uint8_t *doc, size_t n, const hxq__cindex *x, uint8_t *k);
 /* Read c's metadata value (at open). HXQ_E_CORRUPT if it is not one. */
 hxq_status hxq__docs_ix_meta(hxq_docs *d, hxq__collection *c, const uint8_t *v,
                              size_t n);
@@ -354,7 +382,8 @@ hxq_status hxq__docs_ix_move(hxq_docs *d, hxq__collection *c, uint64_t old_off,
                              uint64_t new_off);
 
 /* Saved in a checkpoint's section (7.0): an index's entries appended to
- * b, each its 16-byte key then its record offset (u64 LE), in order; and
+ * b, each its key (16 bytes a path) then its record offset (u64 LE), in
+ * order; and
  * an index built again from n bytes of them into x (unbuilt before).
  * HXQ_E_CORRUPT (nothing built) for entries out of order, or offsets
  * outside [the header, limit). */
@@ -362,7 +391,7 @@ void hxq__docs_ix_save(const hxq__dix *x, hxq_buf *b);
 hxq_status hxq__docs_ix_load(hxq_docs *d, hxq__cindex *x, const uint8_t *e, size_t n,
                              uint64_t limit);
 
-/* For tests: the cursor's plan. The index's path (NULL: no index), *mode
+/* For tests: the cursor's plan. The index's paths (NULL: no index), *mode
  * (0 stream, 1 sorted, 2 grouped by the index; an aggregate query's: 3
  * every candidate read, 4 min or max from an index's end, 5 rows in an
  * index's order, 6 count(*) from the collection's count, 7 count(distinct

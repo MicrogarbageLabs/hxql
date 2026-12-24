@@ -231,7 +231,11 @@ HXTEST(header_versions)
     reseal(b);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
 
-    hxq__put_u16(b + 8, 9); /* a newer major is refused */
+    hxq__put_u16(b + 8, 9); /* and 9 (compound indexes) */
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+
+    hxq__put_u16(b + 8, 10); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -782,6 +786,14 @@ static const uint8_t golden_header8[HXQ_HEADER_SIZE] = {
     0x00, 0x00, 0x00, 0x00, 0x49, 0x10, 0x95, 0x46, /* reserved, CRC */
 };
 
+/* 9.0 (milestone 53): indexes of several paths; nothing else differs. */
+static const uint8_t golden_header9[HXQ_HEADER_SIZE] = {
+    0x48, 0x58, 0x51, 0x4C, 0x44, 0x42, 0x00, 0x01, /* HXQLDB 00 01 */
+    0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* major 9, minor 0, flags 0 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* epoch 0 */
+    0x00, 0x00, 0x00, 0x00, 0xF4, 0xE7, 0xD6, 0x71, /* reserved, CRC */
+};
+
 /* PUT "key" = "abc", expiring at 0x0102030405060708: flags 2, vlen 11. */
 static const uint8_t golden_expiring[HXQ_RECORD_HEADER_SIZE + 3 + 11] = {
     0x01, 0x02, 0x03, 0x00, 0x0B, 0x00, 0x00, 0x00, /* op 1, flags 2, klen 3, vlen 11 */
@@ -813,6 +825,13 @@ HXTEST(expiring_record_golden)
     HXCHECK_EQ_MEM(b, golden_header8, HXQ_HEADER_SIZE);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
     HXCHECK(h.major == 8 && h.minor == 0 && h.epoch == 0);
+    hxq__header_encode(b, 9);
+    HXCHECK_EQ_MEM(b, golden_header9, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK(h.major == 9 && h.minor == 0 && h.epoch == 0);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_expiring, 9, 1024, 1 << 20, sizeof golden_expiring,
+                                      &r),
+                   HXQ_OK); /* (9.0 reads it too) */
     HXREQUIRE_EQ_INT(hxq__record_encode_pre(rec, HXQ_OP_PUT, HXQ_REC_EXPIRES, 0, "key", 3, pre,
                                             8, "abc", 3),
                      HXQ_OK);

@@ -348,23 +348,34 @@ parameter, `HXQ_E_CORRUPT` for a stored document that is not well formed.
 
 ## 5. Indexes
 
-`hxq_index_create(docs, coll, path)` declares a secondary index on the
-values at a path. **An index never changes a result**: a query gives the
-same documents, in the same order where it has one, with or without
-indexes; it only changes how many documents are read. (Without an order,
-the order results come in may differ, and so may which ones `limit` and
-`offset` pick.)
+`hxq_index_create(docs, coll, paths)` declares a secondary index on the
+values at a path, or (a **compound** index, format 9.0) at a list of 2 to
+4 paths, `"sensor, t"`, ordered by the first path's value, then the
+next's, and so on (a missing value first at each). **An index never
+changes a result**: a query gives the same documents, in the same order
+where it has one, with or without indexes; it only changes how many
+documents are read. (Without an order, the order results come in may
+differ, and so may which ones `limit` and `offset` pick.)
 
-A query uses at most one index, for one of the conditions joined by the
-top-level `and`s on an indexed path, chosen in this order:
+A query uses at most one index, through the conditions joined by the
+top-level `and`s on its paths. On an index of paths `p1, ..., pk` it uses:
 
-1. `path = v` or `path in [...]`: only the documents with those values
-   are read;
-2. otherwise an `order by` whose first key is an indexed path: documents
-   are read in that order, and with a `limit` reading stops early (when
-   the filter also has ranges on that path, only their part is read);
-3. otherwise ranges (`<`, `<=`, `>`, `>=`) on an indexed path, combined:
-   only the documents in the range are read.
+* `pi = v` or `pi in [...]` on its first `j` paths (`j` may be 0; the
+  first such condition on each path): only the combinations of those
+  values are read. Past the first path, a prefix whose `in` lists make
+  more than 256 combinations uses fewer of its paths;
+* then ranges (`<`, `<=`, `>`, `>=`) on path `j + 1`, combined: only their
+  part of each combination is read;
+* and an `order by` whose first key is `p1`, or (with one combination)
+  any of `p1` to `p(j+1)`: documents are read in that order, and with a
+  `limit` reading stops early.
+
+Among the indexes, the one with the longest prefix of `=` and `in` wins,
+then one that gives the order, then one with ranges, then the one whose
+first such condition comes first in the filter, then the first declared.
+For indexes of one path this is: `path = v` or `path in [...]` on an
+indexed path; otherwise an `order by` whose first key is an indexed path;
+otherwise ranges on an indexed path.
 
 `!=`, `exists`, `not` and conditions under an `or` do not use an index.
 
@@ -372,18 +383,22 @@ An aggregate query chooses the same way (its `order by` orders the
 rows, not the documents), except that, before that, an index can answer
 it more directly:
 
-* `min(p)` or `max(p)` alone, with `p` indexed and no condition other
-  than ranges on `p`: the index is read from that end (the ranges' part
-  of it), a run of equal keys at a time, until a run holds a document
-  that matches and has not expired, instead of every document;
-* `group by p, ...` with `p` indexed, no `=` or `in` on an indexed path,
-  and no `order by` or one whose first key is `p`: documents are read in
-  the index's order, a run of equal keys at a time, so only that run's
-  groups are in memory, and a `limit` stops the reading early;
-* `count(distinct p)` alone, with `p` indexed and no condition other
-  than ranges on `p`: the index is read a run of equal keys at a time,
-  each run's distinct values counted in a set of its own and dropped, so
-  only one run's values are in memory (runs hold different values);
+* `min(p)` or `max(p)` alone, on an index where `p` is a path that
+  every path before it has an `=` (`=`, not `in`), with no condition
+  other than those and ranges on `p`: the index is read from that end
+  (of the ranges' part of that combination), a run of equal keys at a
+  time, until a run holds a document that matches and has not expired,
+  instead of every document. So `sensor = "s1" select max(t)` reads one
+  run of an index `sensor, t`;
+* `group by p, ...` with `p` an index's first path, no `=` or `in` on an
+  index's first path, and no `order by` or one whose first key is `p`:
+  documents are read in the index's order, a run of equal keys at a
+  time, so only that run's groups are in memory, and a `limit` stops the
+  reading early;
+* `count(distinct p)` alone, on an index as for `min` and `max`: the
+  index is read a run of equal keys at a time, each run's distinct values
+  counted in a set of its own and dropped, so only one run's values are
+  in memory (runs hold different values);
 * `count(*)` alone (once or more), with no filter and no `group by`, on a
   database without a clock (none can be hidden): the collection's count,
   with nothing read. With a clock, its count holds expired documents,
@@ -397,7 +412,8 @@ it has expired: an index holds an expired document until it is deleted,
 so its entry only costs a read.
 
 An index lives in memory, in an AVL tree (hxds' `hxds_tree`): 40 to 80
-bytes a document, as its pool doubles when it fills. It is built from the
+bytes a document, as its pool doubles when it fills, and 16 to 32 more for
+each path of a compound index past the first. It is built from the
 collection's documents the first time a query wants it (so that query may
 be slow, or `HXQ_E_NOMEM`), kept up to date by every write through the
 docs handle, and built again after `hxq_docs_compact`, after

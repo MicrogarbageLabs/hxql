@@ -91,6 +91,14 @@ its milestones in order, one commit each.
   checkpoint saves. A docs open parses the section the store's open read
   and kept, reading none of it again (unless that memory failed, or a
   write let it go).
+- Compound indexes (format 9.0, `HXQ_OPEN_COMPOUND_INDEXES`): an index of
+  up to four paths, its keys each path's 16 bytes in turn. `tests/dindex.c`
+  pins their plans (a prefix of `=` and `in`, then ranges or an order, and
+  the aggregate plans after `=`), each a full read's, and `tests/query.c`
+  runs random queries on them against the model; one-path plans must not
+  change. `tests/docckpt.c`, `tests/docshared.c` and `tests/crash.c` carry
+  them through checkpoints, refreshes, compactions (one converting a file
+  to 9.0) and power cuts, entry for entry a build's.
 - `tests/ordered.c` covers ordered iteration (ranges, prefixes, seeks)
   against a sorted model, through reopens, compactions, transactions,
   shared readers, reads that fail inside the tree, and every allocation

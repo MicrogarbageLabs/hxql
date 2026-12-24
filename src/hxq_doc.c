@@ -20,7 +20,7 @@
 #define NAME_MAX_BYTES 255
 #define BLOCK_PREFIX 16   /* hxq_doc_free's size header; keeps alignment */
 #define DROP_CHUNK 16384  /* keys a drop collects per pass */
-#define IKEYS_BYTES (2 * (size_t)HXQ_MAX_INDEXES * HXQ_IKEY)
+#define IKEYS_BYTES (2 * (size_t)HXQ_MAX_INDEXES * HXQ_IKEY_MAX)
 
 typedef hxq__collection collection;
 
@@ -273,19 +273,12 @@ static hxq_status coll_copy(hxq_docs *d, const collection *c, collection *o)
     for (i = 0; i < c->nix; i++) {
         hxq__cindex *x = &o->ix[i];
         hxq_status s;
-        x->tlen = c->ix[i].tlen;
-        x->ix = NULL;
-        x->loaded = 0;
-        x->mapped = NULL;
-        x->path = NULL;
-        x->text = (char *)hxq__alloc(d->mem, x->tlen + 1);
-        if (!x->text)
-            return HXQ_E_NOMEM;
-        memcpy(x->text, c->ix[i].text, x->tlen + 1);
+        memset(x, 0, sizeof *x);
         o->nix = i + 1; /* so that hxq__docs_ix_free frees it */
-        s = hxq__path_parse(d->mem, x->text, x->tlen, &x->path, NULL);
+        s = hxq__ix_decl(d->mem, c->ix[i].text, c->ix[i].tlen, x, NULL);
         if (s != HXQ_OK)
             return s; /* it parsed when it was declared: only NOMEM */
+        x->unique = c->ix[i].unique;
     }
     return HXQ_OK;
 }
@@ -335,7 +328,7 @@ static void saved_restore(hxq_docs *d)
         if (c->touched)
             continue;
         for (j = 0; j < o->nix && j < c->nix; j++) /* the same declarations */
-            if (hxq__path_eq(o->ix[j].path, c->ix[j].path)) {
+            if (hxq__ix_same(&o->ix[j], &c->ix[j])) {
                 o->ix[j].ix = c->ix[j].ix;
                 o->ix[j].loaded = c->ix[j].loaded;
                 c->ix[j].ix = NULL;
@@ -438,10 +431,8 @@ static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n, 
         hxq__cbor_put_head(b, 0, c->next_id);
         hxq__buf_byte(b, c->has_meta ? 0xF5 : 0xF4);
         hxq__cbor_put_head(b, 4, c->nix);
-        for (j = 0; j < c->nix; j++) {
-            hxq__cbor_put_head(b, 3, c->ix[j].tlen);
-            hxq__buf_put(b, c->ix[j].text, c->ix[j].tlen);
-        }
+        for (j = 0; j < c->nix; j++)
+            hxq__ix_decl_put(&c->ix[j], b);
         if (save) { /* each index's entries, or null: not built */
             hxq__cbor_put_head(b, 4, c->nix);
             for (j = 0; j < c->nix; j++) {
@@ -450,7 +441,8 @@ static hxq_status section_encode(hxq_docs *d, const collection *cs, uint32_t n, 
                     hxq__buf_byte(b, 0xF6);
                     continue;
                 }
-                hxq__cbor_put_head(b, 2, (uint64_t)hxq__dix_count(x) * (HXQ_IKEY + 8));
+                hxq__cbor_put_head(b, 2,
+                                   (uint64_t)hxq__dix_count(x) * (hxq__dix_width(x) + 8));
                 hxq__docs_ix_save(x, b);
             }
         }
@@ -582,27 +574,13 @@ static hxq_status section_load(hxq_docs *d, uint64_t off, uint32_t len)
                 c->cix = HXQ_MAX_INDEXES;
         }
         for (j = 0; s == HXQ_OK && j < nix; j++) {
-            const uint8_t *t;
-            size_t tlen;
             hxq__cindex *x = &c->ix[c->nix];
-            s = sec_text(p, len, &at, &t, &tlen);
-            if (s != HXQ_OK)
-                break;
+            size_t used;
             memset(x, 0, sizeof *x);
-            s = hxq__path_parse(d->mem, (const char *)t, tlen, &x->path, NULL);
-            if (s == HXQ_E_INVALID)
-                s = HXQ_E_CORRUPT;
+            s = hxq__ix_decl_cbor(d->mem, p + at, len - at, &used, x);
             if (s != HXQ_OK)
                 break;
-            x->text = (char *)hxq__alloc(d->mem, tlen + 1);
-            if (!x->text) {
-                hxq__path_free(d->mem, x->path);
-                s = HXQ_E_NOMEM;
-                break;
-            }
-            memcpy(x->text, t, tlen);
-            x->text[tlen] = 0;
-            x->tlen = tlen;
+            at += used;
             c->nix++;
         }
         if (s == HXQ_OK && five == 6) { /* the saved indexes (7.0) */
@@ -1197,9 +1175,9 @@ hxq_status hxq_coll_drop(hxq_docs *docs, const char *name)
 /* ---- indexes ------------------------------------------------------------------------ */
 
 /* c's metadata into d->buf: its indexes, without index `skip` (-1: none),
- * with path add[0..addlen) (NULL: none). */
+ * with add (NULL: none). */
 static hxq_status meta_encode(hxq_docs *d, const collection *c, int64_t skip,
-                              const char *add, size_t addlen)
+                              const hxq__cindex *add)
 {
     uint32_t i, count = c->nix - (skip >= 0) + (add != NULL);
     d->buf.n = 0;
@@ -1210,16 +1188,11 @@ static hxq_status meta_encode(hxq_docs *d, const collection *c, int64_t skip,
         hxq__cbor_put_head(&d->buf, 3, 7);
         hxq__buf_put(&d->buf, "indexes", 7);
         hxq__cbor_put_head(&d->buf, 4, count);
-        for (i = 0; i < c->nix; i++) {
-            if ((int64_t)i == skip)
-                continue;
-            hxq__cbor_put_head(&d->buf, 3, c->ix[i].tlen);
-            hxq__buf_put(&d->buf, c->ix[i].text, c->ix[i].tlen);
-        }
-        if (add) {
-            hxq__cbor_put_head(&d->buf, 3, addlen);
-            hxq__buf_put(&d->buf, add, addlen);
-        }
+        for (i = 0; i < c->nix; i++)
+            if ((int64_t)i != skip)
+                hxq__ix_decl_put(&c->ix[i], &d->buf);
+        if (add)
+            hxq__ix_decl_put(add, &d->buf);
     }
     if (d->buf.nomem) {
         d->buf.nomem = 0;
@@ -1228,23 +1201,22 @@ static hxq_status meta_encode(hxq_docs *d, const collection *c, int64_t skip,
     return HXQ_OK;
 }
 
-/* Parse path for an index: *p (free with hxq__path_free). */
-static hxq_status index_path(hxq_docs *d, const char *path, hxq_path **p)
+/* Parse the paths of an index into *x (zeroed here; free with
+ * hxq__ix_decl_free). */
+static hxq_status index_decl(hxq_docs *d, const char *paths, hxq__cindex *x)
 {
-    if (!path)
+    memset(x, 0, sizeof *x);
+    if (!paths)
         return HXQ_E_INVALID;
-    return hxq__path_parse(d->mem, path, strlen(path), p, NULL);
+    return hxq__ix_decl(d->mem, paths, strlen(paths), x, NULL);
 }
 
-hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path)
+hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
 {
     uint32_t nlen, idx, klen, i;
     int made;
-    hxq_path *p = NULL;
-    char *text;
-    size_t tlen;
+    hxq__cindex t;
     collection *c;
-    hxq__cindex *x;
     hxq_status s;
 
     if (!docs)
@@ -1253,27 +1225,29 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path)
     if (s == HXQ_OK)
         s = fresh(docs);
     if (s == HXQ_OK)
-        s = index_path(docs, path, &p);
+        s = index_decl(docs, paths, &t);
     if (s != HXQ_OK)
         return s;
     if (docs->cursors) {
-        hxq__path_free(docs->mem, p);
+        hxq__ix_decl_free(docs->mem, &t);
         return HXQ_E_BUSY;
+    }
+    if (hxq__ix_wide(&t) && hxq__db_major(docs->db) < HXQ_FORMAT_INDEXES) {
+        hxq__ix_decl_free(docs->mem, &t);
+        return HXQ_E_FORMAT; /* several paths: a 9.0 database */
     }
     s = coll_make(docs, coll, nlen, &idx, &made);
     if (s != HXQ_OK) {
-        hxq__path_free(docs->mem, p);
+        hxq__ix_decl_free(docs->mem, &t);
         return s;
     }
     c = &docs->c[idx];
     c->touched = 1;
     for (i = 0; i < c->nix; i++)
-        if (hxq__path_eq(c->ix[i].path, p)) {
-            hxq__path_free(docs->mem, p);
+        if (hxq__ix_same(&c->ix[i], &t)) {
+            hxq__ix_decl_free(docs->mem, &t);
             return HXQ_OK; /* already there */
         }
-    tlen = strlen(path);
-    text = NULL;
     if (c->nix == HXQ_MAX_INDEXES) {
         s = HXQ_E_TOO_LARGE;
         goto undo;
@@ -1286,42 +1260,28 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *path)
         }
         c->cix = HXQ_MAX_INDEXES;
     }
-    text = (char *)hxq__alloc(docs->mem, tlen + 1);
-    if (!text) {
-        s = HXQ_E_NOMEM;
-        goto undo;
-    }
-    memcpy(text, path, tlen + 1);
-    s = meta_encode(docs, c, -1, path, tlen);
+    s = meta_encode(docs, c, -1, &t);
     if (s == HXQ_OK)
         s = meta_key(docs, coll, nlen, &klen);
     if (s == HXQ_OK)
         s = hxq__put_raw(docs->db, docs->key, klen, docs->buf.p, (uint32_t)docs->buf.n);
     if (s != HXQ_OK)
         goto undo;
-    x = &c->ix[c->nix++];
-    x->text = text;
-    x->tlen = tlen;
-    x->path = p;
-    x->ix = NULL; /* built when a query first wants it */
-    x->loaded = 0;
-    x->mapped = NULL;
+    c->ix[c->nix++] = t; /* built when a query first wants it */
     c->has_meta = 1;
     return HXQ_OK;
 
 undo:
-    if (text)
-        hxq__free(docs->mem, text, tlen + 1);
-    hxq__path_free(docs->mem, p);
+    hxq__ix_decl_free(docs->mem, &t);
     if (made)
         coll_remove(docs, idx);
     return s;
 }
 
-hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *path)
+hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *paths)
 {
     uint32_t nlen, klen, i;
-    hxq_path *p = NULL;
+    hxq__cindex t;
     collection *c;
     hxq__cindex *x;
     hxq_status s;
@@ -1332,22 +1292,22 @@ hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *path)
     if (s == HXQ_OK)
         s = fresh(docs);
     if (s == HXQ_OK)
-        s = index_path(docs, path, &p);
+        s = index_decl(docs, paths, &t);
     if (s != HXQ_OK)
         return s;
     if (docs->cursors) {
-        hxq__path_free(docs->mem, p);
+        hxq__ix_decl_free(docs->mem, &t);
         return HXQ_E_BUSY;
     }
     c = coll_get(docs, coll, nlen);
     for (i = 0; c && i < c->nix; i++)
-        if (hxq__path_eq(c->ix[i].path, p))
+        if (hxq__ix_same(&c->ix[i], &t))
             break;
-    hxq__path_free(docs->mem, p);
+    hxq__ix_decl_free(docs->mem, &t);
     if (!c || i == c->nix)
         return HXQ_NOT_FOUND;
     c->touched = 1;
-    s = meta_encode(docs, c, i, NULL, 0);
+    s = meta_encode(docs, c, i, NULL);
     if (s == HXQ_OK)
         s = meta_key(docs, coll, nlen, &klen);
     if (s == HXQ_OK)
@@ -1356,8 +1316,7 @@ hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *path)
         return s;
     x = &c->ix[i];
     hxq__docs_ix_unbuild_one(docs, x);
-    hxq__path_free(docs->mem, x->path);
-    hxq__free(docs->mem, x->text, x->tlen + 1);
+    hxq__ix_decl_free(docs->mem, x);
     memmove(x, x + 1, (size_t)(c->nix - i - 1) * sizeof *x);
     c->nix--;
     return HXQ_OK;

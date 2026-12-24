@@ -17,8 +17,8 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    named collections, CBOR or JSON in, canonical CBOR or JSON out, and
    number ids. Queries cover comparisons, `in`, `exists`, and / or / not,
    parameters, order by, limit and offset, built in C or written in a small
-   query language ([docs/QUERY.md](docs/QUERY.md)). Secondary indexes are
-   used by queries on their own.
+   query language ([docs/QUERY.md](docs/QUERY.md)). Secondary indexes, on
+   one path or (format 9.0) several, are used by queries on their own.
 4. **Transactions** (format 3.0), on keys and on documents.
 5. **Shared readers** beside a writer, for keys and documents
    (`hxq_refresh`, `hxq_docs_refresh`).
@@ -164,6 +164,14 @@ one.
   for the docs open (until a first write). `hxq_index_state` says which
   were loaded, `hxq_index_build` builds them before a checkpoint, and
   `hxq_index_check` compares one with a build from the documents.
+* **An index can have several paths.** With `HXQ_OPEN_COMPOUND_INDEXES`
+  (format 9.0: a new database, or a compaction converts one),
+  `hxq_index_create(d, "readings", "sensor, t")` orders the documents by
+  sensor, then time: `sensor = "s1" and t > 100` reads only that sensor's
+  part, `sensor = "s1" order by t desc limit 5` stops after five, and
+  `sensor = "s1" select max(t)` reads one entry from its end. Several
+  values (`in`) read each combination. A query uses the index with the
+  most leading paths it has `=` or `in` on.
 * **Namespaces keep keys apart.** `hxq_ns_open(db, "sessions", &ns)` gives
   a keyspace of its own, with the key-value API (`hxq_ns_put`, `_get`,
   `_delete`, `_count`, iteration in key order, `hxq_ns_drop`): one log,
@@ -356,6 +364,8 @@ hxql my.db collections               # names, counts, indexes
 hxql --ttl 60 my.db doc-insert readings '{"t": 21.5}'   # gone in a minute (8.0)
 hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0),
                                      # and compactions
+hxql --compound my.db compact        # indexes of several paths (9.0):
+hxql my.db index-create readings 'sensor, t'
 hxql my.db checkpoint                # (builds them first, for it to save)
 hxql my.db export people > people.jsonl   # {"id": ..., "doc": {...}} lines
 hxql other.db import people < people.jsonl

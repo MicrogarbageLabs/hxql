@@ -125,7 +125,7 @@ typedef struct sentry
 
 typedef struct irange
 {
-    uint8_t lo[HXQ_IKEY], hi[HXQ_IKEY]; /* inclusive */
+    uint8_t lo[HXQ_IKEY_MAX], hi[HXQ_IKEY_MAX]; /* inclusive, the index's width */
 } irange;
 
 /* Where an index source is: enough to go back to the start of a group. */
@@ -151,7 +151,8 @@ struct hxq_cursor
     uint32_t nr, cr;
     int rev;             /* walking the ranges backwards (order by desc) */
     struct ipos at;
-    uint8_t peek[HXQ_IKEY]; /* the key ix_peek last saw */
+    uint8_t peek[HXQ_IKEY_MAX]; /* the key ix_peek last saw */
+    size_t kw, rw;       /* the index's key width; a run's (its first paths') */
     const char *name;
     uint32_t nlen;
     hxq_buf val;         /* the candidate or result document */
@@ -1326,23 +1327,30 @@ enum { M_STREAM, M_SORTED, M_GROUPED, M_AGG };
 enum { AP_ALL, AP_ENDS, AP_ROWS, AP_COUNT, AP_DISTINCT };
 
 
-static int key_cmp(const uint8_t *a, const uint8_t *b)
+/* Keys of the cursor's index (its width), and runs of its first paths. */
+static int key_cmp(const hxq_cursor *c, const uint8_t *a, const uint8_t *b)
 {
-    return memcmp(a, b, HXQ_IKEY);
+    return memcmp(a, b, c->kw);
 }
 
-/* Sort keys and drop repeats (in lists are short; insertion sort). */
-static uint32_t sort_keys(irange *r, uint32_t n)
+static int run_eq(const hxq_cursor *c, const uint8_t *a, const uint8_t *b)
+{
+    return memcmp(a, b, c->rw) == 0;
+}
+
+/* Sort ranges by their low keys and drop repeats (equal low keys have
+ * equal high keys here). Insertion sort: in lists are short. */
+static uint32_t sort_keys(const hxq_cursor *c, irange *r, uint32_t n)
 {
     uint32_t i, j, out = 0;
     for (i = 1; i < n; i++) {
         irange t = r[i];
-        for (j = i; j > 0 && key_cmp(r[j - 1].lo, t.lo) > 0; j--)
+        for (j = i; j > 0 && key_cmp(c, r[j - 1].lo, t.lo) > 0; j--)
             r[j] = r[j - 1];
         r[j] = t;
     }
     for (i = 0; i < n; i++)
-        if (out == 0 || key_cmp(r[out - 1].lo, r[i].lo) != 0)
+        if (out == 0 || key_cmp(c, r[out - 1].lo, r[i].lo) != 0)
             r[out++] = r[i];
     return out;
 }
@@ -1396,7 +1404,7 @@ static const uint8_t *ix_peek(hxq_cursor *c, uint64_t *off)
             c->at.in_range = 1;
         }
         k = !c->at.exhausted && hxq__dix_at(c->ix, c->at.p, c->peek, off) ? c->peek : NULL;
-        if (k && (c->rev ? key_cmp(k, r->lo) >= 0 : key_cmp(k, r->hi) <= 0))
+        if (k && (c->rev ? key_cmp(c, k, r->lo) >= 0 : key_cmp(c, k, r->hi) <= 0))
             return k;
         c->at.ri++;
         c->at.in_range = 0;
@@ -1597,7 +1605,7 @@ static hxq_status collect(hxq_cursor *c)
  * what is left to skip. A failure goes back to the group's start. */
 static hxq_status next_group(hxq_cursor *c)
 {
-    uint8_t g[HXQ_IKEY];
+    uint8_t g[HXQ_IKEY_MAX];
     const uint8_t *k, *id;
     uint32_t idlen;
     uint64_t keep, n;
@@ -1611,10 +1619,10 @@ static hxq_status next_group(hxq_cursor *c)
         c->done = 1;
         return HXQ_OK;
     }
-    memcpy(g, k, HXQ_IKEY);
+    memcpy(g, k, c->rw);
     start = c->at;
     keep_count(c->skip, c->left, &bounded, &keep); /* left > 0: keep > 0 */
-    while ((k = ix_peek(c, NULL)) != NULL && key_cmp(k, g) == 0) {
+    while ((k = ix_peek(c, NULL)) != NULL && run_eq(c, k, g)) {
         s = candidate(c, &id, &idlen);
         if (s == HXQ_OK && id)
             s = consider(c, id, idlen, bounded, keep);
@@ -2165,13 +2173,13 @@ static hxq_status agg_collect(hxq_cursor *c)
         s = HXQ_NOT_FOUND;
     } else if (c->aplan == AP_DISTINCT) {
         const uint8_t *key;
-        uint8_t run[HXQ_IKEY];
+        uint8_t run[HXQ_IKEY_MAX];
         astate *st = &a.g[0]->st[0];
         uint64_t total = 0;
         s = HXQ_NOT_FOUND;
         while ((key = ix_peek(c, NULL)) != NULL) {
-            memcpy(run, key, HXQ_IKEY);
-            while ((key = ix_peek(c, NULL)) != NULL && key_cmp(key, run) == 0) {
+            memcpy(run, key, c->rw);
+            while ((key = ix_peek(c, NULL)) != NULL && run_eq(c, key, run)) {
                 s = candidate(c, &id, &idlen);
                 if (s == HXQ_OK && id)
                     s = agg_take(c, &a);
@@ -2185,11 +2193,11 @@ static hxq_status agg_collect(hxq_cursor *c)
         st->count = total;
     } else if (c->aplan == AP_ENDS) {
         const uint8_t *key;
-        uint8_t run[HXQ_IKEY];
+        uint8_t run[HXQ_IKEY_MAX];
         s = HXQ_NOT_FOUND;
         while (!a.g[0]->st[0].v && (key = ix_peek(c, NULL)) != NULL) {
-            memcpy(run, key, HXQ_IKEY);
-            while ((key = ix_peek(c, NULL)) != NULL && key_cmp(key, run) == 0) {
+            memcpy(run, key, c->rw);
+            while ((key = ix_peek(c, NULL)) != NULL && run_eq(c, key, run)) {
                 s = candidate(c, &id, &idlen);
                 if (s == HXQ_OK && id)
                     s = agg_take(c, &a);
@@ -2224,7 +2232,7 @@ out:
  * past what is left to skip. A failure goes back to the run's start. */
 static hxq_status next_rows(hxq_cursor *c)
 {
-    uint8_t run[HXQ_IKEY];
+    uint8_t run[HXQ_IKEY_MAX];
     const uint8_t *k, *id;
     uint32_t idlen;
     uint64_t n;
@@ -2238,10 +2246,10 @@ static hxq_status next_rows(hxq_cursor *c)
         c->done = 1;
         return HXQ_OK;
     }
-    memcpy(run, k, HXQ_IKEY);
+    memcpy(run, k, c->rw);
     start = c->at;
     aggs_init(c, &a);
-    while (s == HXQ_OK && (k = ix_peek(c, NULL)) != NULL && key_cmp(k, run) == 0) {
+    while (s == HXQ_OK && (k = ix_peek(c, NULL)) != NULL && run_eq(c, k, run)) {
         s = candidate(c, &id, &idlen);
         if (s == HXQ_OK && id)
             s = agg_take(c, &a);
@@ -2357,64 +2365,235 @@ static int is_range(const qnode *leaf)
     return leaf->kind == N_CMP && leaf->op != HXQ_EQ && leaf->op != HXQ_NE;
 }
 
+static int is_eqin(const qnode *leaf)
+{
+    return leaf->kind == N_IN || (leaf->kind == N_CMP && leaf->op == HXQ_EQ);
+}
+
+enum { COND_EQIN, COND_EQ, COND_RANGE };
+
+typedef struct condat
+{
+    const hxq_path *path;
+    int kind;          /* COND_* */
+    uint32_t n;        /* conditions seen */
+    const qnode *found;
+    uint32_t pos;      /* its place among the top-level conditions */
+} condat;
+
+static int find_cond(const hxq_query *q, const qnode *leaf, void *ctx)
+{
+    condat *f = (condat *)ctx;
+    int kind = f->kind == COND_EQIN ? is_eqin(leaf)
+               : f->kind == COND_EQ ? leaf->kind == N_CMP && leaf->op == HXQ_EQ
+                                    : is_range(leaf);
+    f->n++;
+    if (!kind || !hxq__path_eq(q->path[leaf->path], f->path))
+        return 0;
+    f->found = leaf;
+    f->pos = f->n - 1;
+    return 1;
+}
+
+/* The first top-level condition of a kind (COND_*) on path p (NULL: none),
+ * and its place among them. */
+static const qnode *cond_on(const hxq_query *q, const hxq_path *p, int kind, uint32_t *pos)
+{
+    condat f;
+    f.path = p;
+    f.kind = kind;
+    f.n = 0;
+    f.found = NULL;
+    f.pos = UINT32_MAX;
+    each_cond(q, find_cond, &f);
+    if (pos)
+        *pos = f.pos;
+    return f.found;
+}
+
 typedef struct rangeat
 {
-    hxq_cursor *c;
-    uint32_t path;
+    const hxq_path *path;
+    uint8_t *lo, *hi; /* one path's keys, 16 bytes each */
     int empty, cls;
 } rangeat;
 
-/* A range on the path narrows c->r[0]. */
+/* A range on the path narrows [lo, hi]. */
 static int narrow(const hxq_query *q, const qnode *leaf, void *ctx)
 {
     rangeat *ra = (rangeat *)ctx;
-    irange *r = &ra->c->r[0];
     const uint8_t *o;
     size_t on;
     uint8_t key[HXQ_IKEY];
-    if (!is_range(leaf) || !hxq__path_eq(q->path[leaf->path], q->path[ra->path]))
+    if (!is_range(leaf) || !hxq__path_eq(q->path[leaf->path], ra->path))
         return 0;
     operand(q, leaf->a, &o, &on);
     hxq__ikey_item(o, key);
     if (ra->cls < 0) {
         ra->cls = key[0];
-        memset(r->lo + 1, 0x00, HXQ_IKEY - 1);
-        memset(r->hi + 1, 0xFF, HXQ_IKEY - 1);
-        r->lo[0] = r->hi[0] = (uint8_t)ra->cls;
+        memset(ra->lo + 1, 0x00, HXQ_IKEY - 1);
+        memset(ra->hi + 1, 0xFF, HXQ_IKEY - 1);
+        ra->lo[0] = ra->hi[0] = (uint8_t)ra->cls;
     } else if (ra->cls != key[0]) {
         ra->empty = 1; /* one value cannot be of two classes */
     }
-    if ((leaf->op == HXQ_GT || leaf->op == HXQ_GE) && key_cmp(key, r->lo) > 0)
-        memcpy(r->lo, key, HXQ_IKEY);
-    if ((leaf->op == HXQ_LT || leaf->op == HXQ_LE) && key_cmp(key, r->hi) < 0)
-        memcpy(r->hi, key, HXQ_IKEY);
+    if ((leaf->op == HXQ_GT || leaf->op == HXQ_GE) && memcmp(key, ra->lo, HXQ_IKEY) > 0)
+        memcpy(ra->lo, key, HXQ_IKEY);
+    if ((leaf->op == HXQ_LT || leaf->op == HXQ_LE) && memcmp(key, ra->hi, HXQ_IKEY) < 0)
+        memcpy(ra->hi, key, HXQ_IKEY);
     return 0;
 }
 
-/* One range of keys: every key, narrowed by each range on the path (they
- * are all and-ed). */
-static hxq_status path_range(hxq_cursor *c, uint32_t path)
+/* The keys of path p the ranges on it allow (they are all and-ed), into
+ * lo and hi (16 bytes each): every key when there is none. With
+ * skip_missing, not the missing values' (class 0). 0: no key at all. */
+static int path_keys(const hxq_query *q, const hxq_path *p, int skip_missing, uint8_t *lo,
+                     uint8_t *hi)
 {
     rangeat ra;
-    c->cr = 1;
-    c->r = (irange *)hxq__alloc(c->d->mem, sizeof *c->r);
-    if (!c->r)
-        return HXQ_E_NOMEM;
-    memset(c->r[0].lo, 0x00, HXQ_IKEY);
-    memset(c->r[0].hi, 0xFF, HXQ_IKEY);
-    ra.c = c;
-    ra.path = path;
+    memset(lo, 0x00, HXQ_IKEY);
+    memset(hi, 0xFF, HXQ_IKEY);
+    ra.path = p;
+    ra.lo = lo;
+    ra.hi = hi;
     ra.empty = 0;
     ra.cls = -1;
-    each_cond(c->q, narrow, &ra);
-    c->nr = ra.empty || key_cmp(c->r[0].lo, c->r[0].hi) > 0 ? 0 : 1;
+    each_cond(q, narrow, &ra);
+    if (skip_missing && lo[0] == 0) {
+        memset(lo, 0, HXQ_IKEY);
+        lo[0] = 1;
+    }
+    return !ra.empty && memcmp(lo, hi, HXQ_IKEY) <= 0;
+}
+
+/*
+ * A plan on one index: = or in on its first j paths (the first condition
+ * of those on each), giving `combos` combinations of values; ranges on
+ * path j (`range`); and whether its entries come in the order's first key
+ * (`order`, that key being its path mo: its first, or with one
+ * combination any of its first j + 1).
+ */
+#define MAX_COMBOS 256 /* combinations of in lists past the first path */
+
+typedef struct ixplan
+{
+    uint32_t ix, j, mo;
+    const qnode *eq[HXQ_IX_PATHS];
+    uint64_t combos;
+    int order, range;
+    uint32_t first; /* where its first condition is (UINT32_MAX: none) */
+} ixplan;
+
+static void ix_score(const hxq_query *q, const hxq__cindex *x, uint32_t nord, ixplan *p)
+{
+    uint32_t m, pos;
+    p->j = 0;
+    p->mo = x->np;
+    p->combos = 1;
+    p->order = p->range = 0;
+    p->first = UINT32_MAX;
+    for (m = 0; m < x->np; m++) {
+        const qnode *e = cond_on(q, x->path[m], COND_EQIN, &pos);
+        uint64_t n;
+        if (!e)
+            break;
+        n = e->kind == N_IN ? e->n : 1;
+        if (m > 0 && p->combos * n > MAX_COMBOS)
+            break; /* (combos <= 256 here, n < 2^32: no overflow) */
+        p->combos *= n;
+        p->eq[m] = e;
+        if (m == 0)
+            p->first = pos;
+        p->j++;
+    }
+    if (p->j < x->np && cond_on(q, x->path[p->j], COND_RANGE, &pos)) {
+        p->range = 1;
+        if (p->j == 0)
+            p->first = pos;
+    }
+    if (nord) {
+        for (m = 0; m < x->np; m++)
+            if (hxq__path_eq(q->path[q->ord[0].path], x->path[m]))
+                break;
+        if (m == 0 || (m < x->np && m <= p->j && p->combos == 1)) {
+            p->order = 1;
+            p->mo = m;
+        }
+    }
+}
+
+/* Is plan a better than b? The longest prefix of = and in, then the
+ * order, then ranges, then the first condition, then the first declared:
+ * for indexes of one path, = or in, then the order, then ranges, each on
+ * the first condition's index. */
+static int better(const ixplan *a, const ixplan *b)
+{
+    if (a->j != b->j)
+        return a->j > b->j;
+    if (a->order != b->order)
+        return a->order;
+    if (a->range != b->range)
+        return a->range;
+    if (a->first != b->first)
+        return a->first < b->first;
+    return a->ix < b->ix;
+}
+
+/* The ranges of plan p on index x: for each combination of the values of
+ * its = and in (in key order), its paths' keys, then the ranges' part of
+ * path j's, then every key of the paths after. */
+static hxq_status make_ranges(hxq_cursor *c, const hxq__cindex *x, const ixplan *p,
+                              int skip_missing)
+{
+    const hxq_query *q = c->q;
+    uint8_t rlo[HXQ_IKEY], rhi[HXQ_IKEY];
+    size_t w = (size_t)x->np * HXQ_IKEY, after = (size_t)(p->j + 1) * HXQ_IKEY;
+    uint64_t t;
+    uint32_t m;
+    int some = 1;
+    c->kw = w;
+    c->rw = HXQ_IKEY;
+    c->cr = p->combos ? (uint32_t)p->combos : 1;
+    c->r = (irange *)hxq__alloc_array(c->d->mem, c->cr, sizeof *c->r);
+    if (!c->r)
+        return HXQ_E_NOMEM;
+    if (p->j < x->np)
+        some = path_keys(q, x->path[p->j], skip_missing, rlo, rhi);
+    for (t = 0; t < p->combos; t++) {
+        irange *r = &c->r[t];
+        uint64_t rest = t;
+        for (m = p->j; m-- > 0;) { /* the last path's values change fastest */
+            uint32_t n = p->eq[m]->kind == N_IN ? p->eq[m]->n : 1;
+            const uint8_t *o;
+            size_t on;
+            operand(q, p->eq[m]->a + (uint32_t)(rest % n), &o, &on);
+            rest /= n;
+            hxq__ikey_item(o, r->lo + (size_t)m * HXQ_IKEY);
+        }
+        memcpy(r->hi, r->lo, (size_t)p->j * HXQ_IKEY);
+        if (p->j < x->np) {
+            memcpy(r->lo + (size_t)p->j * HXQ_IKEY, rlo, HXQ_IKEY);
+            memcpy(r->hi + (size_t)p->j * HXQ_IKEY, rhi, HXQ_IKEY);
+            memset(r->lo + after, 0x00, w - after);
+            memset(r->hi + after, 0xFF, w - after);
+        }
+    }
+    c->nr = some ? sort_keys(c, c->r, (uint32_t)p->combos) : 0;
     return HXQ_OK;
 }
 
-/* A condition other than a range on the path *ctx? */
-static int not_range_on(const hxq_query *q, const qnode *leaf, void *ctx)
+/* Read from index x of col: built now if it is not. */
+static hxq_status use_index(hxq_cursor *c, hxq__collection *col, uint32_t i)
 {
-    return !is_range(leaf) || !hxq__path_eq(q->path[leaf->path], q->path[*(uint32_t *)ctx]);
+    if (!col->ix[i].ix) {
+        hxq_status s = hxq__docs_ix_build(c->d, col);
+        if (s != HXQ_OK)
+            return s;
+    }
+    c->src = SRC_INDEX;
+    c->ix = col->ix[i].ix;
+    c->ixtext = col->ix[i].text;
+    return HXQ_OK;
 }
 
 typedef struct eqat
@@ -2423,17 +2602,37 @@ typedef struct eqat
     const hxq__collection *col;
 } eqat;
 
-/* An = or in on a path the plan may use an index of? */
+/* An = or in on the first path of an index the plan may use? */
 static int eqin_indexed(const hxq_query *q, const qnode *leaf, void *ctx)
 {
     const eqat *e = (const eqat *)ctx;
     uint32_t i;
-    if (!(leaf->kind == N_IN || (leaf->kind == N_CMP && leaf->op == HXQ_EQ)))
+    if (!is_eqin(leaf))
         return 0;
     for (i = 0; i < e->col->nix; i++)
-        if (usable(e->c, e->col, i) && hxq__path_eq(q->path[leaf->path], e->col->ix[i].path))
+        if (usable(e->c, e->col, i) && hxq__path_eq(q->path[leaf->path], e->col->ix[i].path[0]))
             return 1;
     return 0;
+}
+
+typedef struct onlyat
+{
+    const hxq__cindex *x;
+    uint32_t m; /* the aggregate's path is x's path m */
+} onlyat;
+
+/* A condition other than ranges on x's path m and = on its paths before? */
+static int other_cond(const hxq_query *q, const qnode *leaf, void *ctx)
+{
+    const onlyat *o = (const onlyat *)ctx;
+    uint32_t k;
+    if (is_range(leaf))
+        return !hxq__path_eq(q->path[leaf->path], o->x->path[o->m]);
+    if (leaf->kind == N_CMP && leaf->op == HXQ_EQ)
+        for (k = 0; k < o->m; k++)
+            if (hxq__path_eq(q->path[leaf->path], o->x->path[k]))
+                return 0;
+    return 1;
 }
 
 /* Every aggregate count(*)? */
@@ -2446,72 +2645,92 @@ static int counts_only(const hxq_query *q)
     return q->nagg > 0;
 }
 
-/* An aggregate query answered from an index (ENDS, ROWS), if one can be:
- * *done when planned. A snapshot's cursor never: its index is the
+/* An aggregate query answered from an index (ENDS, ROWS, DISTINCT), if one
+ * can be: *done when planned. A snapshot's cursor never: its index is the
  * database's, and the documents changed since come after it, out of the
  * index's order. */
 static hxq_status agg_plan(hxq_cursor *c, hxq__collection *col, int *done)
 {
     const hxq_query *q = c->q;
-    uint32_t path = NO_PATH, i;
-    int rows = 0;
+    uint32_t i, m = 0;
+    ixplan pl;
     eqat e;
     hxq_status s;
     *done = 0;
     if (c->ds)
         return HXQ_OK;
+    memset(&pl, 0, sizeof pl);
+    pl.combos = 1;
     e.c = c;
     e.col = col;
     if (q->ngrp == 0 && q->nagg == 1 &&
         (q->agg[0].kind == HXQ_AGG_MIN || q->agg[0].kind == HXQ_AGG_MAX ||
          q->agg[0].kind == HXQ_AGG_COUNT_DISTINCT)) {
-        path = q->agg[0].path;
-        if (each_cond(q, not_range_on, &path))
-            return HXQ_OK; /* another condition: some end may hold no match */
+        /* an index whose path m is the aggregate's, = on each path before
+         * it, and nothing else but ranges on it: one combination, read a
+         * run of equal keys at a time (the runs hold different values) */
+        const hxq_path *p = q->path[q->agg[0].path];
+        for (i = 0; i < col->nix; i++) {
+            const hxq__cindex *x = &col->ix[i];
+            onlyat o;
+            uint32_t k;
+            if (!usable(c, col, i))
+                continue;
+            for (m = 0; m < x->np && !hxq__path_eq(x->path[m], p); m++)
+                ;
+            if (m == x->np)
+                continue;
+            for (k = 0; k < m; k++)
+                if ((pl.eq[k] = cond_on(q, x->path[k], COND_EQ, NULL)) == NULL)
+                    break;
+            o.x = x;
+            o.m = m;
+            if (k == m && !each_cond(q, other_cond, &o))
+                break; /* (else some end may hold no match) */
+        }
+        if (i == col->nix)
+            return HXQ_OK;
+        pl.j = m;
+        s = make_ranges(c, &col->ix[i], &pl, 1);
+        if (s == HXQ_OK)
+            s = use_index(c, col, i);
+        if (s != HXQ_OK)
+            return s;
+        c->rw = (size_t)(m + 1) * HXQ_IKEY;
+        c->aplan = q->agg[0].kind == HXQ_AGG_COUNT_DISTINCT ? AP_DISTINCT : AP_ENDS;
+        c->rev = q->agg[0].kind == HXQ_AGG_MAX;
     } else if (q->ngrp && (q->nord == 0 || order_col(q, 0) == 0) &&
                !each_cond(q, eqin_indexed, &e)) {
-        path = q->grp[0].path;
-        rows = 1;
+        /* rows in the order of an index whose first path is the first
+         * group path: one run's groups at a time */
+        for (i = 0; i < col->nix; i++)
+            if (usable(c, col, i) && hxq__path_eq(q->path[q->grp[0].path], col->ix[i].path[0]))
+                break;
+        if (i == col->nix)
+            return HXQ_OK;
+        s = make_ranges(c, &col->ix[i], &pl, 0);
+        if (s == HXQ_OK)
+            s = use_index(c, col, i);
+        if (s != HXQ_OK)
+            return s;
+        c->aplan = AP_ROWS;
+        c->rev = q->nord && q->ord[0].desc;
     } else {
         return HXQ_OK;
     }
-    for (i = 0; i < col->nix; i++)
-        if (usable(c, col, i) && hxq__path_eq(q->path[path], col->ix[i].path))
-            break;
-    if (i == col->nix)
-        return HXQ_OK;
-    s = path_range(c, path);
-    if (s != HXQ_OK)
-        return s;
-    if (!rows && c->r[0].lo[0] == 0) { /* min, max, distinct: not where it is missing */
-        memset(c->r[0].lo, 0, HXQ_IKEY);
-        c->r[0].lo[0] = 1;
-    }
-    if (!col->ix[i].ix) {
-        s = hxq__docs_ix_build(c->d, col);
-        if (s != HXQ_OK)
-            return s;
-    }
-    c->src = SRC_INDEX;
-    c->ix = col->ix[i].ix;
-    c->ixtext = col->ix[i].text;
-    c->aplan = rows                                       ? AP_ROWS
-               : q->agg[0].kind == HXQ_AGG_COUNT_DISTINCT ? AP_DISTINCT
-                                                          : AP_ENDS;
-    c->rev = rows ? q->nord && q->ord[0].desc : q->agg[0].kind == HXQ_AGG_MAX;
     *done = 1;
     return HXQ_OK;
 }
 
-/* Index-path conditions among the top-level ands: choose a plan. col: the
+/* Index conditions among the top-level ands: choose a plan. col: the
  * collection whose indexes may be used (none: NULL). */
 static hxq_status plan(hxq_cursor *c, hxq__collection *col)
 {
     const hxq_query *q = c->q;
-    const qnode *pick = NULL;
-    uint32_t i, k, ix = 0, rpath = 0, nord;
-    int have_range = 0, by_order = 0;
-    const qnode *root;
+    uint32_t i, nord;
+    ixplan best, t;
+    int have = 0;
+    hxq_status s;
 
     c->src = SRC_SCAN;
     c->mode = is_agg(q) ? M_AGG : q && q->nord ? M_SORTED : M_STREAM;
@@ -2525,95 +2744,30 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
         return HXQ_OK;
     if (is_agg(q)) {
         int done;
-        hxq_status s = agg_plan(c, col, &done);
+        s = agg_plan(c, col, &done);
         if (s != HXQ_OK || done)
             return s;
     }
     nord = is_agg(q) ? 0 : q->nord; /* (an aggregate query orders its rows) */
-
-    /* 1: = or in on an indexed path; 2: order by an indexed path;
-     * 3: a range on an indexed path */
-    root = q->root >= 0 ? &q->node[q->root] : NULL;
-    for (k = 0; k < 2 && root; k++) {
-        const qnode *nd = root;
-        int single = root->kind != N_AND;
-        for (;;) {
-            uint32_t j, cnt = single ? 1 : nd->n;
-            for (j = 0; j < cnt; j++) {
-                const qnode *leaf = single ? nd : &q->node[q->kid[nd->a + j]];
-                int eqin = leaf->kind == N_IN || (leaf->kind == N_CMP && leaf->op == HXQ_EQ);
-                int range = leaf->kind == N_CMP && leaf->op != HXQ_EQ && leaf->op != HXQ_NE;
-                if (!(k == 0 ? eqin : range))
-                    continue;
-                for (i = 0; i < col->nix; i++)
-                    if (usable(c, col, i) && hxq__path_eq(q->path[leaf->path], col->ix[i].path))
-                        break;
-                if (i < col->nix && !pick) {
-                    pick = leaf;
-                    ix = i;
-                }
-            }
-            if (single || nd->prev < 0)
-                break;
-            nd = &q->node[nd->prev];
-        }
-        if (pick)
-            break;
-        if (k == 0 && nord) { /* before ranges: an order the index gives */
-            for (i = 0; i < col->nix; i++)
-                if (usable(c, col, i) && hxq__path_eq(q->path[q->ord[0].path], col->ix[i].path))
-                    break;
-            if (i < col->nix) {
-                ix = i;
-                by_order = 1;
-                break;
-            }
+    for (i = 0; i < col->nix; i++) {
+        if (!usable(c, col, i))
+            continue;
+        ix_score(q, &col->ix[i], nord, &t);
+        t.ix = i;
+        if (!(t.j || t.order || t.range))
+            continue; /* nothing this index helps with */
+        if (!have || better(&t, &best)) {
+            best = t;
+            have = 1;
         }
     }
-    if (!pick && !by_order && nord) {
-        for (i = 0; i < col->nix; i++)
-            if (usable(c, col, i) && hxq__path_eq(q->path[q->ord[0].path], col->ix[i].path))
-                break;
-        if (i < col->nix) {
-            ix = i;
-            by_order = 1;
-        }
-    }
-    if (!pick && !by_order)
-        return HXQ_OK; /* nothing an index helps with */
-    if (pick && pick->kind == N_CMP && pick->op != HXQ_EQ)
-        have_range = 1;
-    rpath = pick ? pick->path : q->ord[0].path;
-
-    /* the ranges */
-    if (pick && !have_range) {
-        uint32_t nv = pick->kind == N_IN ? pick->n : 1;
-        c->cr = nv ? nv : 1;
-        c->r = (irange *)hxq__alloc(c->d->mem, (size_t)c->cr * sizeof *c->r);
-        if (!c->r)
-            return HXQ_E_NOMEM;
-        for (i = 0; i < nv; i++) {
-            const uint8_t *o;
-            size_t on;
-            operand(q, pick->a + i, &o, &on);
-            hxq__ikey_item(o, c->r[i].lo);
-            memcpy(c->r[i].hi, c->r[i].lo, HXQ_IKEY);
-        }
-        c->nr = sort_keys(c->r, nv);
-    } else {
-        hxq_status s = path_range(c, rpath);
-        if (s != HXQ_OK)
-            return s;
-    }
-
-    if (!col->ix[ix].ix) {
-        hxq_status s = hxq__docs_ix_build(c->d, col);
-        if (s != HXQ_OK)
-            return s;
-    }
-    c->src = SRC_INDEX;
-    c->ix = col->ix[ix].ix;
-    c->ixtext = col->ix[ix].text;
+    if (!have)
+        return HXQ_OK;
+    s = make_ranges(c, &col->ix[best.ix], &best, 0);
+    if (s == HXQ_OK)
+        s = use_index(c, col, best.ix);
+    if (s != HXQ_OK)
+        return s;
     if (c->mode == M_AGG)
         return HXQ_OK; /* (every candidate is taken at its open) */
     if (c->ds) {
@@ -2622,9 +2776,10 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
         c->mode = M_SORTED;
         return HXQ_OK;
     }
-    if (nord && hxq__path_eq(q->path[q->ord[0].path], col->ix[ix].path)) {
+    if (best.order) {
         c->mode = M_GROUPED;
         c->rev = q->ord[0].desc;
+        c->rw = (size_t)(best.mo + 1) * HXQ_IKEY;
     }
     return HXQ_OK;
 }

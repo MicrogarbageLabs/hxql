@@ -853,6 +853,14 @@ HXTEST(random_against_model, .timeout_ms = 120000)
 
 /* ---- allocation failure ------------------------------------------------------------------- */
 
+/* Is the index of "odd" built? A compaction that cannot map it (memory)
+ * does not keep it: the one failure that reports no HXQ_E_NOMEM. */
+static int odd_built(hxq_docs *d)
+{
+    uint32_t flags = 0;
+    return hxq_index_state(d, "odd", 0, &flags, NULL) == HXQ_OK && (flags & HXQ_INDEX_BUILT);
+}
+
 static int script(long fail, int once, uint32_t flags)
 {
     counting c;
@@ -869,7 +877,9 @@ static int script(long fail, int once, uint32_t flags)
 
     c.fail_once = once;
     hxq_options_init(&o);
-    o.flags = HXQ_OPEN_RAM | flags; /* HXQ_OPEN_ORDERED: collections walked by prefix */
+    /* HXQ_OPEN_ORDERED: collections walked by prefix; 9.0 for an index of
+     * two paths (milestone 53) */
+    o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES | flags;
     o.alloc = &a;
     s = hxq_open(NULL, &o, &db);
     if (s != HXQ_OK) {
@@ -897,6 +907,29 @@ static int script(long fail, int once, uint32_t flags)
                                   json, strlen(json), NULL));
         }
         STEP(hxq_doc_insert_json(d, "made", "{\"x\":[1,2,3]}", 13, &id, NULL));
+        /* an index of two paths: declared, built, queried in its order,
+         * kept up to date, and through the compactions below */
+        STEP(hxq_index_create(d, "odd", "i, name"));
+        STEP(hxq_index_create(d, "odd", "name, i"));
+        STEP(hxq_index_build(d, "odd"));
+        {
+            hxq_query *q = NULL;
+            static const char text[] = "i > 3 and i < 30 order by i desc, name limit 5";
+            STEP(hxq_query_parse(d, text, sizeof text - 1, &q, NULL, NULL));
+            if (s == HXQ_OK) {
+                STEP(hxq_query_open(d, "odd", q, &cur));
+                if (s == HXQ_OK) {
+                    while ((s = hxq_cursor_next(cur, NULL, NULL, NULL, NULL)) == HXQ_OK)
+                        ;
+                    if (s == HXQ_E_NOMEM)
+                        nomems++;
+                    hxq_cursor_close(cur);
+                }
+            }
+            hxq_query_free(q);
+        }
+        STEP(hxq_doc_put_json(d, "odd", "doc-7", 5, "{\"i\":7,\"name\":\"seven\"}", 22, NULL));
+        STEP(hxq_index_drop(d, "odd", "name,i"));
         STEP(hxq_doc_get_json(d, "even", "doc-4", 5, &j, NULL));
         hxq_doc_free(d, j);
         STEP(hxq_doc_get(d, "odd", "doc-5", 5, &doc, NULL));
@@ -911,13 +944,22 @@ static int script(long fail, int once, uint32_t flags)
         }
         STEP(hxq_doc_delete(d, "odd", "doc-3", 5));
         STEP(hxq_coll_drop(d, "even"));
-        STEP(hxq_docs_compact(d));
+        {
+            int built = odd_built(d);
+            STEP(hxq_docs_compact(d));
+            if (s == HXQ_OK && built && !odd_built(d))
+                nomems++; /* not mapped: not kept */
+        }
         { /* and in steps, with a document written between them */
-            int done = 0, tries = 0;
+            int done = 0, tries = 0, built = odd_built(d);
             STEP(hxq_docs_compact_begin(d));
             while (s == HXQ_OK && !done) {
                 STEP(hxq_doc_put_json(d, "odd", "between", 7, "{\"b\":1}", 7, NULL));
+                if (s == HXQ_OK)
+                    built = odd_built(d);
                 STEP(hxq_docs_compact_step(d, 64, &done));
+                if (s == HXQ_OK && done && built && !odd_built(d))
+                    nomems++; /* not mapped: not kept */
                 if (s == HXQ_E_NOMEM && ++tries < 3)
                     s = HXQ_OK; /* the next step goes on */
             }

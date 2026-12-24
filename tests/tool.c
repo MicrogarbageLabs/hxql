@@ -1650,6 +1650,45 @@ HXTEST(expiring_documents)
     HXCHECK_EQ_INT(run(NULL, DB("de3.db"), "check", NULL), 0);
 }
 
+/* --compound (format 9.0, milestone 53): indexes of several paths; an
+ * older database refuses them until a compaction with the flag. */
+HXTEST(compound_indexes)
+{
+    fresh("ci.db");
+    HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);
+    HXCHECK(strstr(out_buf, "--compound") != NULL);
+    HXREQUIRE_EQ_INT(run("{\"id\": 1, \"doc\": {\"a\": 1, \"b\": \"y\"}}\n"
+                         "{\"id\": 2, \"doc\": {\"a\": 2, \"b\": \"x\"}}\n"
+                         "{\"id\": 3, \"doc\": {\"a\": 1, \"b\": \"x\"}}\n",
+                         DB("ci.db"), "import", "p", NULL),
+                     0);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-create", "p", "a, b", NULL), 1);
+    HXCHECK(strstr(err_buf, "compact it with --compound first") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--compound", DB("ci.db"), "info", NULL), 0);
+    HXCHECK(strncmp(out_buf, "format 4\n", 9) == 0); /* until a compaction */
+    HXREQUIRE_EQ_INT(run(NULL, "--compound", DB("ci.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "info", NULL), 0);
+    HXCHECK(strncmp(out_buf, "format 9\n", 9) == 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-create", "p", "a,b", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-create", "p", "a, b, c, d, e", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 3\n  index a, b\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "find", "p", "a = 1 order by b", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 3, \"doc\": {\"a\":1,\"b\":\"x\"}}\n"
+                            "{\"id\": 1, \"doc\": {\"a\":1,\"b\":\"y\"}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "find", "p", "a = 1 select max(b)", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"max(b)\":\"y\"}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-drop", "p", "a,  b", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 3\n");
+    /* a new database made with the flag is 9.0 at once */
+    fresh("ci2.db");
+    HXREQUIRE_EQ_INT(run(NULL, "--compound", DB("ci2.db"), "index-create", "p", "a, b", NULL),
+                     0);
+    HXCHECK_EQ_INT(run(NULL, DB("ci2.db"), "info", NULL), 0);
+    HXCHECK(strncmp(out_buf, "format 9\n", 9) == 0);
+}
+
 /* --save-indexes (format 7.0): checkpoints keep the built indexes, which
  * the tool's own checkpoint builds first; info and collections say which
  * were loaded from the checkpoint, check compares each with a build from

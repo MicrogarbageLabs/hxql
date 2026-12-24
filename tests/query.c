@@ -1008,20 +1008,83 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
  * it goes, so the indexes are kept up to date; the indexed handle is
  * reopened and compacted now and then, so they are built again.
  */
+/* A condition an index can use, and-ed to the filter model's node *m and
+ * to f (*m < 0: none, the condition alone): on paths[p], = (or a range, op
+ * 2..5), or (in) in a list of one to three values. */
+static hxq_qn and_cond(hxq_query *q, hxq_qn f, int *m, int p, int in, int op)
+{
+    mnode *x = &mn[nmn];
+    hxq_qn c;
+    memset(x, 0, sizeof *x);
+    memset(param_of[nmn], 0, sizeof param_of[nmn]);
+    x->path = p;
+    if (in) {
+        hxq_value v[3];
+        int k;
+        x->kind = M_IN;
+        x->nv = 1 + (int)(rnd() % 3);
+        for (k = 0; k < x->nv; k++) {
+            x->v[k] = (int)(rnd() % NOPERAND);
+            v[k] = pv_value(x->v[k]);
+        }
+        c = hxq_q_in(q, paths[p], v, (uint32_t)x->nv);
+    } else {
+        x->kind = M_CMP;
+        x->op = op;
+        x->v[0] = (int)(rnd() % NOPERAND);
+        c = hxq_q_cmp(q, paths[p], (hxq_op)op, pv_value(x->v[0]));
+    }
+    if (*m < 0) {
+        *m = nmn++;
+        return c;
+    }
+    mn[nmn + 1].kind = M_AND;
+    mn[nmn + 1].nk = 2;
+    mn[nmn + 1].kid[0] = *m;
+    mn[nmn + 1].kid[1] = nmn;
+    memset(param_of[nmn + 1], 0, sizeof param_of[nmn + 1]);
+    *m = nmn + 1;
+    nmn += 2;
+    return hxq_q_and(q, f, c);
+}
+
+/* Compound rounds (milestone 53): each declares one of these sets of
+ * indexes, several paths each, some sharing a first path. */
+static const char *const compound_sets[3][4] = {
+    { "a, b", "b, n.x, c", "n.x", NULL },
+    { "n.x, a", "c, b", "a", "a, c, b, n.x" },
+    { "b, a", "b", "c, n.x", NULL },
+};
+
+static void declare(hxq_docs *d, int compound)
+{
+    int i;
+    if (compound < 0) {
+        for (i = 0; i < 3; i++)
+            HXREQUIRE_EQ_INT(hxq_index_create(d, "r", paths[i]), HXQ_OK);
+        return;
+    }
+    for (i = 0; i < 4 && compound_sets[compound][i]; i++)
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "r", compound_sets[compound][i]), HXQ_OK);
+}
+
 HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
 {
     static char text[16384], want[8200], got[8200], plain[8200];
-    int round, t, i, used = 0, grouped = 0, queries = 0, writes = 0;
-    for (round = 0; round < 6; round++) {
+    int round, t, i, used = 0, grouped = 0, queries = 0, writes = 0, wide = 0, wide_grouped = 0;
+    for (round = 0; round < 9; round++) {
         /* rounds 3 and 5: both with the ordered index (the indexed one
-         * builds its indexes from the collection's keys alone); 4 and 5:
-         * documents expire (the indexes hold them, the queries do not) */
+         * builds its indexes from the collection's keys alone); 4, 5 and
+         * 8: documents expire (the indexes hold them, the queries do not);
+         * 6 to 8: compound indexes, and more conditions on their paths */
         hxq_db *db1, *db2;
         hxq_docs *d[2];
-        expiring = round >= 4;
+        int compound = round >= 6 ? round - 6 : -1;
+        expiring = round == 4 || round == 5 || round == 8;
         qm_now = 200;
         db1 = open_ram_flags(round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0);
-        db2 = open_ram_flags(round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0);
+        db2 = open_ram_flags((round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0) |
+                             (compound >= 0 ? HXQ_OPEN_COMPOUND_INDEXES : 0));
         d[0] = docs_of(db1);
         d[1] = docs_of(db2);
         if (round == 3 || round == 5) {
@@ -1029,13 +1092,11 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
             neighbours(d[1]);
         }
         rng = 0x51ED270Bu ^ (uint32_t)round * 104729u;
-        if (round != 1) /* declared before the documents, or after */
-            for (i = 0; i < 3; i++)
-                HXREQUIRE_EQ_INT(hxq_index_create(d[1], "r", paths[i]), HXQ_OK);
+        if (round != 1 && round != 7) /* declared before the documents, or after */
+            declare(d[1], compound);
         make_docs_in(d, 2);
-        if (round == 1)
-            for (i = 0; i < 3; i++)
-                HXREQUIRE_EQ_INT(hxq_index_create(d[1], "r", paths[i]), HXQ_OK);
+        if (round == 1 || round == 7)
+            declare(d[1], compound);
         for (t = 0; t < 600; t++) {
             hxq_query *q1, *q2 = NULL;
             hxq_qn f;
@@ -1080,25 +1141,21 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
             f = gen_filter(q1, 3, &m);
             HXREQUIRE(f >= 0);
             HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
-            /* more conditions an index can use */
-            if (rnd() % 2) {
-                int p = (int)(rnd() % 3), v = (int)(rnd() % NOPERAND), op = (int)(rnd() % 6);
-                mnode *x = &mn[nmn];
-                memset(x, 0, sizeof *x);
-                memset(param_of[nmn], 0, sizeof param_of[nmn]);
-                x->kind = M_CMP;
-                x->path = p;
-                x->op = op == HXQ_NE ? HXQ_EQ : op;
-                x->v[0] = v;
-                mn[nmn + 1].kind = M_AND;
-                mn[nmn + 1].nk = 2;
-                mn[nmn + 1].kid[0] = m;
-                mn[nmn + 1].kid[1] = nmn;
-                memset(param_of[nmn + 1], 0, sizeof param_of[nmn + 1]);
-                f = hxq_q_and(q1, f, hxq_q_cmp(q1, paths[p], (hxq_op)x->op, pv_value(v)));
+            /* more conditions an index can use: on compound indexes, = and
+             * in on up to three of their paths, and ranges */
+            if (compound < 0 && rnd() % 2) {
+                int p = (int)(rnd() % 3), op;
+                op = (int)(rnd() % 6);
+                f = and_cond(q1, f, &m, p, 0, op == HXQ_NE ? HXQ_EQ : op);
                 HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
-                m = nmn + 1;
-                nmn += 2;
+            }
+            if (compound >= 0) {
+                int extra = 1 + (int)(rnd() % 3), e;
+                for (e = 0; e < extra; e++) {
+                    int p = (int)(rnd() % NPATH), r = (int)(rnd() % 6);
+                    f = and_cond(q1, f, &m, p, r == 0, r < 4 ? HXQ_EQ : 2 + (int)(rnd() % 4));
+                }
+                HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
             }
             for (i = 1; i <= nbind; i++)
                 HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
@@ -1133,6 +1190,8 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
             ixp = hxq__cursor_plan(cur, &mode, NULL);
             used += ixp != NULL;
             grouped += mode == 2;
+            wide += ixp && strchr(ixp, ',') != NULL;
+            wide_grouped += ixp && strchr(ixp, ',') != NULL && mode == 2;
             hxq_cursor_close(cur);
 
             snprintf(plain, sizeof plain, "%s", run(d[0], "r", q1, nord_here == 0));
@@ -1196,8 +1255,11 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
     expiring = 0;
     hxtests_note("%d queries (%d through an index, %d of them in its order), %d writes",
                  queries, used, grouped, writes);
+    hxtests_note("%d through an index of several paths, %d of them in its order", wide,
+                 wide_grouped);
     HXCHECK(used > queries / 4);
     HXCHECK(grouped > queries / 20);
+    HXCHECK(wide > 600 && wide_grouped > 60);
 }
 
 /* ---- projections (milestone 51) -------------------------------------------------------------- */
@@ -1570,19 +1632,22 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
 {
     static char text[16384];
     int round, t, i, queries = 0, rows = 0, multi = 0, on_index = 0;
-    int plans[8] = { 0 }, havings = 0, named = 0, distinct = 0;
-    for (round = 0; round < 6; round++) {
+    int plans[8] = { 0 }, havings = 0, named = 0, distinct = 0, wide[8] = { 0 };
+    for (round = 0; round < 9; round++) {
+        /* 6 to 8: compound indexes, and = before the path of min, max or
+         * count(distinct p) */
         hxq_db *db1, *db2;
         hxq_docs *d[2];
-        expiring = round >= 4;
+        int compound = round >= 6 ? round - 6 : -1;
+        expiring = round == 4 || round == 5 || round == 8;
         qm_now = 200;
         db1 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0);
-        db2 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0);
+        db2 = open_ram_flags((round == 3 ? HXQ_OPEN_ORDERED : 0) |
+                             (compound >= 0 ? HXQ_OPEN_COMPOUND_INDEXES : 0));
         d[0] = docs_of(db1);
         d[1] = docs_of(db2);
         rng = 0xA66A66u ^ (uint32_t)round * 7877u;
-        for (i = 0; i < 3; i++)
-            HXREQUIRE_EQ_INT(hxq_index_create(d[1], "r", paths[i]), HXQ_OK);
+        declare(d[1], compound);
         make_docs_in(d, 2);
         for (t = 0; t < 300; t++) {
             hxq_query *q1, *q2 = NULL;
@@ -1614,12 +1679,22 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
             q1 = nq(d[0]);
             nmn = 0;
             nbind = 0;
-            ag_shape = rnd() % 5 == 0 ? 1 + (int)(rnd() % 3) : 0;
-            ag_shape_path = (int)(rnd() % 3); /* (an indexed one) */
-            if ((ag_shape == 1 || ag_shape == 3) && rnd() % 2) {
-                f = gen_ranges(q1, ag_shape_path, &m);
-                HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
-                render(m, text, sizeof text, &at);
+            ag_shape = rnd() % (compound >= 0 ? 2 : 5) == 0 ? 1 + (int)(rnd() % 3) : 0;
+            ag_shape_path = (int)(rnd() % (compound >= 0 ? NPATH : 3)); /* (an indexed one) */
+            if ((ag_shape == 1 || ag_shape == 3) && (compound >= 0 || rnd() % 2)) {
+                f = -1;
+                if (compound < 0 || rnd() % 3)
+                    f = gen_ranges(q1, ag_shape_path, &m);
+                if (compound >= 0 && rnd() % 3) { /* = on another path, or two */
+                    int e, extra = 1 + (int)(rnd() % 2);
+                    for (e = 0; e < extra; e++)
+                        f = and_cond(q1, f, &m, (ag_shape_path + 1 + (int)(rnd() % 3)) % NPATH,
+                                     0, HXQ_EQ);
+                }
+                if (f >= 0) {
+                    HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+                    render(m, text, sizeof text, &at);
+                }
             } else if (!ag_shape && rnd() % 4) {
                 f = gen_filter(q1, 3, &m);
                 HXREQUIRE(f >= 0);
@@ -1667,9 +1742,11 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
             HXREQUIRE_EQ_INT(hxq_query_open(d[1], "r", q2, &cur), HXQ_OK);
             {
                 int mode = -1;
-                on_index += hxq__cursor_plan(cur, &mode, NULL) != NULL;
+                const char *ixp = hxq__cursor_plan(cur, &mode, NULL);
+                on_index += ixp != NULL;
                 HXREQUIRE(mode >= 3 && mode <= 7);
                 plans[mode]++;
+                wide[mode] += ixp && strchr(ixp, ',') != NULL;
             }
             hxq_cursor_close(cur);
             queries++;
@@ -1694,10 +1771,13 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
     hxtests_note("plans: %d read everything, %d an index's end, %d rows in an index's order, "
                  "%d the collection's count, %d distinct values a run at a time", plans[3],
                  plans[4], plans[5], plans[6], plans[7]);
+    hxtests_note("on indexes of several paths: %d read everything, %d an end, %d rows in "
+                 "order, %d distinct values a run at a time", wide[3], wide[4], wide[5], wide[7]);
     hxtests_note("%d count(distinct p)", distinct);
     hxtests_note("%d with having, %d group paths named by an item", havings, named);
-    HXCHECK(queries == 1800 && multi > 450 && on_index > 100 && havings > 300 && named > 300);
+    HXCHECK(queries == 2700 && multi > 450 && on_index > 100 && havings > 300 && named > 300);
     HXCHECK(plans[4] > 50 && plans[5] > 200 && plans[6] > 30 && plans[7] > 50);
+    HXCHECK(wide[4] > 30 && wide[5] > 30 && wide[7] > 30);
     HXCHECK(distinct > 400);
 }
 

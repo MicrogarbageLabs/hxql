@@ -63,6 +63,11 @@ typedef enum hxq_status
 #define HXQ_OPEN_ORDERED  0x80u /* build the ordered index (for range and
                                    prefix iteration) at open, not when
                                    first wanted */
+#define HXQ_OPEN_COMPOUND_INDEXES 0x200u /* the documents' indexes may have
+                                     several paths (format 9.0: a new
+                                     database is created so, and a
+                                     compaction converts one; 9.0 is 8.0
+                                     and more) */
 
 /* Limits. The defaults apply when an option is 0; the caps are hard. */
 #define HXQ_DEFAULT_MAX_KEY   (1u << 10) /* 1 KiB */
@@ -323,7 +328,7 @@ typedef struct hxq_stats
                                  (it adds a 36-byte sync marker) */
     uint64_t recovered_bytes; /* unsynced tail dropped (or, read-only,
                                  skipped) when this handle opened */
-    uint32_t format_major;    /* the file's format: 1 to 4 */
+    uint32_t format_major;    /* the file's format: 1 to 9 */
     uint64_t checkpoint_at;   /* the newest checkpoint's offset, 0: none */
     uint64_t ordered_bytes;   /* the ordered index's memory, 0: not built */
     uint64_t epoch;           /* the log's epoch: one more at each compaction

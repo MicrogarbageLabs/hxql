@@ -8,7 +8,7 @@
  * backup FILE; and,
  * built with documents (HXQ_ENABLE_DOCS), collections, find COLL [QUERY],
  * doc-get COLL ID, doc-put COLL ID JSON, doc-insert COLL JSON,
- * doc-delete COLL ID, index-create COLL PATH, index-drop COLL PATH,
+ * doc-delete COLL ID, index-create COLL PATHS, index-drop COLL PATHS,
  * export COLL, import COLL.
  *
  * Keys and values are given as text, or as x: and hex digits; document
@@ -50,7 +50,8 @@
     "  doc-put COLL ID JSON  store a document\n"                                      \
     "  doc-insert COLL JSON  store a document under the next number id\n"            \
     "  doc-delete COLL ID    delete a document\n"                                     \
-    "  index-create COLL PATH | index-drop COLL PATH\n"                               \
+    "  index-create COLL PATHS | index-drop COLL PATHS\n"                             \
+    "                        PATHS: a path, or several (\"a, b\": --compound)\n"     \
     "  export COLL           a collection's documents as JSON lines\n"                \
     "  import COLL           JSON lines from standard input, in one transaction\n"    \
     "ids: text, x:HEX, or #N for a number id\n"
@@ -61,7 +62,7 @@
 #define USAGE                                                                          \
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
     "            [--clock] [--now T] [--expires T | --ttl N] [--ns NAME]\n"            \
-    "            [--save-indexes]\n"                                                    \
+    "            [--save-indexes] [--compound]\n"                                       \
     "            DATABASE COMMAND [ARGS]\n"                                               \
     "commands:\n"                                                                      \
     "  info                  format, keys, sizes, checkpoint (and indexes it saved)\n" \
@@ -96,7 +97,9 @@
     "  expiry, and load and import keep it\n"                                          \
     "--ns NAME: get, put, delete, keys, range, dump and load work in namespace NAME\n" \
     "--save-indexes: checkpoints keep the documents' built indexes (format 7.0: a\n"  \
-    "  new database is created so, and compact converts one; a 7.0 one has it anyway)\n"
+    "  new database is created so, and compact converts one; a 7.0 one has it anyway)\n" \
+    "--compound: indexes may have several paths (format 9.0: a new database is\n"     \
+    "  created so, and compact converts one; a 9.0 one has it anyway)\n"
 
 typedef struct image
 {
@@ -117,6 +120,7 @@ typedef struct cli
     uint64_t exp_arg;
     const char *ns;        /* --ns NAME */
     int save_ix;           /* --save-indexes */
+    int compound;          /* --compound */
     hxq_ns *nsh;           /* its handle */
     hxq_db *db;
     image img;      /* --flash: the image (img.block 0: none) */
@@ -683,6 +687,8 @@ static int open_db(cli *c, uint32_t flags)
     o.compress_min = c->compress_min;
     if (c->save_ix && !(o.flags & (HXQ_OPEN_READONLY | HXQ_OPEN_SHARED)))
         o.flags |= HXQ_OPEN_SAVE_INDEXES;
+    if (c->compound && !(o.flags & (HXQ_OPEN_READONLY | HXQ_OPEN_SHARED)))
+        o.flags |= HXQ_OPEN_COMPOUND_INDEXES;
     if (!c->img.block)
         s = hxq_open(c->path, &o, &c->db);
     else {
@@ -2211,10 +2217,13 @@ static int run_command(cli *c, char **args, int nargs)
         return cmd_doc_insert(c, args[0], args[1]);
     if (is(c, "doc-delete"))
         return cmd_doc_delete(c, args[0], args[1]);
-    if (is(c, "index-create"))
-        return (s = hxq_index_create(c->docs, args[0], args[1])) == HXQ_OK
-                   ? 0
-                   : fail(c, "index-create", s);
+    if (is(c, "index-create")) {
+        s = hxq_index_create(c->docs, args[0], args[1]);
+        if (s == HXQ_E_FORMAT)
+            fprintf(c->err, "hxql: index-create: an index of several paths needs a 9.0 "
+                            "database: compact it with --compound first\n");
+        return s == HXQ_OK ? 0 : fail(c, "index-create", s);
+    }
     if (is(c, "index-drop"))
         return (s = hxq_index_drop(c->docs, args[0], args[1])) == HXQ_OK
                    ? 0
@@ -2255,6 +2264,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
             c.clock = 1;
         else if (strcmp(argv[i], "--save-indexes") == 0)
             c.save_ix = 1;
+        else if (strcmp(argv[i], "--compound") == 0)
+            c.compound = 1;
         else if (strcmp(argv[i], "--ns") == 0) {
             if (i + 1 >= argc || !argv[i + 1][0])
                 return usage(&c, "--ns takes a namespace's name");
