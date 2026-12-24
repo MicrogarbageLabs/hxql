@@ -379,6 +379,17 @@ otherwise ranges on an indexed path.
 
 `!=`, `exists`, `not` and conditions under an `or` do not use an index.
 
+A **unique** index (`hxq_index_create_unique`, format 9.0) is planned as
+any other; it also refuses a write that would give two documents of its
+collection one value at its paths (one combination, for several), by
+the equality of `=` here: `1` and `1.0` are one value, so are `[1]` and
+`[1.0]`, and `null` is a value. A document missing any of its paths is
+not checked. A write reads the documents whose index key is its new
+value's, to compare their values: one for most values, more when values
+share a key (text or bytes longer than 14 bytes that share their first
+14, integers past 2^53 that round to one double, and every array or map
+of a class).
+
 An aggregate query chooses the same way (its `order by` orders the
 rows, not the documents), except that, before that, an index can answer
 it more directly:

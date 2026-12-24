@@ -40,6 +40,8 @@ typedef enum hxq_status
                         writer while readers have it) */
     HXQ_E_SYNTAX,    /* a query that does not parse (hxq_query_parse) */
     HXQ_E_STALE,     /* a change feed's position from before a compaction */
+    HXQ_E_EXISTS,    /* a write would give two documents one value of a
+                        unique index (hxq_index_create_unique) */
     HXQ_STATUS_COUNT_
 } hxq_status;
 

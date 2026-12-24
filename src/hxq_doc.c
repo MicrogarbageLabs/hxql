@@ -730,6 +730,7 @@ static void docs_free(hxq_docs *d)
     hxq__buf_free(&d->buf);
     hxq__buf_free(&d->json);
     hxq__buf_free(&d->old);
+    hxq__buf_free(&d->other);
     hxq__buf_free(&d->sect);
     hxq__free(d->mem, d, sizeof *d);
 }
@@ -878,6 +879,7 @@ hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out)
     hxq__buf_init(&d->buf, mem);
     hxq__buf_init(&d->json, mem);
     hxq__buf_init(&d->old, mem);
+    hxq__buf_init(&d->other, mem);
     hxq__buf_init(&d->sect, mem);
     d->key = (uint8_t *)hxq__alloc(mem, d->max_key);
     d->ikeys = (uint8_t *)hxq__alloc(mem, IKEYS_BYTES);
@@ -1211,7 +1213,8 @@ static hxq_status index_decl(hxq_docs *d, const char *paths, hxq__cindex *x)
     return hxq__ix_decl(d->mem, paths, strlen(paths), x, NULL);
 }
 
-hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
+static hxq_status index_create(hxq_docs *docs, const char *coll, const char *paths,
+                               int unique)
 {
     uint32_t nlen, idx, klen, i;
     int made;
@@ -1228,13 +1231,14 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
         s = index_decl(docs, paths, &t);
     if (s != HXQ_OK)
         return s;
+    t.unique = unique;
     if (docs->cursors) {
         hxq__ix_decl_free(docs->mem, &t);
         return HXQ_E_BUSY;
     }
     if (hxq__ix_wide(&t) && hxq__db_major(docs->db) < HXQ_FORMAT_INDEXES) {
         hxq__ix_decl_free(docs->mem, &t);
-        return HXQ_E_FORMAT; /* several paths: a 9.0 database */
+        return HXQ_E_FORMAT; /* several paths, or unique: a 9.0 database */
     }
     s = coll_make(docs, coll, nlen, &idx, &made);
     if (s != HXQ_OK) {
@@ -1246,11 +1250,19 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
     for (i = 0; i < c->nix; i++)
         if (hxq__ix_same(&c->ix[i], &t)) {
             hxq__ix_decl_free(docs->mem, &t);
-            return HXQ_OK; /* already there */
+            /* already there; the other uniqueness is another index */
+            return c->ix[i].unique == unique ? HXQ_OK : HXQ_E_INVALID;
         }
     if (c->nix == HXQ_MAX_INDEXES) {
         s = HXQ_E_TOO_LARGE;
         goto undo;
+    }
+    if (unique) { /* built now, refused if two documents share a value */
+        s = hxq__docs_ix_build_one(docs, c, &t);
+        if (s == HXQ_OK)
+            s = hxq__docs_ix_dups(docs, &t);
+        if (s != HXQ_OK)
+            goto undo;
     }
     if (!c->ix) {
         c->ix = (hxq__cindex *)hxq__alloc(docs->mem, (size_t)HXQ_MAX_INDEXES * sizeof *c->ix);
@@ -1267,15 +1279,26 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
         s = hxq__put_raw(docs->db, docs->key, klen, docs->buf.p, (uint32_t)docs->buf.n);
     if (s != HXQ_OK)
         goto undo;
-    c->ix[c->nix++] = t; /* built when a query first wants it */
+    c->ix[c->nix++] = t; /* (else built when a query first wants it) */
     c->has_meta = 1;
     return HXQ_OK;
 
 undo:
+    hxq__docs_ix_unbuild_one(docs, &t);
     hxq__ix_decl_free(docs->mem, &t);
     if (made)
         coll_remove(docs, idx);
     return s;
+}
+
+hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
+{
+    return index_create(docs, coll, paths, 0);
+}
+
+hxq_status hxq_index_create_unique(hxq_docs *docs, const char *coll, const char *paths)
+{
+    return index_create(docs, coll, paths, 1);
 }
 
 hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *paths)
@@ -1370,7 +1393,8 @@ hxq_status hxq_index_state(hxq_docs *docs, const char *coll, uint32_t i, uint32_
         return s;
     x = &c->ix[i];
     if (flags)
-        *flags = x->ix ? HXQ_INDEX_BUILT | (x->loaded ? HXQ_INDEX_LOADED : 0u) : 0u;
+        *flags = (x->ix ? HXQ_INDEX_BUILT | (x->loaded ? HXQ_INDEX_LOADED : 0u) : 0u) |
+                 (x->unique ? HXQ_INDEX_UNIQUE : 0u);
     if (entries)
         *entries = x->ix ? (uint64_t)hxq__dix_count(x->ix) : 0;
     return HXQ_OK;

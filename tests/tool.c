@@ -1681,6 +1681,20 @@ HXTEST(compound_indexes)
     HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-drop", "p", "a,  b", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "collections", NULL), 0);
     HXCHECK_EQ_STR(out_buf, "p 3\n");
+    /* unique (milestone 54): declared, listed, a write refused */
+    HXCHECK_EQ_INT(run(NULL, "--unique", DB("ci.db"), "index-create", "p", "a", NULL), 1);
+    HXCHECK(strstr(err_buf, "exists") != NULL); /* a and a share 1 */
+    HXCHECK_EQ_INT(run(NULL, "--unique", DB("ci.db"), "index-create", "p", "a, b", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 3\n  index a, b unique\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "doc-put", "p", "#9", "{\"a\": 1.0, \"b\": \"x\"}",
+                       NULL),
+                   1);
+    HXCHECK(strstr(err_buf, "hxql: doc-put: exists") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "doc-put", "p", "#9", "{\"a\": 1, \"b\": \"z\"}",
+                       NULL),
+                   0);
+    HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-drop", "p", "a, b", NULL), 0);
     /* a new database made with the flag is 9.0 at once */
     fresh("ci2.db");
     HXREQUIRE_EQ_INT(run(NULL, "--compound", DB("ci2.db"), "index-create", "p", "a, b", NULL),

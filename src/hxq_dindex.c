@@ -295,8 +295,10 @@ void hxq__docs_ix_unbuild(hxq_docs *d)
         unbuild(d, &d->c[i]);
 }
 
-/* The entries of c's documents into each fresh[i] that is not NULL. */
-static hxq_status fill(hxq_docs *d, hxq__collection *c, hxq__dix **fresh)
+/* The entries of c's documents into each fresh[i] (i < n) that is not
+ * NULL, by the paths of xs[i]. */
+static hxq_status fill(hxq_docs *d, const hxq__collection *c, hxq__cindex *const *xs,
+                       hxq__dix **fresh, uint32_t n)
 {
     uint32_t i;
     hxq_iter *it = NULL;
@@ -316,11 +318,11 @@ static hxq_status fill(hxq_docs *d, hxq__collection *c, hxq__dix **fresh)
             break;
         }
         s = hxq_iter_value(it, v.p, vl, &vl);
-        for (i = 0; s == HXQ_OK && i < c->nix; i++) {
+        for (i = 0; s == HXQ_OK && i < n; i++) {
             uint8_t k[HXQ_IKEY_MAX];
             if (!fresh[i])
                 continue;
-            s = hxq__ikeys_doc(v.p, vl, &c->ix[i], k);
+            s = hxq__ikeys_doc(v.p, vl, xs[i], k);
             if (s == HXQ_E_INVALID)
                 s = HXQ_E_CORRUPT;
             if (s == HXQ_OK)
@@ -336,15 +338,20 @@ static hxq_status fill(hxq_docs *d, hxq__collection *c, hxq__dix **fresh)
     return s;
 }
 
-hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c)
+/* Build c's declared indexes that are not built (unique_only: only the
+ * unique ones). */
+static hxq_status build(hxq_docs *d, hxq__collection *c, int unique_only)
 {
     hxq__dix *fresh[HXQ_MAX_INDEXES];
+    hxq__cindex *xs[HXQ_MAX_INDEXES];
     uint32_t i, todo = 0;
     hxq_status s = HXQ_OK;
 
     memset(fresh, 0, sizeof fresh);
     for (i = 0; i < c->nix; i++)
-        if (!c->ix[i].ix) {
+        xs[i] = &c->ix[i];
+    for (i = 0; i < c->nix; i++)
+        if (!c->ix[i].ix && (!unique_only || c->ix[i].unique)) {
             fresh[i] = dix_new(d->mem, (size_t)c->ix[i].np * HXQ_IKEY);
             if (!fresh[i]) {
                 s = HXQ_E_NOMEM;
@@ -355,7 +362,7 @@ hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c)
     if (s == HXQ_OK && todo == 0)
         return HXQ_OK;
     if (s == HXQ_OK)
-        s = fill(d, c, fresh);
+        s = fill(d, c, xs, fresh, c->nix);
     for (i = 0; i < c->nix; i++) {
         if (!fresh[i])
             continue;
@@ -367,6 +374,27 @@ hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c)
             dix_free(d->mem, fresh[i]);
     }
     return s;
+}
+
+hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c)
+{
+    return build(d, c, 0);
+}
+
+hxq_status hxq__docs_ix_build_one(hxq_docs *d, const hxq__collection *c, hxq__cindex *x)
+{
+    hxq__dix *fresh = dix_new(d->mem, (size_t)x->np * HXQ_IKEY);
+    hxq_status s;
+    if (!fresh)
+        return HXQ_E_NOMEM;
+    s = fill(d, c, &x, &fresh, 1);
+    if (s != HXQ_OK) {
+        dix_free(d->mem, fresh);
+        return s;
+    }
+    x->ix = fresh;
+    x->loaded = 0;
+    return HXQ_OK;
 }
 
 /* ---- declarations ---------------------------------------------------------------------- */
@@ -657,6 +685,217 @@ hxq_status hxq__docs_ix_meta(hxq_docs *d, hxq__collection *c, const uint8_t *v,
     return HXQ_OK;
 }
 
+/* Read the document record at off into b (its value). */
+static hxq_status read_doc(hxq_docs *d, uint64_t off, hxq_buf *b)
+{
+    uint32_t kl, vl = 0;
+    hxq_status s;
+    b->n = 0;
+    s = hxq__db_read_at(d->db, off, NULL, &kl, b->p, (uint32_t)b->cap, &vl);
+    if (s == HXQ_E_TOO_LARGE) {
+        if (hxq__buf_reserve(b, vl) != 0) {
+            b->nomem = 0;
+            return HXQ_E_NOMEM;
+        }
+        s = hxq__db_read_at(d->db, off, NULL, &kl, b->p, vl, &vl);
+    }
+    if (s == HXQ_OK)
+        b->n = vl;
+    return s;
+}
+
+/* ---- unique indexes (milestone 54) -------------------------------------------------- */
+
+/* Does key k (an index of np paths) have a missing value at a path? */
+static int key_missing(const uint8_t *k, uint32_t np)
+{
+    uint32_t i;
+    for (i = 0; i < np; i++)
+        if (k[(size_t)i * HXQ_IKEY] == 0)
+            return 1;
+    return 0;
+}
+
+/* Do documents a and b have equal values at each of x's paths (the
+ * query's equality)? HXQ_OK with *same, or HXQ_E_CORRUPT. */
+static hxq_status same_values(const hxq__cindex *x, const uint8_t *a, size_t an,
+                              const uint8_t *b, size_t bn, int *same)
+{
+    uint32_t i;
+    *same = 1;
+    for (i = 0; i < x->np && *same; i++) {
+        size_t aa, as, ba, bs;
+        hxq_status s = hxq__cbor_find(a, an, x->path[i], &aa, &as);
+        hxq_status t = hxq__cbor_find(b, bn, x->path[i], &ba, &bs);
+        if (s == HXQ_NOT_FOUND || t == HXQ_NOT_FOUND) {
+            *same = 0; /* (one key with a value missing: never here) */
+            break;
+        }
+        if (s != HXQ_OK || t != HXQ_OK)
+            return HXQ_E_CORRUPT;
+        *same = hxq__cbor_cmp(a + aa, as, b + ba, bs) == 0;
+    }
+    return HXQ_OK;
+}
+
+/* Would newdoc (the document at old_off now, had_old) give a value of
+ * unique index x (built) that another document has? Its key nk. */
+static hxq_status unique_check(hxq_docs *d, const hxq__cindex *x, const uint8_t *nk,
+                               const uint8_t *newdoc, size_t newn, int had_old,
+                               uint64_t old_off)
+{
+    uint8_t k[HXQ_IKEY_MAX];
+    uint64_t off;
+    hxq__ixpos p;
+    if (key_missing(nk, x->np))
+        return HXQ_OK; /* a missing value is never checked */
+    p = hxq__dix_lower(x->ix, nk);
+    while (hxq__dix_at(x->ix, p, k, &off) && memcmp(k, nk, x->ix->w) == 0) {
+        int same;
+        hxq_status s;
+        hxq__dix_next(x->ix, &p);
+        if (had_old && off == old_off)
+            continue; /* the document itself */
+        s = read_doc(d, off, &d->other);
+        if (s == HXQ_OK)
+            s = same_values(x, newdoc, newn, d->other.p, d->other.n, &same);
+        if (s != HXQ_OK)
+            return s;
+        if (same)
+            return HXQ_E_EXISTS;
+    }
+    return HXQ_OK;
+}
+
+/* A run's canonical tuples: [u32 length][value] for each path, one after
+ * another in t; tuple i at t.p + at[2i], at[2i + 1] bytes. */
+typedef struct tuples
+{
+    hxq_buf t;
+    size_t *at;
+    size_t n, cap;
+} tuples;
+
+static int tup_cmp(const tuples *u, size_t i, size_t j)
+{
+    size_t an = u->at[2 * i + 1], bn = u->at[2 * j + 1];
+    int r = memcmp(u->t.p + u->at[2 * i], u->t.p + u->at[2 * j], an < bn ? an : bn);
+    return r ? r : an < bn ? -1 : an > bn;
+}
+
+static void tup_swap(tuples *u, size_t i, size_t j)
+{
+    size_t a = u->at[2 * i], b = u->at[2 * i + 1];
+    u->at[2 * i] = u->at[2 * j];
+    u->at[2 * i + 1] = u->at[2 * j + 1];
+    u->at[2 * j] = a;
+    u->at[2 * j + 1] = b;
+}
+
+static void tup_sift(tuples *u, size_t i, size_t n)
+{
+    for (;;) {
+        size_t l = 2 * i + 1, m = i;
+        if (l < n && tup_cmp(u, l, m) > 0)
+            m = l;
+        if (l + 1 < n && tup_cmp(u, l + 1, m) > 0)
+            m = l + 1;
+        if (m == i)
+            return;
+        tup_swap(u, i, m);
+        i = m;
+    }
+}
+
+/* Two equal tuples among them? (A heap sort, then neighbours.) */
+static int tup_dups(tuples *u)
+{
+    size_t i;
+    for (i = u->n / 2; i-- > 0;)
+        tup_sift(u, i, u->n);
+    for (i = u->n; i > 1;) {
+        i--;
+        tup_swap(u, 0, i);
+        tup_sift(u, 0, i);
+    }
+    for (i = 1; i < u->n; i++)
+        if (tup_cmp(u, i - 1, i) == 0)
+            return 1;
+    return 0;
+}
+
+/* doc's canonical values at x's paths, as one tuple of u. */
+static hxq_status tup_add(hxq_docs *d, tuples *u, const hxq__cindex *x, const uint8_t *doc,
+                          size_t n)
+{
+    size_t start = u->t.n;
+    uint32_t i;
+    if (u->n == u->cap) {
+        size_t cap = u->cap ? 2 * u->cap : 16;
+        size_t *na = (size_t *)hxq__realloc(d->mem, u->at, 2 * u->cap * sizeof *na,
+                                            2 * cap * sizeof *na);
+        if (!na)
+            return HXQ_E_NOMEM;
+        u->at = na;
+        u->cap = cap;
+    }
+    for (i = 0; i < x->np; i++) {
+        size_t at, size, lat;
+        uint32_t l;
+        hxq_status s = hxq__cbor_find(doc, n, x->path[i], &at, &size);
+        if (s != HXQ_OK)
+            return HXQ_E_CORRUPT; /* (its key has every value) */
+        lat = u->t.n;
+        hxq__buf_put(&u->t, "\0\0\0\0", 4);
+        if (u->t.nomem)
+            break;
+        s = hxq__cbor_canon_value(d->mem, doc + at, size, &u->t);
+        if (s != HXQ_OK)
+            return s;
+        l = (uint32_t)(u->t.n - lat - 4);
+        memcpy(u->t.p + lat, &l, 4);
+    }
+    if (u->t.nomem) {
+        u->t.nomem = 0;
+        return HXQ_E_NOMEM;
+    }
+    u->at[2 * u->n] = start;
+    u->at[2 * u->n + 1] = u->t.n - start;
+    u->n++;
+    return HXQ_OK;
+}
+
+hxq_status hxq__docs_ix_dups(hxq_docs *d, const hxq__cindex *x)
+{
+    static const uint8_t first[HXQ_IKEY_MAX] = { 0 };
+    uint8_t run[HXQ_IKEY_MAX], k[HXQ_IKEY_MAX];
+    uint64_t off;
+    hxq__ixpos p = hxq__dix_lower(x->ix, first);
+    tuples u;
+    hxq_status s = HXQ_OK;
+    hxq__buf_init(&u.t, d->mem);
+    u.at = NULL;
+    u.n = u.cap = 0;
+    while (s == HXQ_OK && hxq__dix_at(x->ix, p, run, &off)) {
+        int skip = key_missing(run, x->np);
+        u.t.n = 0;
+        u.n = 0;
+        while (s == HXQ_OK && hxq__dix_at(x->ix, p, k, &off) && memcmp(k, run, x->ix->w) == 0) {
+            hxq__dix_next(x->ix, &p);
+            if (skip)
+                continue;
+            s = read_doc(d, off, &d->other);
+            if (s == HXQ_OK)
+                s = tup_add(d, &u, x, d->other.p, d->other.n);
+        }
+        if (s == HXQ_OK && u.n > 1 && tup_dups(&u))
+            s = HXQ_E_EXISTS;
+    }
+    hxq__buf_free(&u.t);
+    hxq__free(d->mem, u.at, 2 * u.cap * sizeof *u.at);
+    return s;
+}
+
 /* ---- upkeep ----------------------------------------------------------------------------------- */
 
 hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
@@ -667,6 +906,14 @@ hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
     uint32_t i, kl, vl = 0;
     hxq_status s;
     memset(ch, 0, sizeof *ch);
+    if (newdoc) /* a put: its unique indexes are built now, to check it */
+        for (i = 0; i < c->nix; i++)
+            if (c->ix[i].unique && !c->ix[i].ix) {
+                s = build(d, c, 1);
+                if (s != HXQ_OK)
+                    return s;
+                break;
+            }
     for (i = 0; i < c->nix; i++)
         if (c->ix[i].ix)
             ch->any = 1;
@@ -700,6 +947,11 @@ hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
         if (newdoc) {
             if (hxq__ikeys_doc(newdoc, newn, x, nk) != HXQ_OK)
                 return HXQ_E_INVALID; /* checked documents always have one */
+            if (x->unique) {
+                s = unique_check(d, x, nk, newdoc, newn, ch->had_old, ch->old_off);
+                if (s != HXQ_OK)
+                    return s;
+            }
             s = dix_reserve(d->mem, x->ix);
             if (s != HXQ_OK)
                 return s;
@@ -727,25 +979,6 @@ void hxq__docs_ix_apply(hxq_docs *d, hxq__collection *c, const uint8_t *key,
         if (put)
             dix_insert(x->ix, nk, off);
     }
-}
-
-/* Read the document record at off into b (its value). */
-static hxq_status read_doc(hxq_docs *d, uint64_t off, hxq_buf *b)
-{
-    uint32_t kl, vl = 0;
-    hxq_status s;
-    b->n = 0;
-    s = hxq__db_read_at(d->db, off, NULL, &kl, b->p, (uint32_t)b->cap, &vl);
-    if (s == HXQ_E_TOO_LARGE) {
-        if (hxq__buf_reserve(b, vl) != 0) {
-            b->nomem = 0;
-            return HXQ_E_NOMEM;
-        }
-        s = hxq__db_read_at(d->db, off, NULL, &kl, b->p, vl, &vl);
-    }
-    if (s == HXQ_OK)
-        b->n = vl;
-    return s;
 }
 
 hxq_status hxq__docs_ix_move(hxq_docs *d, hxq__collection *c, uint64_t old_off,
@@ -797,7 +1030,13 @@ hxq_status hxq__docs_ix_check(hxq_docs *d, hxq__collection *c, uint32_t i)
     fresh[i] = dix_new(d->mem, c->ix[i].ix->w);
     if (!fresh[i])
         return HXQ_E_NOMEM;
-    s = fill(d, c, fresh);
+    {
+        hxq__cindex *xs[HXQ_MAX_INDEXES];
+        uint32_t j;
+        for (j = 0; j < c->nix; j++)
+            xs[j] = &c->ix[j];
+        s = fill(d, c, xs, fresh, c->nix);
+    }
     if (s == HXQ_OK && hxq__dix_count(fresh[i]) != hxq__dix_count(c->ix[i].ix))
         s = HXQ_E_CORRUPT;
     p = hxq__dix_lower(c->ix[i].ix, first);

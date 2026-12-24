@@ -52,6 +52,7 @@
     "  doc-delete COLL ID    delete a document\n"                                     \
     "  index-create COLL PATHS | index-drop COLL PATHS\n"                             \
     "                        PATHS: a path, or several (\"a, b\": --compound)\n"     \
+    "                        (--unique: no two documents with one value there)\n"  \
     "  export COLL           a collection's documents as JSON lines\n"                \
     "  import COLL           JSON lines from standard input, in one transaction\n"    \
     "ids: text, x:HEX, or #N for a number id\n"
@@ -62,7 +63,7 @@
 #define USAGE                                                                          \
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
     "            [--clock] [--now T] [--expires T | --ttl N] [--ns NAME]\n"            \
-    "            [--save-indexes] [--compound]\n"                                       \
+    "            [--save-indexes] [--compound] [--unique]\n"                            \
     "            DATABASE COMMAND [ARGS]\n"                                               \
     "commands:\n"                                                                      \
     "  info                  format, keys, sizes, checkpoint (and indexes it saved)\n" \
@@ -98,8 +99,9 @@
     "--ns NAME: get, put, delete, keys, range, dump and load work in namespace NAME\n" \
     "--save-indexes: checkpoints keep the documents' built indexes (format 7.0: a\n"  \
     "  new database is created so, and compact converts one; a 7.0 one has it anyway)\n" \
-    "--compound: indexes may have several paths (format 9.0: a new database is\n"     \
-    "  created so, and compact converts one; a 9.0 one has it anyway)\n"
+    "--compound: indexes may have several paths, or be unique (format 9.0: a new\n"  \
+    "  database is created so, and compact converts one; a 9.0 one has it anyway)\n" \
+    "--unique: index-create declares a unique index (9.0)\n"
 
 typedef struct image
 {
@@ -121,6 +123,7 @@ typedef struct cli
     const char *ns;        /* --ns NAME */
     int save_ix;           /* --save-indexes */
     int compound;          /* --compound */
+    int unique;            /* --unique */
     hxq_ns *nsh;           /* its handle */
     hxq_db *db;
     image img;      /* --flash: the image (img.block 0: none) */
@@ -1376,8 +1379,11 @@ static int list_collections(cli *c, const char *prefix)
             uint64_t entries = 0;
             fputs("  index ", c->out);
             put_escaped(c->out, path, strlen(path));
-            if (hxq_index_state(c->docs, name, j, &flags, &entries) == HXQ_OK &&
-                (flags & HXQ_INDEX_LOADED))
+            if (hxq_index_state(c->docs, name, j, &flags, &entries) != HXQ_OK)
+                flags = 0;
+            if (flags & HXQ_INDEX_UNIQUE)
+                fputs(" unique", c->out);
+            if (flags & HXQ_INDEX_LOADED)
                 fprintf(c->out, " (from the checkpoint, %llu entries)",
                         (unsigned long long)entries);
             fputc('\n', c->out);
@@ -2218,10 +2224,11 @@ static int run_command(cli *c, char **args, int nargs)
     if (is(c, "doc-delete"))
         return cmd_doc_delete(c, args[0], args[1]);
     if (is(c, "index-create")) {
-        s = hxq_index_create(c->docs, args[0], args[1]);
+        s = c->unique ? hxq_index_create_unique(c->docs, args[0], args[1])
+                      : hxq_index_create(c->docs, args[0], args[1]);
         if (s == HXQ_E_FORMAT)
-            fprintf(c->err, "hxql: index-create: an index of several paths needs a 9.0 "
-                            "database: compact it with --compound first\n");
+            fprintf(c->err, "hxql: index-create: an index of several paths, or a unique "
+                            "one, needs a 9.0 database: compact it with --compound first\n");
         return s == HXQ_OK ? 0 : fail(c, "index-create", s);
     }
     if (is(c, "index-drop"))
@@ -2266,6 +2273,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
             c.save_ix = 1;
         else if (strcmp(argv[i], "--compound") == 0)
             c.compound = 1;
+        else if (strcmp(argv[i], "--unique") == 0)
+            c.unique = 1;
         else if (strcmp(argv[i], "--ns") == 0) {
             if (i + 1 >= argc || !argv[i + 1][0])
                 return usage(&c, "--ns takes a namespace's name");

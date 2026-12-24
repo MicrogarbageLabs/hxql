@@ -173,6 +173,23 @@ hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
  */
 hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths);
 
+/*
+ * The same, a unique index (format 9.0): no two documents of the
+ * collection may hold one value at its paths (one combination, for
+ * several), by the query's equality (1 and 1.0 are one value; null is a
+ * value). A document missing any of the paths is not checked. Every put
+ * and insert through the docs handle is checked before anything is
+ * written (in a transaction, against its own writes): HXQ_E_EXISTS, and
+ * nothing written. An expired document holds its value until it is
+ * deleted (hxq_docs_purge_step). The index is built at once, and again by
+ * the next write to its collection whenever it is not (so a write may be
+ * HXQ_E_NOMEM). HXQ_E_EXISTS if two documents already share a value (not
+ * declared then); the same paths declared not unique: HXQ_E_INVALID (drop
+ * that first). Not checked: hxq_apply (a replica copies its primary) and
+ * the store's own writes of document keys.
+ */
+hxq_status hxq_index_create_unique(hxq_docs *docs, const char *coll, const char *paths);
+
 /* Forget the index on paths (the same paths, however written: "a,b" for
  * "a, b"); HXQ_NOT_FOUND if there is none. */
 hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *paths);
@@ -188,8 +205,9 @@ hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
 #define HXQ_INDEX_LOADED 2u /* built from the entries a checkpoint saved
                                (format 7.0, HXQ_OPEN_SAVE_INDEXES), not from
                                the documents, and kept since */
+#define HXQ_INDEX_UNIQUE 4u /* declared with hxq_index_create_unique */
 
-/* The i-th index of a collection: *flags (0: not built now) and, built,
+/* The i-th index of a collection: *flags (0: not built now, not unique) and, built,
  * its *entries (one per document). Either may be NULL. HXQ_NOT_FOUND past
  * the last. */
 hxq_status hxq_index_state(hxq_docs *docs, const char *coll, uint32_t i, uint32_t *flags,

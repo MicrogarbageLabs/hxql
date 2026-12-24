@@ -6,7 +6,10 @@
  * read at a time; with one on time, the newest reading is read from that
  * index's end; and count(*) of everything is the collection's count.
  * having keeps some of the rows, count(distinct p) counts distinct values,
- * and a select of plain paths gives a few fields of each document.
+ * and a select of plain paths gives a few fields of each document. The
+ * index on sensor is unique on (sensor, t), so a second reading of one
+ * sensor at one time is refused, and one sensor's newest reading is read
+ * from that index's end (format 9.0: HXQ_OPEN_COMPOUND_INDEXES).
  *
  *     make examples && build/examples/doc_stats
  *
@@ -70,10 +73,10 @@ int main(void)
     hxq_docs *docs = NULL;
     int i;
     hxq_options_init(&o);
-    o.flags = HXQ_OPEN_RAM;
+    o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES;
     if (!ok(hxq_open(NULL, &o, &db), "open") || !ok(hxq_docs_open(db, &docs), "docs"))
         return 1;
-    if (!ok(hxq_index_create(docs, "readings", "sensor"), "index") ||
+    if (!ok(hxq_index_create_unique(docs, "readings", "sensor, t"), "index") ||
         !ok(hxq_index_create(docs, "readings", "t"), "index") ||
         !ok(hxq_index_create(docs, "readings", "hour"), "index"))
         return 1;
@@ -86,6 +89,14 @@ int main(void)
                  (i * 3) % 5, 10 * i, i / 360, 18.0 + (double)((i * 7919) % 997) / 100.0);
         if (!ok(hxq_doc_insert_json(docs, "readings", json, strlen(json), NULL, NULL),
                 "insert"))
+            return 1;
+    }
+
+    { /* one reading per sensor and time: a second is refused */
+        static const char again[] = "{\"sensor\": \"s3\", \"t\": 10, \"temp\": 30}";
+        hxq_status s = hxq_doc_insert_json(docs, "readings", again, strlen(again), NULL, NULL);
+        printf("a second reading of s3 at t 10: %s\n", hxq_status_str(s));
+        if (s != HXQ_E_EXISTS)
             return 1;
     }
 
@@ -106,8 +117,10 @@ int main(void)
     /* a few fields of the warmest readings, each with its id */
     if (!show(docs, "temp > 27.9 select sensor, temp order by temp desc"))
         return 1;
-    /* the newest time from the t index's end, and that reading itself */
-    if (!show(docs, "select max(t) as newest") || !show(docs, "order by t desc limit 1"))
+    /* the newest time from the t index's end, and that reading itself; and
+     * one sensor's newest, from the end of its part of (sensor, t) */
+    if (!show(docs, "select max(t) as newest") || !show(docs, "order by t desc limit 1") ||
+        !show(docs, "sensor = \"s1\" select max(t) as newest_s1"))
         return 1;
     /* over everything: a sum reads every reading; count(*) alone is the
      * collection's count, nothing read (on a database with a clock, which

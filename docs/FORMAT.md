@@ -660,7 +660,11 @@ may also be a map with the key `"paths"`, an array of 1 to 4 text
 strings, each a field path, no path twice (an index ordered by the first
 path's values, then the next's), and optionally `"unique"`, `true` or
 `false`, in that order and nothing else; hxql writes a map only for
-several paths or a unique index, always with both keys. A reader before
+several paths or a unique index, always with both keys. `"unique": true`
+promises that no two documents of the collection hold one value at the
+paths (by `docs/QUERY.md`'s equality), none missing: a writer must refuse
+a write that would break it (hxql does, through its documents layer); a
+reader may take it as true. A reader before
 9.0 refuses a map. The indexes themselves are not stored: they are built
 in memory from the documents. Example, indexes on `a` and `n.x`:
 

@@ -19,6 +19,7 @@ HXTEST(status_names)
     int s, t;
     HXCHECK_EQ_STR(hxq_status_str(HXQ_OK), "ok");
     HXCHECK_EQ_STR(hxq_status_str(HXQ_NOT_FOUND), "not found");
+    HXCHECK_EQ_STR(hxq_status_str(HXQ_E_EXISTS), "exists (a unique index has that value)");
     HXCHECK_EQ_STR(hxq_status_str((hxq_status)HXQ_STATUS_COUNT_), "unknown status");
     HXCHECK_EQ_STR(hxq_status_str((hxq_status)-1), "unknown status");
 

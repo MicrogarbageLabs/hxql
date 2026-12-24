@@ -24,6 +24,7 @@ static const char *const status_names[HXQ_STATUS_COUNT_] = {
     "locked (open elsewhere)",
     "syntax error",
     "stale position (the log was compacted)",
+    "exists (a unique index has that value)",
 };
 
 const char *hxq_status_str(hxq_status s)

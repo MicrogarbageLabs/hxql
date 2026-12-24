@@ -99,6 +99,14 @@ its milestones in order, one commit each.
   change. `tests/docckpt.c`, `tests/docshared.c` and `tests/crash.c` carry
   them through checkpoints, refreshes, compactions (one converting a file
   to 9.0) and power cuts, entry for entry a build's.
+- `tests/unique.c` covers unique indexes (9.0): random writes against a
+  model of which ones a unique index refuses (`HXQ_E_EXISTS`, the store
+  and log unchanged), the documents a reference database's that took
+  only the accepted ones, through transactions, declarations (refused on
+  shared values), drops and reopens; values equal across classes are one,
+  values whose keys collide are not; expired documents hold their values
+  until purged; a replica copies without checking; every allocation
+  failing.
 - `tests/ordered.c` covers ordered iteration (ranges, prefixes, seeks)
   against a sorted model, through reopens, compactions, transactions,
   shared readers, reads that fail inside the tree, and every allocation

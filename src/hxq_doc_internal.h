@@ -284,6 +284,7 @@ struct hxq_docs
     uint32_t cursors;
     uint32_t queries; /* hxq_query_new'd and not freed */
     hxq_buf old;      /* the document a write replaces (index upkeep) */
+    hxq_buf other;    /* another document a unique index's check reads */
     uint8_t *ikeys;   /* 2 * HXQ_MAX_INDEXES keys: old and new, per index */
     int txn;          /* a transaction is open */
     hxq__collection *saved; /* the collections as they were at its begin */
@@ -322,6 +323,14 @@ void hxq__docs_ix_unbuild(hxq_docs *d);
 void hxq__docs_ix_unbuild_one(hxq_docs *d, hxq__cindex *x);
 /* Build c's declared indexes that are not built. */
 hxq_status hxq__docs_ix_build(hxq_docs *d, hxq__collection *c);
+/* Build x->ix (unbuilt) from c's documents, by x's paths (x need not be
+ * one of c's yet). */
+hxq_status hxq__docs_ix_build_one(hxq_docs *d, const hxq__collection *c, hxq__cindex *x);
+/* Unique indexes (milestone 54): HXQ_E_EXISTS if two documents in x (built)
+ * have one value at its paths, none missing (the query's equality). A put
+ * through hxq__docs_ix_prepare builds its collection's unique indexes and
+ * is HXQ_E_EXISTS if it would give another document's value. */
+hxq_status hxq__docs_ix_dups(hxq_docs *d, const hxq__cindex *x);
 /* Through a compaction (milestone 45): while the store writes the copy's
  * checkpoint, x->mapped is x->ix at the copy's offsets (replacing any
  * there), or NULL if an entry does not map (HXQ_OK still) or memory ran

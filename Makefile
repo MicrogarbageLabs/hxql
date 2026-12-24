@@ -74,7 +74,7 @@ T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
 TEST_SUITES := core format lz compress index storage flash kv txn shared ckpt ordered feed replica compact snapshot expire ns tool nomem crash lockfcntl
 ifeq ($(DOCS),1)
-TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt docsnap docexpire agg
+TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt docsnap docexpire agg unique
 endif
 
 SRC_core   := tests/core.c $(CORE)
@@ -113,6 +113,7 @@ SRC_doctxn  := tests/doctxn.c $(CORE)
 SRC_docshared := tests/docshared.c $(CORE)
 SRC_docckpt := tests/docckpt.c $(CORE)
 SRC_docexpire := tests/docexpire.c $(CORE)
+SRC_unique := tests/unique.c $(CORE)
 SRC_docsnap := tests/docsnap.c $(CORE)
 SRC_agg     := tests/agg.c $(CORE)
 

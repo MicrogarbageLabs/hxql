@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** twenty-one phases are done.
+**Status:** twenty-two phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -74,6 +74,9 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     filtered by `having`), with exact sums and means, on an index where
     one helps; and projections, a few fields of each document
     ([examples/doc_stats.c](examples/doc_stats.c)).
+19. **Compound and unique indexes** (format 9.0): indexes of up to four
+    paths, used through a prefix of `=` and `in`, and unique ones that
+    refuse a write giving two documents one value.
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -172,6 +175,12 @@ one.
   `sensor = "s1" select max(t)` reads one entry from its end. Several
   values (`in`) read each combination. A query uses the index with the
   most leading paths it has `=` or `in` on.
+* **Or be unique.** `hxq_index_create_unique(d, "users", "email")` (9.0)
+  refuses, with `HXQ_E_EXISTS` and nothing written, a put or insert that
+  would give two documents one email (`1` and `1.0` count as one value; a
+  document without the field is not checked), in a transaction against
+  its own writes; declaring one where two documents already share a value
+  is refused too.
 * **Namespaces keep keys apart.** `hxq_ns_open(db, "sessions", &ns)` gives
   a keyspace of its own, with the key-value API (`hxq_ns_put`, `_get`,
   `_delete`, `_count`, iteration in key order, `hxq_ns_drop`): one log,
@@ -366,6 +375,7 @@ hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0),
                                      # and compactions
 hxql --compound my.db compact        # indexes of several paths (9.0):
 hxql my.db index-create readings 'sensor, t'
+hxql --unique my.db index-create users email   # a shared email: "exists"
 hxql my.db checkpoint                # (builds them first, for it to save)
 hxql my.db export people > people.jsonl   # {"id": ..., "doc": {...}} lines
 hxql other.db import people < people.jsonl
