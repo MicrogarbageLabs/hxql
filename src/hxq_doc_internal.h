@@ -84,20 +84,23 @@ double hxq__cbor_float(const hxq_chead *h);
 /* ---- field paths ------------------------------------------------------- */
 
 /*
- * a.b.c, a.items[2], "odd.name".x, [0].a: names are unquoted (letters,
- * digits, _ $ - and any byte >= 0x80) or quoted ("..." with \" and \\),
- * indexes decimal (no leading zeros), at most 2^32 - 1.
+ * a.b.c, a.items[2], "odd.name".x, [0].a, tags[*]: names are unquoted
+ * (letters, digits, _ $ - and any byte >= 0x80) or quoted ("..." with \"
+ * and \\), indexes decimal (no leading zeros), at most 2^32 - 1, and [*]
+ * each element (milestone 55: only filters take it).
  */
 typedef struct hxq_pseg
 {
-    const uint8_t *name; /* NULL for an index */
+    const uint8_t *name; /* NULL for an index, or [*] */
     uint32_t len;
     uint32_t index;
+    int star;            /* [*] */
 } hxq_pseg;
 
 typedef struct hxq_path
 {
     uint32_t nseg;
+    uint32_t nstar; /* its [*] steps */
     hxq_pseg *seg;  /* nseg of them, in the same block */
     size_t bytes;   /* the block's size, for free */
 } hxq_path;
@@ -108,11 +111,22 @@ hxq_status hxq__path_parse(hxq_mem *mem, const char *text, size_t len,
                            hxq_path **out, size_t *err_at);
 void hxq__path_free(hxq_mem *mem, hxq_path *path);
 
-/* Find the value at `path` in the checked document doc[0..n): its offset
- * and size. HXQ_NOT_FOUND if a step is missing (or the wrong kind of
- * container), HXQ_E_INVALID if the document is malformed. */
+/* Where the first [*] of a path's text is (the '['), or (size_t)-1. */
+size_t hxq__path_star_at(const char *text, size_t len);
+
+/* Find the value at `path` (no [*]) in the checked document doc[0..n): its
+ * offset and size. HXQ_NOT_FOUND if a step is missing (or the wrong kind
+ * of container), HXQ_E_INVALID if the document is malformed. */
 hxq_status hxq__cbor_find(const uint8_t *doc, size_t n, const hxq_path *path,
                           size_t *at, size_t *size);
+
+/* Each value `path` reaches in doc[0..n) ([*]: each element of an array;
+ * a step into anything else reaches nothing): fn(ctx, at, size) for each,
+ * in document order, until it returns nonzero (then *stopped). HXQ_E_INVALID
+ * if the document is malformed. */
+hxq_status hxq__cbor_each(const uint8_t *doc, size_t n, const hxq_path *path,
+                          int (*fn)(void *ctx, size_t at, size_t size), void *ctx,
+                          int *stopped);
 
 /* ---- JSON ---------------------------------------------------------------- */
 

@@ -16,6 +16,7 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 3. **Documents and queries** (optional, `include/hxq_doc.h`): documents in
    named collections, CBOR or JSON in, canonical CBOR or JSON out, and
    number ids. Queries cover comparisons, `in`, `exists`, and / or / not,
+   conditions on any element of an array (`tags[*] = "x"`),
    parameters, order by, limit and offset, built in C or written in a small
    query language ([docs/QUERY.md](docs/QUERY.md)). Secondary indexes, on
    one path or (format 9.0) several, are used by queries on their own.

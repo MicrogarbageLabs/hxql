@@ -642,6 +642,9 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
     rng = 0x2545F491u;
     start(&db, &d, NULL);
     for (round = 0; round < 40; round++) {
+        /* from round 20, documents written may have arrays, and filters
+         * [*] (milestone 55) */
+        qm_arrays = round >= 20;
         churn(db, d, &now_w, 15 + (int)(rnd() % 20));
         i = (int)(rnd() % NDS);
         if (ds[i] && rnd() % 2) {
@@ -665,6 +668,7 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
                 aggs += check_aggs(d, ds[i], &snap_w[i], 3);
             }
     }
+    qm_arrays = 0;
     for (i = 0; i < NDS; i++)
         HXREQUIRE_EQ_INT(hxq_dsnap_close(ds[i]), HXQ_OK);
     hxtests_note("%d snapshots taken, %d queries checked (and %d aggregate ones), %d of them "

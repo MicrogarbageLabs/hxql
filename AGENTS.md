@@ -51,7 +51,8 @@ its milestones in order, one commit each.
   `tests/docsnap.c`), not nomem.c.
 - `docs/QUERY.md` is normative for the query language and the meaning of
   queries. `tests/query.c` checks random filters and orders against a
-  model of those rules (`tests/query_model.h`), and each one again written in
+  model of those rules (`tests/query_model.h`; with `qm_arrays`, documents
+  have arrays and filters `[*]` paths), and each one again written in
   the QL, and again on a database with indexes; `tests/ql.c` checks the
   grammar and the errors, `tests/dindex.c` the indexes and the planner.
   A change to the rules changes QUERY.md, the model and the code

@@ -209,7 +209,13 @@ static void w_text(wbuf *w, const char *s)
 
 #define NDOC 120
 #define NPATH 4
-static const char *const paths[NPATH] = { "a", "b", "n.x", "c" };
+#define NSTAR 2 /* [*] paths, after the fields (milestone 55; qm_arrays) */
+static const char *const paths[NPATH + NSTAR] = { "a", "b", "n.x", "c", "t[*]", "t[*].v" };
+
+/* With qm_arrays, documents may have t: an array of values, an array of
+ * maps {"v": value} (or {}), or a value that is not an array; filters
+ * then name t[*] and t[*].v too. Off, nothing is drawn for them. */
+static int qm_arrays;
 
 typedef struct mdoc
 {
@@ -217,6 +223,8 @@ typedef struct mdoc
     uint32_t idlen; /* 0: replaced by a later document with its id */
     int f[NPATH];   /* pool index, or -1 */
     int nkind;      /* n: none, a map with x, a map without, a number */
+    int tkind;      /* t: none, values, maps with v, a value (qm_arrays) */
+    int nt, t[3];   /* its elements' values (-1 in maps: no v), or t[0] */
     int dead;       /* deleted */
     uint64_t exp;   /* expires at (0: never) */
 } mdoc;
@@ -259,14 +267,44 @@ static void qm_fill(mdoc *m)
         m->f[1] = (int)(rnd() % NPOOL);
     if (m->nkind == 1)
         m->f[2] = (int)(rnd() % NPOOL);
+    m->tkind = m->nt = 0;
+    if (qm_arrays) {
+        int e;
+        m->tkind = (int)(rnd() % 4);
+        m->nt = m->tkind == 3 ? 1 : m->tkind ? (int)(rnd() % 4) : 0;
+        for (e = 0; e < m->nt; e++) /* operands mostly, so that = can hold; t
+                                       itself not an array: a scalar */
+            m->t[e] = m->tkind == 2 && rnd() % 4 == 0 ? -1
+                      : (int)(rnd() % (m->tkind == 3 || rnd() % 3 ? NOPERAND : NPOOL));
+    }
 }
 
 /* A document, as CBOR (deliberately not canonical: wide heads). */
 static void qm_encode(const mdoc *m, wbuf *w)
 {
-    int nkeys = (m->f[0] >= 0) + (m->f[1] >= 0) + (m->nkind != 0);
+    int nkeys = (m->f[0] >= 0) + (m->f[1] >= 0) + (m->nkind != 0) + (m->tkind != 0);
     w->n = 0;
     w_head(w, 5, (uint64_t)nkeys);
+    if (m->tkind) {
+        int k;
+        w_text(w, "t");
+        if (m->tkind == 3) {
+            w_value(w, m->t[0]);
+        } else {
+            w_head(w, 4, (uint64_t)m->nt);
+            for (k = 0; k < m->nt; k++) {
+                if (m->tkind == 1) {
+                    w_value(w, m->t[k]);
+                } else if (m->t[k] < 0) {
+                    w_head(w, 5, 0);
+                } else {
+                    w_head(w, 5, 1);
+                    w_text(w, "v");
+                    w_value(w, m->t[k]);
+                }
+            }
+        }
+    }
     if (m->nkind) { /* written first: the store sorts the keys */
         w_text(w, "n");
         if (m->nkind == 1) {
@@ -328,7 +366,7 @@ static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
     memset(x, 0, sizeof *x);
     memset(param_of[*m], 0, sizeof param_of[*m]);
     if (depth == 0 || r < 4) {
-        x->path = (int)(rnd() % NPATH);
+        x->path = (int)(rnd() % (qm_arrays ? NPATH + NSTAR : NPATH));
         r = (int)(rnd() % 8);
         if (r < 5) {
             hxq_value v;
@@ -430,10 +468,61 @@ static void render(int i, char *out, size_t cap, size_t *at)
 #undef PUT
 }
 
+/* The values a path reaches in doc (pool indexes; MAPV: a map, which no
+ * operand equals): *n of them. */
+#define MAPV (-2)
+static void m_values(const mdoc *doc, int path, int *v, int *n)
+{
+    int k;
+    *n = 0;
+    if (path < NPATH) {
+        if (doc->f[path] >= 0)
+            v[(*n)++] = doc->f[path];
+        return;
+    }
+    if (doc->tkind != 1 && doc->tkind != 2)
+        return; /* none, or not an array: nothing */
+    for (k = 0; k < doc->nt; k++) {
+        if (path == NPATH) /* t[*]: the elements */
+            v[(*n)++] = doc->tkind == 1 ? doc->t[k] : MAPV;
+        else if (doc->tkind == 2 && doc->t[k] >= 0) /* t[*].v */
+            v[(*n)++] = doc->t[k];
+    }
+}
+
+/* Does value f (a pool index, or MAPV) satisfy leaf x, != taken as =? */
+static int m_holds(const mnode *x, int f)
+{
+    int k;
+    if (x->kind == M_EXISTS)
+        return 1;
+    if (f == MAPV)
+        return 0;
+    if (x->kind == M_IN) {
+        for (k = 0; k < x->nv; k++)
+            if (pv_class(f) == pv_class(x->v[k]) && pool[f].rank == pool[x->v[k]].rank)
+                return 1;
+        return 0;
+    }
+    if (pv_class(f) != pv_class(x->v[0]))
+        return 0;
+    {
+        int a = pool[f].rank, b = pool[x->v[0]].rank;
+        switch (x->op) {
+        case HXQ_EQ:
+        case HXQ_NE: return a == b;
+        case HXQ_LT: return a < b;
+        case HXQ_LE: return a <= b;
+        case HXQ_GT: return a > b;
+        default:     return a >= b;
+        }
+    }
+}
+
 static int m_eval(int i, const mdoc *doc)
 {
     const mnode *x = &mn[i];
-    int f, k;
+    int k, v[3], nv, any = 0;
     switch (x->kind) {
     case M_AND:
         for (k = 0; k < x->nk; k++)
@@ -450,28 +539,11 @@ static int m_eval(int i, const mdoc *doc)
     default:
         break;
     }
-    f = doc->f[x->path];
-    if (x->kind == M_EXISTS)
-        return f >= 0;
-    if (x->kind == M_IN) {
-        for (k = 0; k < x->nv; k++)
-            if (f >= 0 && pv_class(f) == pv_class(x->v[k]) && pool[f].rank == pool[x->v[k]].rank)
-                return 1;
-        return 0;
-    }
-    if (f < 0 || pv_class(f) != pv_class(x->v[0]))
-        return x->op == HXQ_NE;
-    {
-        int a = pool[f].rank, b = pool[x->v[0]].rank;
-        switch (x->op) {
-        case HXQ_EQ: return a == b;
-        case HXQ_NE: return a != b;
-        case HXQ_LT: return a < b;
-        case HXQ_LE: return a <= b;
-        case HXQ_GT: return a > b;
-        default:     return a >= b;
-        }
-    }
+    /* any value the path reaches; != : none equal */
+    m_values(doc, x->path, v, &nv);
+    for (k = 0; k < nv && !any; k++)
+        any = m_holds(x, v[k]);
+    return x->kind == M_CMP && x->op == HXQ_NE ? !any : any;
 }
 
 static int nord, ord_path[2], ord_desc[2];

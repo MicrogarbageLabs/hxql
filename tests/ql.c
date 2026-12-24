@@ -688,6 +688,87 @@ HXTEST(projections_and_having)
     hxq_close(db);
 }
 
+/* ---- array elements (milestone 55) ----------------------------------------------------------- */
+
+HXTEST(array_elements)
+{
+    static const struct
+    {
+        const char *q, *want;
+    } cases[] = {
+        { "tags[*] = \"a\"", "p1" }, /* (a scalar, a nested array: no) */
+        { "tags[*] != \"a\"", "p2,p3,p4,p5,p6,p7,p8" }, /* none equal */
+        { "not tags[*] = \"a\"", "p2,p3,p4,p5,p6,p7,p8" },
+        { "tags[*] = \"b\"", "p1,p2" },
+        { "tags[*] in [\"a\", 1]", "p1,p6" },
+        { "tags[*] in []", "" },
+        { "exists(tags[*])", "p1,p2,p6,p7" }, /* (empty, scalar: none) */
+        { "not exists(tags[*])", "p3,p4,p5,p8" },
+        { "exists(tags)", "p1,p2,p3,p4,p6,p7" },
+        { "tags[*] = null", "p6" },
+        { "tags[*] = 1.0", "p6" },
+        { "tags[*] > 0", "p6" },
+        { "tags[*] >= \"a\" and tags[*] < \"b\"", "p1" },
+        { "tags[*][*] = \"a\"", "p7" },
+        { "items[*].price > 10", "p1,p2" },
+        { "items[*].price > 10 and items[*].sku = \"x\"", "p1" }, /* two elements */
+        { "items[*].price < 10 or items[*].sku = \"z\"", "p1,p2" },
+        { "exists(items[*].discount)", "p2" },
+        { "items[*].sku != \"x\"", "p2,p3,p4,p5,p6,p7,p8" },
+        { "m[*][*] = 2", "p6" },
+        { "m[*] = 2", "" }, /* (its elements are arrays) */
+        { "m[1][*] = 2 and m[*][0] = 0", "p6" },
+        { "\"[*]\" = 1", "p8" }, /* a field so named */
+        { "tags[0] = \"a\"", "p1" },
+        { "tags = \"a\"", "p4" },
+        { "tags[*] = \"b\" order by n desc", "p2,p1" },
+    };
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    hxq_query *q = NULL;
+    size_t k;
+    putj(d, "a", "p1", "{\"n\":1,\"tags\":[\"a\",\"b\"],\"items\":[{\"sku\":\"x\",\"price\":5},"
+                       "{\"sku\":\"y\",\"price\":20}]}");
+    putj(d, "a", "p2", "{\"n\":2,\"tags\":[\"b\"],\"items\":[{\"sku\":\"z\",\"price\":15,"
+                       "\"discount\":1}]}");
+    putj(d, "a", "p3", "{\"tags\":[],\"items\":[]}");
+    putj(d, "a", "p4", "{\"tags\":\"a\",\"items\":{\"sku\":\"x\"}}");
+    putj(d, "a", "p5", "{}");
+    putj(d, "a", "p6", "{\"m\":[[0,1],[2]],\"tags\":[1,1.0,null]}");
+    putj(d, "a", "p7", "{\"tags\":[[\"a\"]]}");
+    putj(d, "a", "p8", "{\"[*]\":1}");
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        if (strcmp(ql(d, "a", cases[k].q), cases[k].want) != 0)
+            hxtests_note("for \"%s\"", cases[k].q);
+        HXCHECK_EQ_STR(result, cases[k].want);
+    }
+    HXCHECK_EQ_STR(rows(d, "a", "tags[*] = \"b\" select count(*) as k"), "{\"k\":2};");
+    /* the builders: [*] in a filter, nowhere else */
+    HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_cmp(q, "tags[*]", HXQ_EQ, hxq_v_text("a"))), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "a", q, 1), "p1");
+    HXCHECK_EQ_INT(hxq_query_order(q, "tags[*]", 0), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_group(q, "a[*].b"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_MAX, "t[*]", NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_field(q, "t[*]", NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK); /* (refused, not kept) */
+    HXCHECK_EQ_STR(run(d, "a", q, 1), "p1");
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    /* a quoted "[*]" is a field, wherever a path goes */
+    HXCHECK_EQ_STR(ql(d, "a", "exists(\"[*]\") order by \"[*]\" desc"), "p8");
+    HXCHECK_EQ_STR(rows(d, "a", "group by \"[*]\" select count(*) having \"[*]\" = 1"),
+                   "{\"\\\"[*]\\\"\":1,\"count(*)\":1};");
+    /* no index of [*] yet (milestone 56); one of an element is not one of
+     * each element */
+    HXCHECK_EQ_INT(hxq_index_create(d, "a", "tags[*]"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create(d, "a", "\"[*]\""), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "a", "tags[0]"), HXQ_OK);
+    HXCHECK_EQ_STR(ql(d, "a", "tags[*] = \"b\""), "p1,p2");
+    HXCHECK_EQ_STR(ql(d, "a", "tags[0] = \"b\""), "p2");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* ---- errors ------------------------------------------------------------------------------- */
 
 static const struct
@@ -829,6 +910,16 @@ static const struct
     { "select count(distinct a, b)", 23, "expected ')'" },
     { "select sum(distinct a)", 20, "expected ')'" }, /* (only count's) */
     { "select count(distinct a), count(distinct a)", 26, "name used twice" },
+    { "order by tags[*]", 13, "[*] only in a filter" },
+    { "a = 1 order by b, c.d[*] desc", 21, "[*] only in a filter" },
+    { "group by a[*]", 10, "[*] only in a filter" },
+    { "select a, tags[*]", 14, "[*] only in a filter" },
+    { "select max(t[*].v)", 12, "[*] only in a filter" },
+    { "select count(distinct t[*])", 23, "[*] only in a filter" },
+    { "group by a having a[*] = 1", 19, "[*] not in having" },
+    { "a[**] = 1", 2, "bad path" },
+    { "a[ * ] = 1", 2, "bad path" },
+    { "a[*", 0, "unterminated index" },
     { "group by a having a = 1 x", 24,
       "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
 };
@@ -909,6 +1000,7 @@ HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
         "1e999", "\xff", "\xc3\xa9", ".", "..", "18446744073709551616",
         "group", "select", "count(", "sum(", "avg", "*", "as", "count(*)", "max(a)",
         "having", "select a", "as x", "having a = 1", "distinct", "count(distinct",
+        "[*]", "a[*]", "t[*].v", "[*][*]",
     };
     counting c;
     hxq_allocator al = counting_allocator(&c, -1);

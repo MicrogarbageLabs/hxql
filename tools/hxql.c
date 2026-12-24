@@ -45,7 +45,8 @@
     "  collections           collections, their documents and indexes\n"              \
     "  find COLL [QUERY]     documents matching a query, as JSON lines (an aggregate\n"  \
     "                        query's rows: group by ... select count(*), avg(x) ...;\n" \
-    "                        select a, b.c: only those fields of each)\n"             \
+    "                        select a, b.c: only those fields of each;\n"             \
+    "                        tags[*] = \"x\": any element of an array)\n"            \
     "  doc-get COLL ID       print a document as JSON\n"                              \
     "  doc-put COLL ID JSON  store a document\n"                                      \
     "  doc-insert COLL JSON  store a document under the next number id\n"            \

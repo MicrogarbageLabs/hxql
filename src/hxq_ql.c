@@ -406,9 +406,19 @@ static hxq_status deeper(ql *p, size_t at)
     return HXQ_OK;
 }
 
-/* A leaf made: in having, where its path began, checked at the end. */
-static hxq_status leaf_taken(ql *p, hxq_qn leaf, size_t pstart)
+/* A path with [*] where only a filter on documents may have one: the
+ * error at it; else HXQ_OK. */
+static hxq_status no_star(ql *p, size_t pstart, size_t plen, const char *msg)
 {
+    size_t at = hxq__path_star_at((const char *)p->s + pstart, plen);
+    return at == (size_t)-1 ? HXQ_OK : bad(p, pstart + at, msg);
+}
+
+/* A leaf made: in having, where its path began, checked at the end. */
+static hxq_status leaf_taken(ql *p, hxq_qn leaf, size_t pstart, size_t plen)
+{
+    if (p->in_having && no_star(p, pstart, plen, "[*] not in having") != HXQ_OK)
+        return HXQ_E_SYNTAX;
     if (p->in_having && (hxq__buf_put(&p->leaf_at, &leaf, sizeof leaf) != 0 ||
                          hxq__buf_put(&p->leaf_at, &pstart, sizeof pstart) != 0))
         return HXQ_E_NOMEM;
@@ -452,7 +462,7 @@ static hxq_status primary(ql *p, hxq_qn *out)
             return bad(p, p->i, "expected ')'");
         *out = hxq__q_leaf(p->q, HXQ__Q_EXISTS, HXQ_EQ, (const char *)p->s + pstart,
                            plen, NULL, 0, &perr);
-        return *out >= 0 ? leaf_taken(p, *out, pstart) : built(p, at, pstart, perr);
+        return *out >= 0 ? leaf_taken(p, *out, pstart, plen) : built(p, at, pstart, perr);
     }
     s = path_span(p, &pstart, &plen);
     if (s != HXQ_OK)
@@ -507,7 +517,7 @@ static hxq_status primary(ql *p, hxq_qn *out)
     if (s != HXQ_OK)
         return s;
     *out = hxq__q_leaf(p->q, kind, op, (const char *)p->s + pstart, plen, v, nv, &perr);
-    return *out >= 0 ? leaf_taken(p, *out, pstart) : built(p, at, pstart, perr);
+    return *out >= 0 ? leaf_taken(p, *out, pstart, plen) : built(p, at, pstart, perr);
 }
 
 static hxq_status expr_not(ql *p, hxq_qn *out)
@@ -605,6 +615,8 @@ static hxq_status order(ql *p)
             return s;
         if (hxq__buf_put(&p->ord_at, &pstart, sizeof pstart) != 0)
             return HXQ_E_NOMEM;
+        if (no_star(p, pstart, plen, "[*] only in a filter") != HXQ_OK)
+            return HXQ_E_SYNTAX;
         if (keyword(p, "desc"))
             desc = 1;
         else
@@ -629,6 +641,8 @@ static hxq_status group(ql *p)
         s = path_span(p, &pstart, &plen);
         if (s != HXQ_OK)
             return s;
+        if (no_star(p, pstart, plen, "[*] only in a filter") != HXQ_OK)
+            return HXQ_E_SYNTAX;
         s = hxq__query_group_n(p->q, (const char *)p->s + pstart, plen, &perr);
         if (s == HXQ_E_INVALID)
             return perr == (size_t)-1 ? bad(p, pstart, "name used twice")
@@ -684,6 +698,8 @@ static hxq_status select_(ql *p)
             s = path_span(p, &pstart, &plen);
             if (s != HXQ_OK)
                 return s;
+            if (no_star(p, pstart, plen, "[*] only in a filter") != HXQ_OK)
+                return HXQ_E_SYNTAX;
             if (hxq__buf_put(&p->fld_at, &pstart, sizeof pstart) != 0)
                 return HXQ_E_NOMEM;
             ws(p);
@@ -725,6 +741,8 @@ static hxq_status select_(ql *p)
             s = path_span(p, &pstart, &plen);
             if (s != HXQ_OK)
                 return s;
+            if (no_star(p, pstart, plen, "[*] only in a filter") != HXQ_OK)
+                return HXQ_E_SYNTAX;
         }
         if (!punct(p, ')'))
             return bad(p, p->i, "expected ')'");

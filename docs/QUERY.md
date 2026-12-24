@@ -117,14 +117,19 @@ selects every document.
 A path names a value inside a document, the same way everywhere in hxql:
 
 ```
-path     = segment { "." segment | "[" index "]" } | "[" index "]" { ... }
+path     = step0 { "." segment | "[" index "]" | "[*]" }
+step0    = segment | "[" index "]" | "[*]"
 segment  = name-byte { name-byte } | quoted
 quoted   = '"' { any byte but '"' and '\', or '\"', or '\\' } '"'
 index    = "0" | digit1-9 { digit }                        (at most 2^32 - 1)
 ```
 
-`a.b.c`, `items[2]`, `items[0].name`, `"odd.name".x`, `"order"`. No blanks
-inside a path. A quoted segment takes any bytes (it is how a reserved word,
+`a.b.c`, `items[2]`, `items[0].name`, `"odd.name".x`, `"order"`,
+`tags[*]`, `items[*].price`, `m[*][*]`. No blanks inside a path. `[*]` is
+each element of an array (Filters, below); only a filter takes a path
+with it: in `order by`, `group by`, `select` and `having` it is an error
+("[*] only in a filter", "[*] not in having"), and so it is from the C
+builders (`HXQ_E_INVALID`). A quoted `"[*]"` is a field so named. A quoted segment takes any bytes (it is how a reserved word,
 or a name with `.` or blanks in it, is written); only `\"` and `\\` are
 escapes there.
 
@@ -173,8 +178,21 @@ order on all values, which `order by` uses.
 
 A path that leads nowhere (a field that is not there, an index past the
 end, a step into something that is not a map or an array) is **missing**.
-Arrays are never searched: `tags = "a"` compares the whole `tags` value,
-and `tags[0] = "a"` its first element.
+Arrays are searched only by `[*]`: `tags = "a"` compares the whole `tags`
+value, `tags[0] = "a"` its first element, and `tags[*] = "a"` each of its
+elements.
+
+A path with `[*]` **reaches a set of values**: at each `[*]`, every element
+of the array there, and the rest of the path from each (`items[*].price`:
+each element's `price`, where it has one; `m[*][*]`: each element of each
+element). A `[*]` step into anything but an array reaches nothing, and
+so does one into an empty array: a value that is not an array is not
+taken as an array of one. A condition on such a path holds when **any**
+value it reaches satisfies it, as below for one value; `exists(p)` when
+it reaches any; and `p != v` is still exactly `not (p = v)`: no value it
+reaches equals `v`. Each condition stands alone: `items[*].a = 1 and
+items[*].b = 2` holds when one element has `a` 1 and another (or the
+same) `b` 2.
 
 * `path op value` is true when the value at `path` is present, has the
   same class as `value`, and compares as `op` says. Otherwise it is false.

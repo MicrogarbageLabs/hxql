@@ -584,7 +584,93 @@ hxq_status hxq__cbor_find(const uint8_t *doc, size_t n, const hxq_path *path,
     return HXQ_OK;
 }
 
+/* The values the path reaches from segment s on, from the item at at. */
+static hxq_status each_from(const uint8_t *doc, size_t n, const hxq_path *path, uint32_t s,
+                            size_t at, int (*fn)(void *, size_t, size_t), void *ctx,
+                            int *stopped)
+{
+    size_t k;
+    for (; s < path->nseg; s++) {
+        const hxq_pseg *seg = &path->seg[s];
+        hxq_chead h;
+        uint64_t i;
+        int found = 0;
+        if (hxq__cbor_head(doc + at, n - at, &h) != HXQ_OK)
+            return HXQ_E_INVALID;
+        if (seg->name ? h.major != 5 : h.major != 4)
+            return HXQ_OK; /* reaches nothing */
+        at += h.len;
+        if (seg->star) { /* each element, the rest of the path from it */
+            for (i = 0; i < h.arg; i++) {
+                hxq_status st = each_from(doc, n, path, s + 1, at, fn, ctx, stopped);
+                if (st != HXQ_OK || *stopped)
+                    return st;
+                if (hxq__cbor_size(doc + at, n - at, FIND_DEPTH, &k) != HXQ_OK)
+                    return HXQ_E_INVALID;
+                at += k;
+            }
+            return HXQ_OK;
+        }
+        if (!seg->name) {
+            if (seg->index >= h.arg)
+                return HXQ_OK;
+            for (i = 0; i < seg->index; i++) {
+                if (hxq__cbor_size(doc + at, n - at, FIND_DEPTH, &k) != HXQ_OK)
+                    return HXQ_E_INVALID;
+                at += k;
+            }
+            continue;
+        }
+        for (i = 0; i < h.arg && !found; i++) {
+            hxq_chead kh;
+            if (hxq__cbor_head(doc + at, n - at, &kh) != HXQ_OK || kh.major != 3 ||
+                kh.arg > n - at - kh.len)
+                return HXQ_E_INVALID;
+            found = kh.arg == seg->len &&
+                    memcmp(doc + at + kh.len, seg->name, seg->len) == 0;
+            at += kh.len + (size_t)kh.arg;
+            if (found)
+                break;
+            if (hxq__cbor_size(doc + at, n - at, FIND_DEPTH, &k) != HXQ_OK)
+                return HXQ_E_INVALID;
+            at += k;
+        }
+        if (!found)
+            return HXQ_OK;
+    }
+    if (hxq__cbor_size(doc + at, n - at, FIND_DEPTH, &k) != HXQ_OK)
+        return HXQ_E_INVALID;
+    *stopped = fn(ctx, at, k) != 0;
+    return HXQ_OK;
+}
+
+hxq_status hxq__cbor_each(const uint8_t *doc, size_t n, const hxq_path *path,
+                          int (*fn)(void *ctx, size_t at, size_t size), void *ctx,
+                          int *stopped)
+{
+    *stopped = 0;
+    return each_from(doc, n, path, 0, 0, fn, ctx, stopped);
+}
+
 /* ---- paths ------------------------------------------------------------------------ */
+
+size_t hxq__path_star_at(const char *text, size_t len)
+{
+    size_t i = 0;
+    while (i < len) {
+        if (text[i] == '"') { /* a quoted name: \" and \\ inside */
+            i++;
+            while (i < len && text[i] != '"')
+                i += text[i] == '\\' ? 2 : 1;
+            i++;
+            continue;
+        }
+        if (text[i] == '[' && i + 2 < len && text[i + 1] == '*' && text[i + 2] == ']')
+            return i;
+        i++;
+    }
+    return (size_t)-1;
+}
 
 static int name_byte(uint8_t c)
 {
@@ -615,8 +701,10 @@ hxq_status hxq__path_parse(hxq_mem *mem, const char *text, size_t len,
     if (!p)
         return HXQ_E_NOMEM;
     p->bytes = bytes;
+    p->nstar = 0;
     p->seg = (hxq_pseg *)(p + 1);
     names = (uint8_t *)(p->seg + len);
+    memset(p->seg, 0, len * sizeof(hxq_pseg));
 
     while (i < len) {
         hxq_pseg *seg = &p->seg[nseg];
@@ -625,6 +713,16 @@ hxq_status hxq__path_parse(hxq_mem *mem, const char *text, size_t len,
                 fail = i < len ? i : len;
                 goto bad;
             }
+        }
+        if (t[i] == '[' && i + 2 < len && t[i + 1] == '*' && t[i + 2] == ']') { /* [*] */
+            i += 3;
+            seg->name = NULL;
+            seg->len = 0;
+            seg->index = 0;
+            seg->star = 1;
+            p->nstar++;
+            nseg++;
+            continue;
         }
         if (t[i] == '[') { /* [index] */
             uint64_t v = 0;

@@ -469,6 +469,12 @@ static hxq_status add_path(hxq_mem *mem, hxq__cindex *x, const char *t, size_t n
     hxq_status s = hxq__path_parse(mem, t, n, &x->path[x->np], err_at);
     if (s != HXQ_OK)
         return s;
+    if (x->path[x->np]->nstar) { /* (an index of [*]: not yet) */
+        hxq__path_free(mem, x->path[x->np]);
+        if (err_at)
+            *err_at = hxq__path_star_at(t, n);
+        return HXQ_E_INVALID;
+    }
     for (i = 0; i < x->np; i++)
         if (hxq__path_eq(x->path[i], x->path[x->np])) {
             hxq__path_free(mem, x->path[x->np]);
@@ -658,7 +664,9 @@ hxq_status hxq__docs_ix_meta(hxq_docs *d, hxq__collection *c, const uint8_t *v,
     seg.name = name;
     seg.len = 7;
     seg.index = 0;
+    seg.star = 0;
     p.nseg = 1;
+    p.nstar = 0;
     p.seg = &seg;
     p.bytes = 0;
     s = hxq__cbor_find(v, n, &p, &at, &size);
@@ -1171,7 +1179,7 @@ int hxq__path_eq(const hxq_path *a, const hxq_path *b)
         return 0;
     for (i = 0; i < a->nseg; i++) {
         const hxq_pseg *x = &a->seg[i], *y = &b->seg[i];
-        if ((x->name == NULL) != (y->name == NULL))
+        if ((x->name == NULL) != (y->name == NULL) || x->star != y->star)
             return 0;
         if (x->name ? x->len != y->len || memcmp(x->name, y->name, x->len) != 0
                     : x->index != y->index)

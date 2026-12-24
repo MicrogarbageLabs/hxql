@@ -402,7 +402,7 @@ hxq_status hxq_query_status(const hxq_query *q)
 /* Parse text[0..len) into q->path: *idx. A bad path: HXQ_E_INVALID, and
  * *err_at (if not NULL) the offending byte. */
 static hxq_status add_path(hxq_query *q, const char *text, size_t len,
-                           uint32_t *idx, size_t *err_at)
+                           uint32_t *idx, size_t *err_at, int filter)
 {
     hxq_path *p;
     hxq_status s;
@@ -413,6 +413,12 @@ static hxq_status add_path(hxq_query *q, const char *text, size_t len,
     s = hxq__path_parse(q->mem, text, len, &p, err_at);
     if (s != HXQ_OK)
         return s;
+    if (p->nstar && !filter) { /* several values: only a filter takes them */
+        hxq__path_free(q->mem, p);
+        if (err_at)
+            *err_at = hxq__path_star_at(text, len);
+        return HXQ_E_INVALID;
+    }
     q->path[q->npath] = p;
     *idx = q->npath++;
     return HXQ_OK;
@@ -501,7 +507,7 @@ hxq_qn hxq__q_leaf(hxq_query *q, int kind, hxq_op op, const char *path,
         return HXQ_QN_ERROR;
     if (n && !v)
         return fail(q, HXQ_E_INVALID);
-    s = add_path(q, path, plen, &pi, path_err);
+    s = add_path(q, path, plen, &pi, path_err, 1);
     if (s != HXQ_OK)
         return fail(q, s);
     first = q->nval;
@@ -668,7 +674,7 @@ hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,
         return HXQ_E_BUSY;
     if (GROW(q, ord, cord, (uint64_t)q->nord + 1) != 0)
         return HXQ_E_NOMEM;
-    s = add_path(q, path, plen, &pi, path_err);
+    s = add_path(q, path, plen, &pi, path_err, 0);
     if (s != HXQ_OK)
         return s;
     q->ord[q->nord].path = pi;
@@ -770,7 +776,7 @@ hxq_status hxq__query_group_n(hxq_query *q, const char *path, size_t plen, size_
         return HXQ_E_BUSY;
     if (GROW(q, grp, cgrp, (uint64_t)q->ngrp + 1) != 0)
         return HXQ_E_NOMEM;
-    s = add_path(q, path, plen, &pi, path_err);
+    s = add_path(q, path, plen, &pi, path_err, 0);
     if (s != HXQ_OK)
         return s;
     s = add_name(q, path, plen, NULL, 0, NULL, 0, &off, &nlen);
@@ -812,7 +818,7 @@ hxq_status hxq__query_agg_n(hxq_query *q, int kind, const char *path, size_t ple
     if (GROW(q, agg, cagg, (uint64_t)q->nagg + 1) != 0)
         return HXQ_E_NOMEM;
     if (path) {
-        s = add_path(q, path, plen, &pi, path_err);
+        s = add_path(q, path, plen, &pi, path_err, 0);
         if (s != HXQ_OK)
             return s;
     }
@@ -866,7 +872,7 @@ hxq_status hxq__query_field_n(hxq_query *q, const char *path, size_t plen, const
         return HXQ_E_BUSY;
     if (GROW(q, fld, cfld, (uint64_t)q->nfld + 1) != 0)
         return HXQ_E_NOMEM;
-    s = add_path(q, path, plen, &pi, path_err);
+    s = add_path(q, path, plen, &pi, path_err, 0);
     if (s != HXQ_OK)
         return s;
     s = name ? add_name_as(q, name, nlen, NULL, 0, NULL, 0, &off, &len, 0)
@@ -1073,17 +1079,64 @@ static void operand(const hxq_query *q, uint32_t vi, const uint8_t **p, size_t *
 
 static void row_field(const uint8_t *p, uint32_t col, const uint8_t **item, uint32_t *n);
 
+/* Does the value f[0..size) satisfy leaf nd, != taken as = (its caller
+ * negates)? */
+static int leaf_holds(const hxq_query *q, const qnode *nd, const uint8_t *f, size_t size)
+{
+    const uint8_t *o;
+    size_t on;
+    uint32_t k;
+    int c;
+    if (nd->kind == N_EXISTS)
+        return 1;
+    if (nd->kind == N_IN) {
+        for (k = 0; k < nd->n; k++) {
+            operand(q, nd->a + k, &o, &on);
+            if (hxq__cbor_class(f) == hxq__cbor_class(o) && hxq__cbor_cmp(f, size, o, on) == 0)
+                return 1;
+        }
+        return 0;
+    }
+    operand(q, nd->a, &o, &on);
+    if (hxq__cbor_class(f) != hxq__cbor_class(o))
+        return 0;
+    c = hxq__cbor_cmp(f, size, o, on);
+    switch (nd->op) {
+    case HXQ_EQ:
+    case HXQ_NE: return c == 0;
+    case HXQ_LT: return c < 0;
+    case HXQ_LE: return c <= 0;
+    case HXQ_GT: return c > 0;
+    default:     return c >= 0;
+    }
+}
+
+typedef struct anyat
+{
+    const hxq_query *q;
+    const qnode *nd;
+    const uint8_t *doc;
+} anyat;
+
+static int any_holds(void *ctx, size_t at, size_t size)
+{
+    const anyat *a = (const anyat *)ctx;
+    return leaf_holds(a->q, a->nd, a->doc + at, size);
+}
+
 /* Does doc[0..n) satisfy node i? HXQ_E_INVALID if it is malformed. With
- * row (having), the values are that row's fields, which the paths name. */
+ * row (having), the values are that row's fields, which the paths name. A
+ * path with [*] reaches several values: a leaf holds when one of them
+ * satisfies it (!=: when none equals its value). */
 static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
                        size_t n, const uint8_t *row, int *out)
 {
     const qnode *nd = &q->node[i];
-    const uint8_t *f, *o;
-    size_t at, size, on;
+    const uint8_t *f;
+    size_t at, size;
     hxq_status s;
     uint32_t k;
-    int r, c;
+    int r, ne;
 
     switch (nd->kind) {
     case N_AND:
@@ -1113,52 +1166,32 @@ static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
     default:
         break;
     }
+    ne = nd->kind == N_CMP && nd->op == HXQ_NE;
     if (row) {
         uint32_t il;
         row_field(row, row_col(q, q->path[nd->path]), &f, &il);
         s = f ? HXQ_OK : HXQ_NOT_FOUND;
-        at = 0;
         size = il;
+    } else if (q->path[nd->path]->nstar) {
+        anyat a;
+        a.q = q;
+        a.nd = nd;
+        a.doc = doc;
+        s = hxq__cbor_each(doc, n, q->path[nd->path], any_holds, &a, &r);
+        *out = ne ? !r : r;
+        return s;
     } else {
         s = hxq__cbor_find(doc, n, q->path[nd->path], &at, &size);
         f = s == HXQ_OK ? doc + at : NULL;
     }
     if (s == HXQ_NOT_FOUND) {
-        *out = nd->kind == N_CMP && nd->op == HXQ_NE;
+        *out = ne;
         return HXQ_OK;
     }
     if (s != HXQ_OK)
         return s;
-    if (nd->kind == N_EXISTS) {
-        *out = 1;
-        return HXQ_OK;
-    }
-    if (nd->kind == N_IN) {
-        *out = 0;
-        for (k = 0; k < nd->n; k++) {
-            operand(q, nd->a + k, &o, &on);
-            if (hxq__cbor_class(f) == hxq__cbor_class(o) &&
-                hxq__cbor_cmp(f, size, o, on) == 0) {
-                *out = 1;
-                break;
-            }
-        }
-        return HXQ_OK;
-    }
-    operand(q, nd->a, &o, &on);
-    if (hxq__cbor_class(f) != hxq__cbor_class(o)) {
-        *out = nd->op == HXQ_NE;
-        return HXQ_OK;
-    }
-    c = hxq__cbor_cmp(f, size, o, on);
-    switch (nd->op) {
-    case HXQ_EQ: *out = c == 0; break;
-    case HXQ_NE: *out = c != 0; break;
-    case HXQ_LT: *out = c < 0; break;
-    case HXQ_LE: *out = c <= 0; break;
-    case HXQ_GT: *out = c > 0; break;
-    default:     *out = c >= 0; break;
-    }
+    r = leaf_holds(q, nd, f, size);
+    *out = ne ? !r : r;
     return HXQ_OK;
 }
 

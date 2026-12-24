@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is planned; milestone 55 is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -1968,3 +1968,55 @@ A declaration is an item of the metadata's `"indexes"` array (and of a checkpoin
     Mutation checks: 13 of 15 planted bugs caught. The two that survive cannot change a result: checking a value that is missing (the comparison already finds a missing value unequal), and comparing canonical tuples without their lengths (each value in a tuple carries its own, so no tuple is a prefix of another).
 
 Not in this phase: indexes on the elements of an array (multikey), partial indexes (on the documents a filter selects), answering a query from an index's keys alone (covering reads), using two indexes in one query, sorting a path of an index in descending order, unique among the documents that have not expired, and uniqueness across collections.
+
+## 29. Phase 23: array elements
+
+Decided (2026-12-24): Phase 23 lets queries look **inside arrays**: a path step `[*]` reaches each element, a condition on such a path holds when any value it reaches satisfies it, and **multikey indexes** (an entry for each value a document has there) answer those conditions. Today arrays are never searched (`tags = "a"` compares the whole array). The choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### The language (`docs/QUERY.md` changes with it)
+
+```
+tags[*] = "urgent"
+items[*].price > 100 and items[*].sku in ["a1", "b2"]
+exists(items[*].discount)
+matrix[*][*] = 0
+```
+
+* **`[*]` is a path step**, beside `[N]`: `segment { "." segment | "[" index "]" | "[*]" }`. A path may have several (`m[*][*]`, `a[*].b[*].c`); a quoted name `"[*]"` is still a field so named.
+* **A path with `[*]` reaches a set of values**: for each element of the array at that step, the rest of the path from it. A step into something that is not an array reaches nothing *(default; a scalar is not taken as a one-element array)*, and so does an empty array.
+* **Conditions on it are "any"**: `p op v` holds when some value `p` reaches has `v`'s class and compares as `op` says; `p in [...]` when some value equals one of them; `exists(p)` when it reaches any value. **`p != v` is still exactly `not (p = v)`**: true when no value it reaches equals `v`. Each condition stands alone: `items[*].a = 1 and items[*].b = 2` may be met by two different elements *(default; one element meeting several conditions is not in this phase)*.
+* **Only filters** take `[*]` *(default)*: in `order by`, `group by`, `select` (plain items and aggregates) and `having` a path with `[*]` names several values, and is an error at the path ("[*] only in a filter"; `HXQ_E_INVALID` from the C builders and `hxq_query_open`).
+* The C builders take the same paths: `hxq_q_cmp(q, "tags[*]", HXQ_EQ, v)`.
+
+### Multikey indexes
+
+* **`hxq_index_create(d, "posts", "tags[*]")`** declares one, and so does a compound index with one `[*]` path among its paths (`"author, tags[*]"`); **at most one `[*]` path an index** *(default)*, so a document's entries are one per value it has there, never a product. A unique index with a `[*]` path is `HXQ_E_INVALID` in this phase *(default)*.
+* **Entries**: for each distinct key among the values a document reaches at the `[*]` path (equal values have one key, so `[1, 1.0]` gives one entry), the keys of its other paths with it; a document that reaches no value there has one entry with that path missing, so that a compound index's other paths still find it.
+* **Format 10.0** (9.0 and more): a declaration may name a `[*]` path, which every reader before 10.0 refuses (as a bad path). `HXQ_OPEN_COMPOUND_INDEXES` now creates 10.0 *(default; it made 9.0 in milestones 53-54, as a clock went from 6.0 to 8.0)*, and a compaction with it converts a 9.0 file; declaring a `[*]` path below 10.0 is `HXQ_E_FORMAT`. Saved entries keep their form; there are just more of them. The tool's `--compound` follows.
+* **The planner** uses a multikey index for `=`, `in` and ranges on its `[*]` path (as a prefix's step, as any path), but **never for an order or an aggregate's index plan** (an end, rows in order, a run at a time) *(default)*: a document may come once for each of its values. So a cursor reading one keeps the record offsets of the documents it has read and passes over one met again (8 to 16 bytes a document, `HXQ_E_NOMEM` if they do not fit); the results are those of the query without the index, as always.
+
+### Milestones (each a separate commit)
+
+55. **`[*]` in queries**: the path step (parser, the builders' paths, documents' paths walked to a set of values), the meaning of each condition on it, the errors outside filters, `QUERY.md`, the tool's help. Tests:
+    * `tests/query_model.h` learns arrays of pool values at a new path and `[*]` paths into them (and into arrays of maps); `tests/query.c`'s random filters use them, in the QL too, with and without indexes (on the other paths), and in the expiring rounds; the allocation sweep runs one;
+    * `tests/ql.c`: the grammar (`[*]` beside `[N]`, several, a quoted `"[*]"`), every new error; `tests/cbor.c` or `tests/query.c`: paths that reach nothing (scalars, empty arrays, missing fields), nested arrays, `!=` and `not` against "any";
+    * `tests/docsnap.c`: a snapshot's queries with `[*]` against its moment.
+    Done. A path's step may be `[*]` (`hxq_pseg.star`, and each path counts its stars), `hxq__cbor_each` walks a document to every value a path reaches, and a leaf on such a path is tested against each (`src/hxq_query.c`: `leaf_holds`, the same test as for one value). Changes and findings:
+    * **`!=` is `not =` here too**: a leaf on a `[*]` path holds when one value satisfies it, `!=` when none equals its value, so `f and not f` still selects nothing.
+    * **The builders refuse `[*]` where several values cannot go** (orders, groups, aggregates, plain items) with `HXQ_E_INVALID` and keep the query as it was, so a QL error names the `[*]` itself; an index declaration refuses one until milestone 56, and a metadata naming one is corrupt.
+    * **`a.[0]` already parsed** as `a[0]`, so `a.[*]` is `a[*]`; the plan's grammar left that out.
+    * `tests/query_model.h` gains `qm_arrays`: off, nothing is drawn for arrays, so every older round's documents and queries are as they were.
+
+    Tests:
+    * `tests/query.c`: three rounds of random filters on documents with arrays (of values, of maps, or a scalar where an array may be), 473 filters with `[*]` among 1,200, each the model's, in the QL too; three rounds of the index test with them beside indexed paths; the allocation sweep runs a `[*]` filter on an index (its result worked out by hand);
+    * `tests/ql.c`: `array_elements` (26 filters over arrays, nested arrays, empty ones, scalars and a field named `"[*]"` (in an order, a group and a `having` too), the builders, an index of `tags[0]` never used for `tags[*]`), 10 new errors, the token soup;
+    * `tests/docsnap.c`: from round 20 documents have arrays, and the snapshots' queries and aggregates filter with `[*]`.
+
+    Mutation checks: 11 of 11 planted bugs caught, two only after tests were added for them (an index of `tags[0]` taken for `tags[*]`, and a quoted `"[*]"` refused where only a filter may have `[*]`).
+
+56. **Multikey indexes**: format 10.0, declarations with a `[*]` path, entries per value (upkeep, build, save, load, mapping through compactions), the planner and the cursors' passing over documents met again, the tool, README, AGENTS.md, an example (`examples/doc_tags.c`: posts with tags, `tags[*] = "x"` on an index of `tags[*]`, and `author, tags[*]`). Tests:
+    * `tests/query.c`: random filters with `[*]` on databases with multikey indexes (alone and in compound ones) against the model, plans counted;
+    * `tests/dindex.c`: the plans (each kind, never an order or an aggregate's index plan), documents with several values in one range or `in` list given once, values whose keys collide, empty arrays and scalars, each result a full read's; the declaration's errors (two `[*]` paths, unique, below 10.0);
+    * `tests/docckpt.c`, `tests/docshared.c`: multikey indexes saved, loaded, refreshed and mapped entry for entry a build's; `tests/docs.c`'s allocation sweep builds, queries and keeps one; `tests/crash.c`: a compaction converting to 10.0 under power cuts; `tests/format.c`: the 10.0 header; `tests/tool.c`.
+
+Not in this phase: one element meeting several conditions (`any(items, a = 1 and b = 2)`), `[*]` in orders, groups and selects (unwinding an array into rows), a scalar taken as a one-element array, multikey unique indexes, an order read from a multikey index, and more than one `[*]` path in an index.

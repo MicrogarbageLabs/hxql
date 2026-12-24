@@ -849,15 +849,19 @@ static void make_docs(hxq_docs *d)
 HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
 {
     static char want[8200], got[8200];
-    int round, t, checked = 0, nonempty = 0, parsed = 0, hidden = 0;
-    for (round = 0; round < 8; round++) {
-        /* rounds 4, 5 and 7: the ordered index built, so scans walk the
-         * collection's keys alone, in id order; 6 and 7: documents expire */
+    int round, t, checked = 0, nonempty = 0, parsed = 0, hidden = 0, starred = 0;
+    for (round = 0; round < 11; round++) {
+        /* rounds 4, 5, 7 and 10: the ordered index built, so scans walk the
+         * collection's keys alone, in id order; 6, 7 and 10: documents
+         * expire; 8 to 10: documents have arrays, filters [*] (milestone 55) */
         hxq_db *db;
         hxq_docs *d;
-        expiring = round >= 6;
+        expiring = round == 6 || round == 7 || round == 10;
+        qm_arrays = round >= 8;
         qm_now = 200;
-        db = open_ram_flags(round >= 4 && round != 6 ? HXQ_OPEN_ORDERED : 0);
+        db = open_ram_flags(round >= 4 && round != 6 && round != 8 && round != 9
+                                ? HXQ_OPEN_ORDERED
+                                : 0);
         d = docs_of(db);
         rng = 0x9E3779B9u ^ (uint32_t)round * 7919u;
         if (round >= 4)
@@ -880,6 +884,11 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
             HXREQUIRE_EQ_INT(hxq_query_where(q, f), HXQ_OK);
             for (i = 1; i <= nbind; i++)
                 HXREQUIRE_EQ_INT(hxq_query_bind(q, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+            for (i = 0; i < nmn; i++)
+                if (mn[i].kind <= M_EXISTS && mn[i].path >= NPATH) {
+                    starred++;
+                    break;
+                }
 
             /* the set it selects */
             m_set(model, m, 0, want, sizeof want);
@@ -992,11 +1001,14 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
         hxq_close(db);
     }
     expiring = 0;
-    hxtests_note("%d filters checked, %d of them selecting something; %d parsed from text",
-                 checked, nonempty, parsed);
+    qm_arrays = 0;
+    hxtests_note("%d filters checked, %d of them selecting something; %d parsed from text; "
+                 "%d with [*]",
+                 checked, nonempty, parsed, starred);
     hxtests_note("expired documents hidden, summed over the expiring rounds' queries: %d",
                  hidden);
     HXCHECK(hidden > 1000);
+    HXCHECK(starred > 400);
 }
 
 /* ---- indexes: the same results ----------------------------------------------------------- */
@@ -1081,6 +1093,7 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
         hxq_docs *d[2];
         int compound = round >= 6 ? round - 6 : -1;
         expiring = round == 4 || round == 5 || round == 8;
+        qm_arrays = round == 2 || round == 5 || round == 7; /* [*] beside indexed paths */
         qm_now = 200;
         db1 = open_ram_flags(round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0);
         db2 = open_ram_flags((round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0) |
@@ -1253,6 +1266,7 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
         hxq_close(db2);
     }
     expiring = 0;
+    qm_arrays = 0;
     hxtests_note("%d queries (%d through an index, %d of them in its order), %d writes",
                  queries, used, grouped, writes);
     hxtests_note("%d through an index of several paths, %d of them in its order", wide,
@@ -1784,7 +1798,7 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
 /* ---- allocation failure ------------------------------------------------------------------------ */
 
 static char exp_sorted[512], exp_plain[512], exp_scan[512], exp_rows[2048], exp_rows2[2048];
-static char exp_plans[3][1024], exp_m51[2][2048];
+static char exp_plans[3][1024], exp_m51[2][2048], exp_star[512];
 
 /* An aggregate cursor's rows, as JSON (hxq_doc_json), one after another;
  * a next or a conversion that ran out of memory is retried as drain does. */
@@ -1879,8 +1893,9 @@ static int qscript(long fail, int once, int record)
     for (i = 0; i < 30; i++) {
         char id[16], json[96];
         snprintf(id, sizeof id, "d%02d", i);
-        snprintf(json, sizeof json, "{\"a\":%d,\"b\":\"%s\",\"n\":{\"x\":%d},\"pad\":\"%0*d\"}",
-                 i % 7, i % 3 ? "x" : "y", i % 4, 1 + i % 40, 0);
+        snprintf(json, sizeof json,
+                 "{\"a\":%d,\"b\":\"%s\",\"n\":{\"x\":%d},\"t\":[%d,\"x\"],\"pad\":\"%0*d\"}",
+                 i % 7, i % 3 ? "x" : "y", i % 4, i % 5, 1 + i % 40, 0);
         putj(d, "c", id, json);
     }
     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "a"), HXQ_OK);
@@ -1967,6 +1982,25 @@ static int qscript(long fail, int once, int record)
                 HXCHECK_EQ_STR(out, exp_scan);
         }
         hxq_cursor_close(cur);
+    }
+    { /* [*] (milestone 55): a filter on array elements, on the index of a */
+        static const char text[] = "t[*] in [1, 3] and t[*] != \"z\" and a >= 2 order by n.x";
+        static char got[512];
+        hxq_query *q3 = NULL;
+        STEP(hxq_query_parse(d, text, sizeof text - 1, &q3, NULL, NULL));
+        if (s == HXQ_OK) {
+            STEP(hxq_query_open(d, "c", q3, &cur));
+            if (s == HXQ_OK) {
+                if (drain(cur, got, sizeof got, once, &nomems)) {
+                    if (record)
+                        snprintf(exp_star, sizeof exp_star, "%s", got);
+                    else if (once || c.failures == 0)
+                        HXCHECK_EQ_STR(got, exp_star);
+                }
+                hxq_cursor_close(cur);
+            }
+            HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
+        }
     }
     { /* aggregates (milestone 49): parsed, and built */
         static const char text[] =
@@ -2093,6 +2127,7 @@ HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
     hxtests_note("having: %s", exp_m51[1]);
     HXCHECK(strlen(exp_m51[0]) > 100 && strlen(exp_m51[1]) > 10);
     HXCHECK_EQ_STR(exp_plans[2], "{\"n\":30,\"count(*)\":30};");
+    HXCHECK_EQ_STR(exp_star, "d16,d13,d06,d18,d26,d03,d11,d23"); /* (worked out by hand) */
     for (once = 0; once < 2; once++) {
         for (fail = 0; fail < 5000; fail++)
             if (qscript(fail, once, 0))
