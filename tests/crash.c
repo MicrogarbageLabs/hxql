@@ -609,7 +609,8 @@ static char dallowed[DOC_MAXW + 1]; /* prefixes that end outside a transaction *
 static int dtxn_commits, dtxn_rollbacks, dtxn_open, doc_checkpoints, doc_from_ckpt;
 static int doc_compactions, doc_compaction_cut; /* in steps; cut in the middle */
 static int doc_kept, doc_loaded, doc_loaded_compacted; /* indexes (milestone 45) */
-static int doc_converted, doc_converted_cut, doc_wide_loaded; /* to 9.0 (milestone 53) */
+static int doc_converted, doc_converted_cut, doc_wide_loaded; /* to 10.0 (milestones 53, 56) */
+static int doc_multi_loaded; /* multikey indexes loaded after a cut (milestone 56) */
 static const char *const dcoll[2] = { "c", "cc" };
 
 /* The state after the first n writes: json[coll][id], "" if absent. */
@@ -742,8 +743,9 @@ static void doc_trial(uint32_t seed)
     int in_txn = 0, txn_from = 0, compacted = 0;
     int expiring = seed % 3 == 2; /* documents may expire: a clock, 8.0 */
     /* wide: made below 9.0, opened with HXQ_OPEN_COMPOUND_INDEXES; its
-     * first compaction converts it, then an index of two paths is
-     * declared (9.0 saves indexes as 7.0 does) */
+     * first compaction converts it to 10.0, then an index of two paths
+     * and a multikey one are declared (they are saved as 7.0's are); its
+     * documents have an array t */
     int wide = (seed >> 9) % 4 == 0, converted = 0;
     int saving = seed % 2 || expiring || wide; /* (8.0 is 7.0 and more) */
     uint64_t next[2] = { 1, 1 }, next_saved[2] = { 1, 1 };
@@ -773,8 +775,10 @@ static void doc_trial(uint32_t seed)
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
-    if (wide) /* not yet */
+    if (wide) { /* not yet */
         HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n, pad"), HXQ_E_FORMAT);
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_E_FORMAT);
+    }
     if (saving) { /* built now, so that it is kept up to date and saved */
         hxq_query *q = NULL;
         hxq_cursor *qc = NULL;
@@ -844,8 +848,9 @@ static void doc_trial(uint32_t seed)
                 } else {
                     HXCHECK_EQ_UINT(flags, 0);
                 }
-                if (wide && !converted) { /* 9.0 now: the index of two paths */
+                if (wide && !converted) { /* 10.0 now: two paths, and [*] */
                     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n, pad"), HXQ_OK);
+                    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
                     HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
                     converted = 1;
                     doc_converted++;
@@ -881,8 +886,15 @@ static void doc_trial(uint32_t seed)
         w->coll = (int)(rnd() % 2);
         w->del = 0;
         w->exp = expiring && rnd() % 2 ? (rnd() % 2 ? DOC_NOW / 2 : 2 * DOC_NOW) : 0;
-        snprintf(w->json, sizeof w->json, "{\"n\":%u,\"pad\":\"%0*d\"}", rnd() % 1000,
-                 (int)(rnd() % 20), 0);
+        {
+            uint32_t n = rnd() % 1000;
+            int padw = (int)(rnd() % 20);
+            if (wide) /* (two values, sometimes equal: one entry; canonical order) */
+                snprintf(w->json, sizeof w->json, "{\"n\":%u,\"t\":[%u,%u],\"pad\":\"%0*d\"}",
+                         n, n % 10, n % 7, padw, 0);
+            else
+                snprintf(w->json, sizeof w->json, "{\"n\":%u,\"pad\":\"%0*d\"}", n, padw, 0);
+        }
         if (r < 4) { /* delete one that may or may not be there */
             w->id = (int)(rnd() % DOC_IDS);
             doc_id(w->id, key, &kl);
@@ -959,12 +971,13 @@ static void doc_trial(uint32_t seed)
             if (flags & HXQ_INDEX_LOADED) {
                 HXCHECK_EQ_INT(hxq_index_check(d, "c", k), HXQ_OK);
                 doc_wide_loaded++;
+                doc_multi_loaded += k == 2;
             }
         }
-        if (wide) { /* 9.0 once the conversion's copy took over */
+        if (wide) { /* 10.0 once the conversion's copy took over */
             hxq_stats stt;
             HXREQUIRE_EQ_INT(hxq_get_stats(db, &stt), HXQ_OK);
-            HXCHECK_EQ_UINT(stt.format_major == 9, (uint32_t)(converted || cur != &live_m ||
+            HXCHECK_EQ_UINT(stt.format_major == 10, (uint32_t)(converted || cur != &live_m ||
                                                               compacted));
         }
         if (!index_order_matches(d, model))
@@ -993,10 +1006,11 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
                  "compaction's copy",
                  doc_kept, doc_loaded, doc_loaded_compacted);
     HXCHECK(doc_kept > 20 && doc_loaded > 50 && doc_loaded_compacted > 10);
-    hxtests_note("conversions to 9.0: %d finished, %d cut in the middle; %d indexes of two "
-                 "paths loaded after a cut",
-                 doc_converted, doc_converted_cut, doc_wide_loaded);
+    hxtests_note("conversions to 10.0: %d finished, %d cut in the middle; %d indexes of two "
+                 "paths or multikey loaded after a cut, %d of them multikey",
+                 doc_converted, doc_converted_cut, doc_wide_loaded, doc_multi_loaded);
     HXCHECK(doc_converted > 20 && doc_converted_cut > 10 && doc_wide_loaded > 10);
+    HXCHECK(doc_multi_loaded > 5);
     free(alt_m.data);
     hxtests_note("document transactions: %d committed, %d rolled back, %d open at the crash",
                  dtxn_commits, dtxn_rollbacks, dtxn_open);

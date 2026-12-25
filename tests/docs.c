@@ -853,12 +853,35 @@ HXTEST(random_against_model, .timeout_ms = 120000)
 
 /* ---- allocation failure ------------------------------------------------------------------- */
 
-/* Is the index of "odd" built? A compaction that cannot map it (memory)
- * does not keep it: the one failure that reports no HXQ_E_NOMEM. */
+/* How many indexes of "odd" are built? A compaction that cannot map one
+ * (memory) does not keep it: the one failure that reports no HXQ_E_NOMEM. */
 static int odd_built(hxq_docs *d)
 {
-    uint32_t flags = 0;
-    return hxq_index_state(d, "odd", 0, &flags, NULL) == HXQ_OK && (flags & HXQ_INDEX_BUILT);
+    uint32_t flags = 0, i;
+    int n = 0;
+    for (i = 0; hxq_index_state(d, "odd", i, &flags, NULL) == HXQ_OK; i++)
+        n += (flags & HXQ_INDEX_BUILT) != 0;
+    return n;
+}
+
+/* Drain a query in the QL over "odd". */
+static void drain(hxq_docs *d, const char *text, int *nomems)
+{
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    hxq_status s = hxq_query_parse(d, text, strlen(text), &q, NULL, NULL);
+    if (s == HXQ_OK)
+        s = hxq_query_open(d, "odd", q, &cur);
+    if (s == HXQ_OK) {
+        while ((s = hxq_cursor_next(cur, NULL, NULL, NULL, NULL)) == HXQ_OK)
+            ;
+        hxq_cursor_close(cur);
+    }
+    hxq_query_free(q);
+    if (s == HXQ_E_NOMEM)
+        (*nomems)++;
+    else
+        HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
 }
 
 static int script(long fail, int once, uint32_t flags)
@@ -902,7 +925,9 @@ static int script(long fail, int once, uint32_t flags)
             char id_s[16], json[96];
             snprintf(id_s, sizeof id_s, "doc-%d", i);
             snprintf(json, sizeof json,
-                     "{\"i\":%d,\"name\":\"a name long enough to grow buffers %d\"}", i, i);
+                     "{\"i\":%d,\"name\":\"a name long enough to grow buffers %d\","
+                     "\"t\":[%d,%d,%d]}",
+                     i, i, i % 3, i % 5, i % 3);
             STEP(hxq_doc_put_json(d, i % 2 ? "odd" : "even", id_s, (uint32_t)strlen(id_s),
                                   json, strlen(json), NULL));
         }
@@ -911,7 +936,11 @@ static int script(long fail, int once, uint32_t flags)
          * kept up to date, and through the compactions below */
         STEP(hxq_index_create(d, "odd", "i, name"));
         STEP(hxq_index_create(d, "odd", "name, i"));
+        /* and a multikey one (10.0, milestone 56): an entry per value */
+        STEP(hxq_index_create(d, "odd", "t[*]"));
         STEP(hxq_index_build(d, "odd"));
+        drain(d, "t[*] in [1, 2, 4] and i > 3", &nomems); /* a document met again */
+        drain(d, "t[*] >= 0 select count(*)", &nomems);
         {
             hxq_query *q = NULL;
             static const char text[] = "i > 3 and i < 30 order by i desc, name limit 5";
@@ -929,6 +958,7 @@ static int script(long fail, int once, uint32_t flags)
             hxq_query_free(q);
         }
         STEP(hxq_doc_put_json(d, "odd", "doc-7", 5, "{\"i\":7,\"name\":\"seven\"}", 22, NULL));
+        STEP(hxq_doc_put_json(d, "odd", "doc-9", 5, "{\"t\":[0,1,2,3,4,5,6,7,8]}", 25, NULL));
         STEP(hxq_index_drop(d, "odd", "name,i"));
         STEP(hxq_doc_get_json(d, "even", "doc-4", 5, &j, NULL));
         hxq_doc_free(d, j);
@@ -947,7 +977,7 @@ static int script(long fail, int once, uint32_t flags)
         {
             int built = odd_built(d);
             STEP(hxq_docs_compact(d));
-            if (s == HXQ_OK && built && !odd_built(d))
+            if (s == HXQ_OK && odd_built(d) < built)
                 nomems++; /* not mapped: not kept */
         }
         { /* and in steps, with a document written between them */
@@ -958,7 +988,7 @@ static int script(long fail, int once, uint32_t flags)
                 if (s == HXQ_OK)
                     built = odd_built(d);
                 STEP(hxq_docs_compact_step(d, 64, &done));
-                if (s == HXQ_OK && done && built && !odd_built(d))
+                if (s == HXQ_OK && done && odd_built(d) < built)
                     nomems++; /* not mapped: not kept */
                 if (s == HXQ_E_NOMEM && ++tries < 3)
                     s = HXQ_OK; /* the next step goes on */
@@ -978,6 +1008,12 @@ static int script(long fail, int once, uint32_t flags)
             snprintf(theirs, sizeof theirs, "%s", list(fresh));
             HXCHECK_EQ_STR(mine, theirs);
             hxq_docs_close(fresh);
+            { /* and each built index, entry for entry, a build's */
+                uint32_t iflags = 0, k;
+                for (k = 0; hxq_index_state(d, "odd", k, &iflags, NULL) == HXQ_OK; k++)
+                    if (iflags & HXQ_INDEX_BUILT)
+                        HXCHECK_EQ_INT(hxq_index_check(d, "odd", k), HXQ_OK);
+            }
             c.paused = 0;
         }
         HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);

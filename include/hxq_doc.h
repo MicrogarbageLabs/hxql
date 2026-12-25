@@ -165,16 +165,21 @@ hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
  * HXQ_OPEN_SAVE_INDEXES: hxq_index_state), kept up to date by every write
  * after that, and through hxq_docs_compact (7.0; else built again when
  * next wanted). Queries use an index on their own (docs/QUERY.md);
- * results never depend on it. The same paths again: HXQ_OK. HXQ_E_INVALID
- * for a bad name or path (or one path twice), HXQ_E_TOO_LARGE past 4
- * paths or 32 indexes in a collection, HXQ_E_FORMAT for several paths
- * below format 9.0 (compact with HXQ_OPEN_COMPOUND_INDEXES first). The
- * collection is made if it does not exist.
+ * results never depend on it. One path may step into arrays with [*]
+ * ("tags[*]", "author, tags[*]": a multikey index, format 10.0): an entry
+ * for each distinct value a document has there, used for =, in and
+ * ranges, never for an order. The same paths again: HXQ_OK.
+ * HXQ_E_INVALID for a bad name or path (one path twice, two with [*]),
+ * HXQ_E_TOO_LARGE past 4 paths or 32 indexes in a collection,
+ * HXQ_E_FORMAT for several paths below format 9.0, or [*] below 10.0
+ * (compact with HXQ_OPEN_COMPOUND_INDEXES first). The collection is made
+ * if it does not exist.
  */
 hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths);
 
 /*
- * The same, a unique index (format 9.0): no two documents of the
+ * The same, a unique index (format 9.0; never multikey: HXQ_E_INVALID for
+ * a path with [*]): no two documents of the
  * collection may hold one value at its paths (one combination, for
  * several), by the query's equality (1 and 1.0 are one value; null is a
  * value). A document missing any of the paths is not checked. Every put
@@ -208,8 +213,8 @@ hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
 #define HXQ_INDEX_UNIQUE 4u /* declared with hxq_index_create_unique */
 
 /* The i-th index of a collection: *flags (0: not built now, not unique) and, built,
- * its *entries (one per document). Either may be NULL. HXQ_NOT_FOUND past
- * the last. */
+ * its *entries (one per document; a multikey index's, one per distinct
+ * value of each). Either may be NULL. HXQ_NOT_FOUND past the last. */
 hxq_status hxq_index_state(hxq_docs *docs, const char *coll, uint32_t i, uint32_t *flags,
                            uint64_t *entries);
 

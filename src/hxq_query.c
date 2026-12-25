@@ -153,6 +153,9 @@ struct hxq_cursor
     struct ipos at;
     uint8_t peek[HXQ_IKEY_MAX]; /* the key ix_peek last saw */
     size_t kw, rw;       /* the index's key width; a run's (its first paths') */
+    int multi;           /* a multikey index: a document may come again */
+    uint64_t *seen;      /* ... the offsets of those read (0: a free slot), */
+    size_t nseen, cseen; /* a hash set of cseen slots (a power of 2) */
     const char *name;
     uint32_t nlen;
     hxq_buf val;         /* the candidate or result document */
@@ -1413,6 +1416,8 @@ static void cursor_free(hxq_cursor *c)
         hxq__free(mem, c->col, (size_t)c->q->nord * sizeof *c->col);
     if (c->r)
         hxq__free(mem, c->r, (size_t)c->cr * sizeof *c->r);
+    if (c->seen)
+        hxq__free(mem, c->seen, c->cseen * sizeof *c->seen);
     hxq__buf_free(&c->val);
     hxq__buf_free(&c->row);
     hxq__free(mem, c, sizeof *c);
@@ -1445,6 +1450,47 @@ static const uint8_t *ix_peek(hxq_cursor *c, uint64_t *off)
     return NULL;
 }
 
+/* A multikey index's documents read: is off among them? (Offsets are
+ * never 0: a record is after the header.) */
+static size_t seen_slot(const hxq_cursor *c, uint64_t off)
+{
+    size_t m = c->cseen - 1, i = (size_t)((off * 0x9E3779B97F4A7C15ull) >> 32) & m;
+    while (c->seen[i] != 0 && c->seen[i] != off)
+        i = (i + 1) & m;
+    return i;
+}
+
+static int seen_has(const hxq_cursor *c, uint64_t off)
+{
+    return c->cseen && c->seen[seen_slot(c, off)] == off;
+}
+
+/* Add off (not there): HXQ_E_NOMEM, the set as it was, if it cannot grow. */
+static hxq_status seen_add(hxq_cursor *c, uint64_t off)
+{
+    if (2 * (c->nseen + 1) > c->cseen) { /* at most half full */
+        size_t ncap = c->cseen ? 2 * c->cseen : 64, i;
+        uint64_t *old = c->seen, *ns;
+        size_t ocap = c->cseen;
+        if (ncap > (size_t)-1 / 2 / sizeof *ns)
+            return HXQ_E_NOMEM;
+        ns = (uint64_t *)hxq__alloc(c->d->mem, ncap * sizeof *ns);
+        if (!ns)
+            return HXQ_E_NOMEM;
+        memset(ns, 0, ncap * sizeof *ns);
+        c->seen = ns;
+        c->cseen = ncap;
+        for (i = 0; i < ocap; i++)
+            if (old[i])
+                c->seen[seen_slot(c, old[i])] = old[i];
+        if (old)
+            hxq__free(c->d->mem, old, ocap * sizeof *old);
+    }
+    c->seen[seen_slot(c, off)] = off;
+    c->nseen++;
+    return HXQ_OK;
+}
+
 /* The next candidate: its id and document (c->val). HXQ_NOT_FOUND at the
  * end. If there is no memory to read it, the source stays on it. An index
  * entry of an expired document is passed over as *id NULL: no candidate. */
@@ -1466,6 +1512,10 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
             c->src = SRC_SCAN;
             break;
         }
+        if (c->multi && seen_has(c, off)) { /* met again in a multikey index */
+            hxq__dix_next(c->ix, &c->at.p); /* (never walked backwards) */
+            continue;
+        }
         c->val.n = 0;
         s = hxq__db_read_live_at(c->d->db, off, c->key, &kl, c->val.p, (uint32_t)c->val.cap,
                                  &vl);
@@ -1480,6 +1530,11 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
             return s;
         if (s == HXQ_OK && !hxq__docs_in_coll(c->key, kl, c->name, c->nlen))
             return HXQ_E_CORRUPT; /* the index and the store disagree */
+        if (c->multi) {
+            hxq_status a = seen_add(c, off);
+            if (a != HXQ_OK)
+                return a; /* (the source stays on it) */
+        }
         c->val.n = vl;
         if (c->rev) {
             if (!hxq__dix_prev(c->ix, &c->at.p))
@@ -2544,7 +2599,7 @@ static void ix_score(const hxq_query *q, const hxq__cindex *x, uint32_t nord, ix
         if (p->j == 0)
             p->first = pos;
     }
-    if (nord) {
+    if (nord && !x->multi) { /* (a multikey index gives no order) */
         for (m = 0; m < x->np; m++)
             if (hxq__path_eq(q->path[q->ord[0].path], x->path[m]))
                 break;
@@ -2626,6 +2681,7 @@ static hxq_status use_index(hxq_cursor *c, hxq__collection *col, uint32_t i)
     c->src = SRC_INDEX;
     c->ix = col->ix[i].ix;
     c->ixtext = col->ix[i].text;
+    c->multi = col->ix[i].multi;
     return HXQ_OK;
 }
 
@@ -2707,7 +2763,7 @@ static hxq_status agg_plan(hxq_cursor *c, hxq__collection *col, int *done)
             const hxq__cindex *x = &col->ix[i];
             onlyat o;
             uint32_t k;
-            if (!usable(c, col, i))
+            if (!usable(c, col, i) || x->multi)
                 continue;
             for (m = 0; m < x->np && !hxq__path_eq(x->path[m], p); m++)
                 ;
@@ -2737,7 +2793,8 @@ static hxq_status agg_plan(hxq_cursor *c, hxq__collection *col, int *done)
         /* rows in the order of an index whose first path is the first
          * group path: one run's groups at a time */
         for (i = 0; i < col->nix; i++)
-            if (usable(c, col, i) && hxq__path_eq(q->path[q->grp[0].path], col->ix[i].path[0]))
+            if (usable(c, col, i) && !col->ix[i].multi &&
+                hxq__path_eq(q->path[q->grp[0].path], col->ix[i].path[0]))
                 break;
         if (i == col->nix)
             return HXQ_OK;

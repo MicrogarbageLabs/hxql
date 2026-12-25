@@ -99,7 +99,15 @@ its milestones in order, one commit each.
   runs random queries on them against the model; one-path plans must not
   change. `tests/docckpt.c`, `tests/docshared.c` and `tests/crash.c` carry
   them through checkpoints, refreshes, compactions (one converting a file
-  to 9.0) and power cuts, entry for entry a build's.
+  to 10.0) and power cuts, entry for entry a build's.
+- Multikey indexes (format 10.0): one path of an index may have `[*]`; a
+  document has an entry per distinct key of the values it reaches there
+  (one with it missing if none). `tests/dindex.c` pins their entries,
+  declarations and plans (never an order or an aggregate's index plan; a
+  document met again passed over), each a full read's; `tests/query.c`
+  runs random queries on them (`qm_arrays`), and `tests/docckpt.c`,
+  `tests/docshared.c`, `tests/docs.c` (its allocation sweep) and
+  `tests/crash.c` carry them entry for entry a build's.
 - `tests/unique.c` covers unique indexes (9.0): random writes against a
   model of which ones a unique index refuses (`HXQ_E_EXISTS`, the store
   and log unchanged), the documents a reference database's that took

@@ -1,4 +1,4 @@
-# hxql on-disk format, version 9.0
+# hxql on-disk format, version 10.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -30,17 +30,22 @@ is 7.0 and more. Version 9.0 lets a documents' index have **several
 paths** (and declares whether one is unique): its declaration is a map,
 which every reader before 9.0 refuses, and which a writer before 9.0
 would drop the next time it rewrote the metadata (Metadata, under
-Documents, below); 9.0 is 8.0 and more. Everything else is unchanged.
+Documents, below); 9.0 is 8.0 and more. Version 10.0 lets one path of an
+index step into arrays with `[*]` (a **multikey index**, with an entry
+for each value a document has there), which every reader before 10.0
+refuses as a bad path (Metadata, and Saved indexes, under Documents,
+below); 10.0 is 9.0 and more. Everything else is unchanged.
 hxql writes new databases as 4.1, as 5.0 when it is asked to compress
 values, as 7.0 when it is asked to save indexes, as 8.0 when it is given
-a clock (it wrote 6.0 then before 8.0 existed), or as 9.0 when it is
-asked for compound indexes. It still reads and writes every older file
-as what it is: 1.0 without markers, only 3.0 and later with transactions,
-1.0 to 3.0 without checkpoints or epochs, only 5.0 and later with
-compressed values, only 6.0 and later with expiring keys, only 8.0
-and later with expiring documents, and only 9.0 with declarations of
-several paths. Where the versions differ, this document says
-so.
+a clock (it wrote 6.0 then before 8.0 existed), or as 10.0 when it is
+asked for compound indexes (it wrote 9.0 then before 10.0 existed). It
+still reads and writes every older file as what it is: 1.0 without
+markers, only 3.0 and later with transactions, 1.0 to 3.0 without
+checkpoints or epochs, only 5.0 and later with compressed values, only
+6.0 and later with expiring keys, only 8.0 and later with expiring
+documents, only 9.0 and later with declarations of several paths, and
+only 10.0 with paths with `[*]` in declarations. Where the versions
+differ, this document says so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
 `src/hxq_db.c` (the scan and the index). `tests/format.c` pins the example
@@ -75,7 +80,7 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too; 9 for one whose indexes may have several paths (1, 2 or 3 for an older file) |
+| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too; 9 for one whose indexes may have several paths; 10 for one whose indexes may have a path with `[*]` (1, 2 or 3 for an older file) |
 | 10 | 2 | format minor | 1 for 4.1; 0 for 5.0, 6.0, 7.0, 8.0 and any older file |
 | 12 | 4 | flags | 0 |
 | 16 | 8 | epoch (4.1 and later) | 0 for a new database; reserved, 0, before 4.1 |
@@ -86,7 +91,7 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1 to 8, the format is unknown:
+3. If the major is anything other than 1 to 10, the format is unknown:
    refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
    newer major this way: a 2.0 reader would otherwise apply the writes of
    transactions that never committed.
@@ -569,7 +574,13 @@ paths (24 for one): each path's value's 16-byte key in turn (as the
 documents layer orders values: a class byte, then the value; a missing
 value is 16 zero bytes), then the document's record offset (u64), in
 order of key, then offset. Every offset is a document of the collection,
-before the checkpoint, whose values at the paths have those keys. A reader that starts from the checkpoint may build the
+before the checkpoint, whose values at the paths have those keys. In
+10.0, a multikey index (a path with `[*]`) has, for each document, an
+entry for each distinct key among the values that path reaches (the
+other paths' keys with it), or one with that path's key missing (16
+zero bytes) when it reaches none: no array there, or an empty one;
+entries of one document differ in their keys, so the order by key, then
+offset, is still strict. A reader that starts from the checkpoint may build the
 index from them, reading no document, and then apply the records after
 the checkpoint as for the rest. A reader before 7.0 refuses a sixth
 element (8.0 is 7.0 and more: the same). hxql saves the indexes built in the checkpoints of the stream
@@ -665,8 +676,14 @@ promises that no two documents of the collection hold one value at the
 paths (by `docs/QUERY.md`'s equality), none missing: a writer must refuse
 a write that would break it (hxql does, through its documents layer); a
 reader may take it as true. A reader before
-9.0 refuses a map. The indexes themselves are not stored: they are built
-in memory from the documents. Example, indexes on `a` and `n.x`:
+9.0 refuses a map. In 10.0 one path of a declaration (no more than one)
+may have `[*]` steps (`tags[*]`, `a, items[*].sku`): a multikey index,
+never unique (a map with one and `"unique": true` is corrupt). hxql
+writes a single such path as a text string, like any other; a reader
+before 10.0 refuses it as a path it cannot parse, and a 10.0 reader
+refuses two of them, or one in a unique index, as corrupt. The indexes
+themselves are not stored: they are built in memory from the documents.
+Example, indexes on `a` and `n.x`:
 
 ```
 value  a1 67 69 6e 64 65 78 65 73 82 61 61 63 6e 2e 78  {"indexes": ["a", "n.x"]}

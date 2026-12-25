@@ -1668,7 +1668,7 @@ HXTEST(compound_indexes)
     HXCHECK(strncmp(out_buf, "format 4\n", 9) == 0); /* until a compaction */
     HXREQUIRE_EQ_INT(run(NULL, "--compound", DB("ci.db"), "compact", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "info", NULL), 0);
-    HXCHECK(strncmp(out_buf, "format 9\n", 9) == 0);
+    HXCHECK(strncmp(out_buf, "format 10\n", 10) == 0);
     HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-create", "p", "a,b", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-create", "p", "a, b, c, d, e", NULL), 1);
     HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "collections", NULL), 0);
@@ -1695,12 +1695,46 @@ HXTEST(compound_indexes)
                        NULL),
                    0);
     HXCHECK_EQ_INT(run(NULL, DB("ci.db"), "index-drop", "p", "a, b", NULL), 0);
-    /* a new database made with the flag is 9.0 at once */
+    /* a new database made with the flag is 10.0 at once */
     fresh("ci2.db");
     HXREQUIRE_EQ_INT(run(NULL, "--compound", DB("ci2.db"), "index-create", "p", "a, b", NULL),
                      0);
     HXCHECK_EQ_INT(run(NULL, DB("ci2.db"), "info", NULL), 0);
-    HXCHECK(strncmp(out_buf, "format 9\n", 9) == 0);
+    HXCHECK(strncmp(out_buf, "format 10\n", 10) == 0);
+}
+
+/* Multikey indexes (milestone 56): an index of tags[*] on a 10.0
+ * database, listed, used by find (each post once), refused below 10.0. */
+HXTEST(multikey_indexes)
+{
+    static const char posts[] =
+        "{\"id\": \"p1\", \"doc\": {\"author\": \"ann\", \"tags\": [\"c\", \"db\", \"c\"]}}\n"
+        "{\"id\": \"p2\", \"doc\": {\"author\": \"bob\", \"tags\": [\"db\"]}}\n"
+        "{\"id\": \"p3\", \"doc\": {\"author\": \"ann\", \"tags\": []}}\n"
+        "{\"id\": \"p4\", \"doc\": {\"author\": \"ann\"}}\n";
+    fresh("mk.db");
+    fresh("mk_old.db");
+    HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);
+    HXCHECK(strstr(out_buf, "tags[*]: an entry per element") != NULL);
+    HXREQUIRE_EQ_INT(run(posts, DB("mk_old.db"), "import", "p", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("mk_old.db"), "index-create", "p", "tags[*]", NULL), 1);
+    HXCHECK(strstr(err_buf, "one of [*] (10.0)") != NULL);
+    HXREQUIRE_EQ_INT(run(posts, "--compound", DB("mk.db"), "import", "p", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("mk.db"), "index-create", "p", "tags[*]", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("mk.db"), "index-create", "p", "author, tags[*]", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("mk.db"), "index-create", "p", "tags[*], author[*]", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, "--unique", DB("mk.db"), "index-create", "p", "tags[*]", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("mk.db"), "collections", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "p 4\n  index tags[*]\n  index author, tags[*]\n");
+    HXCHECK_EQ_INT(run(NULL, DB("mk.db"), "find", "p", "tags[*] in [\"c\", \"db\"]", NULL), 0);
+    HXCHECK_EQ_STR(out_buf,
+                   "{\"id\": \"p1\", \"doc\": {\"tags\":[\"c\",\"db\",\"c\"],\"author\":\"ann\"}}\n"
+                   "{\"id\": \"p2\", \"doc\": {\"tags\":[\"db\"],\"author\":\"bob\"}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("mk.db"), "find", "p",
+                       "author = \"ann\" and tags[*] = \"db\" select count(*)", NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "{\"count(*)\":1}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("mk.db"), "check", NULL), 0);
 }
 
 /* --save-indexes (format 7.0): checkpoints keep the built indexes, which

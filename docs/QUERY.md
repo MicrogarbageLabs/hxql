@@ -397,6 +397,23 @@ otherwise ranges on an indexed path.
 
 `!=`, `exists`, `not` and conditions under an `or` do not use an index.
 
+A **multikey** index (format 10.0) has one path with `[*]`, at most one
+(`"tags[*]"`, `"author, tags[*]"`, `"items[*].sku"`): a document has an
+entry for each distinct key among the values that path reaches (`[1,
+1.0]` gives one), each with the keys of its other paths, or one entry
+with that path missing when it reaches nothing. Its conditions are those
+on the path as written: `tags[*] = "x"`, `tags[*] in [...]` and ranges on
+`tags[*]` use it, `tags = ...` and `tags[0] = ...` do not (nor does an
+index of `tags` or `tags[0]` serve `tags[*]`). It is planned as above for
+`=`, `in` and ranges on any of its paths, but **never for an order**, nor
+for an aggregate's index plan below (an end, rows in its order, a run at
+a time): a document may come once for each of its values. So a cursor
+reading one keeps the record offsets of the documents it has read (8 to
+16 bytes each, `HXQ_E_NOMEM` if they do not fit) and passes over one met
+again: a post tagged `c` and `db` comes once from `tags[*] in ["c",
+"db"]`. A multikey index is never unique (`HXQ_E_INVALID`); declaring one
+below 10.0 is `HXQ_E_FORMAT`, two `[*]` paths `HXQ_E_INVALID`.
+
 A **unique** index (`hxq_index_create_unique`, format 9.0) is planned as
 any other; it also refuses a write that would give two documents of its
 collection one value at its paths (one combination, for several), by
@@ -441,8 +458,9 @@ it has expired: an index holds an expired document until it is deleted,
 so its entry only costs a read.
 
 An index lives in memory, in an AVL tree (hxds' `hxds_tree`): 40 to 80
-bytes a document, as its pool doubles when it fills, and 16 to 32 more for
-each path of a compound index past the first. It is built from the
+bytes an entry, as its pool doubles when it fills, and 16 to 32 more for
+each path of a compound index past the first; an entry a document, or for
+a multikey index one for each distinct value it has there. It is built from the
 collection's documents the first time a query wants it (so that query may
 be slow, or `HXQ_E_NOMEM`), kept up to date by every write through the
 docs handle, and built again after `hxq_docs_compact`, after

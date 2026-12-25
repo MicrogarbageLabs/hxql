@@ -109,6 +109,8 @@ static const char *view(hxq_docs *d)
         run(d, nm, "s = \"b\" order by s", out, &at, sizeof out);
         at += (size_t)sprintf(out + at, "|");
         run(d, nm, "s = \"a\" and n < 25 order by n desc", out, &at, sizeof out);
+        at += (size_t)sprintf(out + at, "|");
+        run(d, nm, "t[*] in [1, 3] and s != \"c\" order by n", out, &at, sizeof out);
         at += (size_t)sprintf(out + at, ";");
     }
     return out;
@@ -138,10 +140,12 @@ static uint32_t rnd(void)
 }
 
 static const char *const colls[3] = { "c", "d", "e" };
-/* compound rounds (wide, format 9.0) declare indexes of two paths too */
-static const char *const paths[4] = { "n", "s", "n, s", "s, n" };
+/* compound rounds (wide, format 10.0) declare indexes of two paths too,
+ * and multikey ones (their documents may have an array t) */
+static const char *const paths[6] = { "n", "s", "n, s", "s, n", "t[*]", "s, t[*]" };
 static int wide;
-static int wide_checked; /* indexes of two paths checked entry by entry */
+static int wide_checked;  /* indexes of two paths checked entry by entry */
+static int multi_checked; /* ... multikey ones */
 
 /* One random step of a writer. */
 static void step(hxq_db *db, hxq_docs *w, int *in_txn, int *syncs)
@@ -150,7 +154,15 @@ static void step(hxq_db *db, hxq_docs *w, int *in_txn, int *syncs)
     const char *c = colls[rnd() % 3];
     char id[8], j[64];
     sprintf(id, "i%u", rnd() % 12);
-    if (k < 40) {
+    if (k < 40 && wide && rnd() % 2) { /* an array t: 0 to 3 values, some equal */
+        uint32_t m = rnd() % 4, e;
+        int at = sprintf(j, "{\"n\":%u,\"s\":\"%c\",\"t\":[", rnd() % 40,
+                         (char)('a' + rnd() % 3));
+        for (e = 0; e < m; e++)
+            at += sprintf(j + at, "%s%u", e ? "," : "", rnd() % 5);
+        sprintf(j + at, "]}");
+        HXREQUIRE_EQ_INT(put(w, c, id, j), HXQ_OK);
+    } else if (k < 40) {
         sprintf(j, "{\"n\":%u,\"s\":\"%c\"}", rnd() % 40, (char)('a' + rnd() % 3));
         HXREQUIRE_EQ_INT(put(w, c, id, j), HXQ_OK);
     } else if (k < 50) {
@@ -160,9 +172,9 @@ static void step(hxq_db *db, hxq_docs *w, int *in_txn, int *syncs)
         hxq_status s = hxq_doc_delete(w, c, id, (uint32_t)strlen(id));
         HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
     } else if (k < 65) {
-        HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % (wide ? 4 : 2)]), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % (wide ? 6 : 2)]), HXQ_OK);
     } else if (k < 67) {
-        hxq_status s = hxq_index_drop(w, c, paths[rnd() % (wide ? 4 : 2)]);
+        hxq_status s = hxq_index_drop(w, c, paths[rnd() % (wide ? 6 : 2)]);
         HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
     } else if (k < 68) {
         hxq_status s = hxq_coll_drop(w, c);
@@ -272,6 +284,7 @@ static int same_indexes(hxq_docs *fast, hxq_docs *full)
             HXREQUIRE_EQ_UINT(a.n, b.n);
             HXREQUIRE(a.n == 0 || memcmp(a.p, b.p, a.n) == 0);
             wide_checked += fast->c[i].ix[j].np > 1;
+            multi_checked += fast->c[i].ix[j].multi;
             n++;
         }
     }
@@ -299,7 +312,7 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
     char fastv[1 << 15];
     uint32_t seed;
     int compared = 0, loaded = 0, same = 0;
-    wide_checked = 0;
+    wide_checked = multi_checked = 0;
     for (seed = 1; seed <= 11; seed++) {
         /* 9 to 11: compound indexes, 9.0 (which saves them as 7.0 does) */
         hxq_db *db = NULL;
@@ -315,7 +328,7 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
                                    every, NULL, &db, &w),
                          HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-        HXCHECK_EQ_UINT(st.format_major, wide ? 9 : 7);
+        HXCHECK_EQ_UINT(st.format_major, wide ? 10 : 7);
         for (i = 0; i < 1200; i++) {
             step(db, w, &in_txn, &syncs);
             if (i % 20 == 7 && !in_txn)
@@ -356,7 +369,8 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
     hxtests_note("%d opens compared; %d indexes loaded from checkpoints, %d of them checked "
                  "entry by entry (%d of two paths)",
                  compared, loaded, same, wide_checked);
-    HXCHECK(wide_checked > 30);
+    hxtests_note("%d multikey indexes checked entry for entry", multi_checked);
+    HXCHECK(wide_checked > 30 && multi_checked > 30);
     HXCHECK(compared >= 100 && loaded > 100 && same >= loaded);
 }
 
@@ -725,7 +739,7 @@ HXTEST(compound_saved_section_golden)
     HXREQUIRE_EQ_INT(ram.read(ram.ctx, 0, img, (size_t)size), 0);
     HXREQUIRE_EQ_INT(hxq_docs_close(d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
-    HXCHECK_EQ_UINT(img[8], 9); /* the header's major */
+    HXCHECK_EQ_UINT(img[8], 10); /* the header's major */
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &copy), HXQ_OK);
     HXREQUIRE_EQ_INT(copy.append(copy.ctx, img, (size_t)size, &off), 0);
     o.storage = &copy;
@@ -1175,6 +1189,7 @@ static int checked_built(hxq_docs *d)
                 HXCHECK_EQ_INT(hxq_index_check(d, nm, j), HXQ_OK);
                 HXREQUIRE_EQ_INT(hxq_index_at(d, nm, j, &ip), HXQ_OK);
                 wide_checked += strchr(ip, ',') != NULL;
+                multi_checked += strstr(ip, "[*]") != NULL;
                 n++;
             }
     }
@@ -1207,7 +1222,7 @@ HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
     char want[1 << 15];
     uint32_t seed;
     int compactions = 0, kept = 0, stepped = 0, loaded = 0;
-    wide_checked = 0;
+    wide_checked = multi_checked = 0;
     for (seed = 1; seed <= 8; seed++) {
         /* 7 and 8: compound indexes (9.0 keeps them as 7.0 does) */
         hxq_db *db = NULL;
@@ -1268,7 +1283,8 @@ HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
     hxtests_note("%d compactions (%d in several steps): %d indexes kept, %d loaded from "
                  "their checkpoints, each checked against a build (%d checks of two paths)",
                  compactions, stepped, kept, loaded, wide_checked);
-    HXCHECK(wide_checked > 30);
+    hxtests_note("%d multikey indexes checked against a build", multi_checked);
+    HXCHECK(wide_checked > 30 && multi_checked > 30);
     HXCHECK(compactions > 100 && stepped > 30 && kept > 100 && loaded == kept);
 }
 

@@ -731,6 +731,7 @@ static void docs_free(hxq_docs *d)
     hxq__buf_free(&d->json);
     hxq__buf_free(&d->old);
     hxq__buf_free(&d->other);
+    hxq__buf_free(&d->mk);
     hxq__buf_free(&d->sect);
     hxq__free(d->mem, d, sizeof *d);
 }
@@ -880,6 +881,7 @@ hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out)
     hxq__buf_init(&d->json, mem);
     hxq__buf_init(&d->old, mem);
     hxq__buf_init(&d->other, mem);
+    hxq__buf_init(&d->mk, mem);
     hxq__buf_init(&d->sect, mem);
     d->key = (uint8_t *)hxq__alloc(mem, d->max_key);
     d->ikeys = (uint8_t *)hxq__alloc(mem, IKEYS_BYTES);
@@ -1236,9 +1238,14 @@ static hxq_status index_create(hxq_docs *docs, const char *coll, const char *pat
         hxq__ix_decl_free(docs->mem, &t);
         return HXQ_E_BUSY;
     }
-    if (hxq__ix_wide(&t) && hxq__db_major(docs->db) < HXQ_FORMAT_INDEXES) {
+    if (unique && t.multi) {
         hxq__ix_decl_free(docs->mem, &t);
-        return HXQ_E_FORMAT; /* several paths, or unique: a 9.0 database */
+        return HXQ_E_INVALID; /* (a multikey unique index: not in this phase) */
+    }
+    if ((hxq__ix_wide(&t) && hxq__db_major(docs->db) < HXQ_FORMAT_INDEXES) ||
+        (t.multi && hxq__db_major(docs->db) < HXQ_FORMAT_MULTIKEY)) {
+        hxq__ix_decl_free(docs->mem, &t);
+        return HXQ_E_FORMAT; /* several paths, or unique: 9.0; [*]: 10.0 */
     }
     s = coll_make(docs, coll, nlen, &idx, &made);
     if (s != HXQ_OK) {

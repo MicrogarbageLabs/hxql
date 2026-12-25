@@ -983,7 +983,7 @@ HXTEST(compound_declarations)
                                     'q', 'u', 'e', 0xF4 };
 
     HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-    HXCHECK_EQ_UINT(st.format_major, 9);
+    HXCHECK_EQ_UINT(st.format_major, 10);
     HXCHECK_EQ_INT(hxq_index_create(d, "c", "a"), HXQ_OK);
     HXCHECK_EQ_INT(hxq_index_create(d, "c", "a,n.x"), HXQ_OK);
     HXCHECK_EQ_INT(hxq_get(db, mkey, 3, v, sizeof v, &vl), HXQ_OK);
@@ -1050,6 +1050,11 @@ HXTEST(bad_compound_declarations_are_corrupt)
         { "three entries", { PFX, 0xA3, PATHS, 0x81, 0x61, 'a', UNIQ, 0xF4, 0x61, 'z', 0xF4 }, 31, 0 },
         { "cut short", { PFX, 0xA2, PATHS, 0x82, 0x61, 'a', 0x61, 'b', UNIQ }, 29, 0 },
         { "a list in a text", { PFX, 0x64, 'a', ',', ' ', 'b' }, 16, 0 },
+        /* multikey (milestone 56): one [*] path, never unique */
+        { "two [*] paths", { PFX, 0xA1, PATHS, 0x82, 0x64, 't', '[', '*', ']', 0x64, 'u', '[',
+                             '*', ']' }, 28, 0 },
+        { "[*] and unique", { PFX, 0xA2, PATHS, 0x81, 0x64, 't', '[', '*', ']', UNIQ, 0xF5 },
+          31, 0 },
     };
 #undef PFX
 #undef PATHS
@@ -1136,14 +1141,14 @@ HXTEST(compound_kept_and_converted)
     HXCHECK_EQ_INT(hxq_index_create(d, "p", "a, b"), HXQ_E_FORMAT);
     HXCHECK_EQ_INT(hxq_docs_compact(d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-    HXCHECK_EQ_UINT(st.format_major, 9);
+    HXCHECK_EQ_UINT(st.format_major, 10);
     HXCHECK_EQ_INT(hxq_index_create(d, "p", "a, b"), HXQ_OK);
     HXCHECK_EQ_STR(ql(d, "p", "a = 1 order by b", plan), "3,2");
     HXCHECK_EQ_STR(plan, "index a, b mode 2 ranges 1");
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 
-    /* reopened without the flag: still 9.0, declared, and compacted it stays */
+    /* reopened without the flag: still 10.0, declared, and compacted it stays */
     o.flags = 0;
     o.clock = NULL;
     HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
@@ -1152,7 +1157,7 @@ HXTEST(compound_kept_and_converted)
     HXCHECK_EQ_INT(hxq_index_create(d, "p", "b, a"), HXQ_OK);
     HXCHECK_EQ_INT(hxq_docs_compact(d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-    HXCHECK_EQ_UINT(st.format_major, 9);
+    HXCHECK_EQ_UINT(st.format_major, 10);
     HXCHECK_EQ_STR(ql(d, "p", "b > 1 and a = 1 order by b desc", plan), "2,3");
     HXCHECK_EQ_STR(plan, "index a, b mode 2 ranges 1");
     HXCHECK_EQ_STR(ql(d, "p", "b = 1", plan), "1");
@@ -1277,6 +1282,410 @@ HXTEST(compound_plans)
         }
         if (strlen(plain) < 3 && strstr(q, "in []") == NULL && strstr(q, "< \"x\"") == NULL)
             hxtests_note("%s: few results (%s)", q, plain);
+    }
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+/* ---- multikey indexes (milestone 56) --------------------------------------------- */
+
+/* Rewrite the header of the file at p as major (its CRC with it). */
+static void set_major(const char *p, uint8_t major)
+{
+    uint8_t h[32];
+    uint32_t crc;
+    FILE *f = fopen(p, "r+b");
+    HXREQUIRE(f != NULL);
+    HXREQUIRE(fread(h, 1, sizeof h, f) == sizeof h);
+    h[8] = major;
+    h[9] = 0;
+    crc = hxq__crc32c(0, h, 28);
+    h[28] = (uint8_t)crc;
+    h[29] = (uint8_t)(crc >> 8);
+    h[30] = (uint8_t)(crc >> 16);
+    h[31] = (uint8_t)(crc >> 24);
+    HXREQUIRE(fseek(f, 0, SEEK_SET) == 0);
+    HXREQUIRE(fwrite(h, 1, sizeof h, f) == sizeof h);
+    fclose(f);
+}
+
+static uint32_t major_of(hxq_db *db)
+{
+    hxq_stats st;
+    HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+    return st.format_major;
+}
+
+/* Declarations: one [*] path an index (several steps in it), never unique,
+ * only from 10.0; kept as written, a single path still a text. */
+HXTEST(multikey_declarations)
+{
+    hxq_db *db = open_ram9(), *old = open_ram();
+    hxq_docs *d = docs_of(db), *od = docs_of(old);
+    uint8_t v[128];
+    uint32_t vl = 0;
+    static const uint8_t mkey[] = { 0, 'm', 'c' };
+    /* {"indexes": ["t[*]", {"paths": ["a", "m[*][*].x"], "unique": false}]} */
+    static const uint8_t want[] = { 0xA1, 0x67, 'i', 'n', 'd', 'e', 'x', 'e', 's', 0x82,
+                                    0x64, 't', '[', '*', ']', 0xA2, 0x65, 'p', 'a', 't',
+                                    'h', 's', 0x82, 0x61, 'a', 0x69, 'm', '[', '*', ']',
+                                    '[', '*', ']', '.', 'x', 0x66, 'u', 'n', 'i', 'q',
+                                    'u', 'e', 0xF4 };
+    const hxq__collection *c = NULL;
+
+    HXCHECK_EQ_UINT(major_of(db), 10);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, m[*][*].x"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_get(db, mkey, 3, v, sizeof v, &vl), HXQ_OK);
+    HXCHECK(vl == sizeof want && memcmp(v, want, vl) == 0);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t[*], a"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t"), HXQ_OK);    /* the array itself */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t[0]"), HXQ_OK); /* its first element */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "\"[*]\""), HXQ_OK); /* a field */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", " t [*] "), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t.[*]"), HXQ_OK); /* (t[*]: there already) */
+    HXCHECK_EQ_STR(indexes(d, "c"), "t[*]|a, m[*][*].x|t[*], a|t|t[0]|\"[*]\"|");
+    HXREQUIRE_EQ_INT(hxq__docs_coll(d, "c", &c), HXQ_OK);
+    HXCHECK(c->ix[0].multi && c->ix[1].multi && c->ix[2].multi);
+    HXCHECK(!c->ix[3].multi && !c->ix[4].multi && !c->ix[5].multi);
+    /* errors: two [*] paths, unique, below 10.0 */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t[*], u[*]"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, t[*], b.c[*].d"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create_unique(d, "c", "t[*]"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create_unique(d, "c", "a, t[*]"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_index_create_unique(d, "d", "t[*]"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "d", NULL), HXQ_NOT_FOUND); /* not made */
+    HXCHECK_EQ_INT(hxq_index_create(od, "c", "t[*]"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_index_create(od, "c", "t[*], u[*]"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_coll_info(od, "c", NULL), HXQ_NOT_FOUND);
+    /* dropped by its text, any spelling */
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "a,m[*][*].\"x\""), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "t[*]"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "t[*]"), HXQ_NOT_FOUND);
+    HXCHECK_EQ_STR(indexes(d, "c"), "t[*], a|t|t[0]|\"[*]\"|");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    d = docs_of(db); /* read back */
+    HXCHECK_EQ_STR(indexes(d, "c"), "t[*], a|t|t[0]|\"[*]\"|");
+    HXREQUIRE_EQ_INT(hxq__docs_coll(d, "c", &c), HXQ_OK);
+    HXCHECK(c->ix[0].multi && !c->ix[1].multi);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(od), HXQ_OK);
+    hxq_close(db);
+    hxq_close(old);
+}
+
+/* A file at 9.0 (made 10.0, its header set back): no [*] index; it stays
+ * 9.0 through compactions without the flag, and becomes 10.0 with it. */
+HXTEST(multikey_needs_10)
+{
+    const char *p = test_path("mk9.db");
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE | HXQ_OPEN_COMPOUND_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    putj(d, "c", "1", "{\"a\":1,\"t\":[1,2]}");
+    putj(d, "c", "2", "{\"a\":2,\"t\":[2,3]}");
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, t"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    set_major(p, 9);
+
+    o.flags = 0;
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    HXCHECK_EQ_UINT(major_of(db), 9);
+    HXCHECK_EQ_STR(indexes(d, "c"), "a, t|");
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, t[0]"), HXQ_OK); /* 9.0 still has these */
+    HXCHECK_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    HXCHECK_EQ_UINT(major_of(db), 9);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+
+    o.flags = HXQ_OPEN_COMPOUND_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    HXCHECK_EQ_UINT(major_of(db), 9); /* (the flag converts at a compaction) */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    HXCHECK_EQ_UINT(major_of(db), 10);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
+    HXCHECK_EQ_STR(ql(d, "c", "t[*] = 2", NULL), "1,2");
+    HXCHECK_EQ_STR(ql(d, "c", "t[*] = 3", NULL), "2");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+
+    o.flags = 0; /* 10.0 stays so */
+    HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    HXCHECK_EQ_INT(hxq_docs_compact(d), HXQ_OK);
+    HXCHECK_EQ_UINT(major_of(db), 10);
+    HXCHECK_EQ_STR(indexes(d, "c"), "a, t|a, t[0]|t[*]|");
+    HXCHECK_EQ_STR(ql(d, "c", "t[*] = 1", NULL), "1");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+/* The keys of every entry of c's index i, "class:first byte" each, in
+ * order, with the document's id: "k@id ...". */
+static const char *entries_of(hxq_docs *d, const char *coll, uint32_t i)
+{
+    static char out[4096];
+    static const uint8_t first[HXQ_IKEY_MAX] = { 0 };
+    const hxq__collection *c = NULL;
+    hxq__ixpos p;
+    uint8_t k[HXQ_IKEY_MAX];
+    uint64_t off;
+    size_t at = 0;
+    out[0] = 0;
+    HXREQUIRE_EQ_INT(hxq__docs_coll(d, coll, &c), HXQ_OK);
+    HXREQUIRE(c->ix[i].ix != NULL);
+    p = hxq__dix_lower(c->ix[i].ix, first);
+    while (hxq__dix_at(c->ix[i].ix, p, k, &off)) {
+        static uint8_t key[1024], val[1024];
+        uint32_t kl = 0, vl = 0, j;
+        size_t w = hxq__dix_width(c->ix[i].ix);
+        HXREQUIRE_EQ_INT(hxq__db_read_at(d->db, off, key, &kl, val, sizeof val, &vl), HXQ_OK);
+        for (j = 0; j < w; j += HXQ_IKEY)
+            at += (size_t)snprintf(out + at, sizeof out - at, "%s%u:%02x", j ? "/" : "", k[j],
+                                   k[j + 1]);
+        at += (size_t)snprintf(out + at, sizeof out - at, "@%.*s ", (int)(kl - 4),
+                               (const char *)key + 4);
+        hxq__dix_next(c->ix[i].ix, &p);
+    }
+    return out;
+}
+
+/* Entries: one per distinct key of the values reached (equal values, and
+ * values whose keys collide, one); one with the value missing when none
+ * is reached (no field, an empty array, a scalar); kept by writes. */
+HXTEST(multikey_entries)
+{
+    hxq_db *db = open_ram9();
+    hxq_docs *d = docs_of(db);
+    uint64_t n = 0;
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "a, t[*].v"), HXQ_OK);
+    putj(d, "c", "p", "{\"a\":1,\"t\":[2,1,2.0,1]}");
+    putj(d, "c", "q", "{\"a\":1,\"t\":[]}");
+    putj(d, "c", "r", "{\"a\":2,\"t\":\"x\"}");
+    putj(d, "c", "s", "{\"a\":2}");
+    putj(d, "c", "u", "{\"a\":3,\"t\":[\"abcdefghijklmnopq1\",\"abcdefghijklmnopq2\",[1],"
+                      "{\"v\":true},{\"v\":true},{\"w\":1}]}");
+    HXCHECK_EQ_STR(ql(d, "c", "t[*] >= 0", NULL), "p"); /* builds them */
+    /* classes: 0 missing, 1 null, 2 bool, 3 number, 4 text, 5 bytes, 6 array, 7 map */
+    HXCHECK_EQ_STR(entries_of(d, "c", 0), "0:00@q 0:00@r 0:00@s 3:bf@p 3:c0@p 4:61@u 6:00@u "
+                                          "7:00@u ");
+    HXCHECK_EQ_STR(entries_of(d, "c", 1), "3:bf/0:00@p 3:bf/0:00@q 3:c0/0:00@r 3:c0/0:00@s "
+                                          "3:c0/2:01@u ");
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, NULL, &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 8);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 1), HXQ_OK);
+    /* the colliding texts: one entry, the filter tells them apart */
+    HXCHECK_EQ_STR(ql(d, "c", "t[*] = \"abcdefghijklmnopq2\"", NULL), "u");
+    HXCHECK_EQ_STR(ql(d, "c", "t[*] = \"abcdefghijklmnopq3\"", NULL), "");
+    /* rewrites and deletes take every entry with them */
+    putj(d, "c", "p", "{\"a\":1,\"t\":[3]}");
+    HXCHECK_EQ_INT(hxq_doc_delete(d, "c", "u", 1), HXQ_OK);
+    putj(d, "c", "q", "{\"a\":1,\"t\":[1,1]}");
+    HXCHECK_EQ_STR(entries_of(d, "c", 0), "0:00@r 0:00@s 3:bf@q 3:c0@p ");
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 1), HXQ_OK);
+    HXCHECK_EQ_STR(ql(d, "c", "t[*] = 1", NULL), "q");
+    HXCHECK_EQ_STR(ql(d, "c", "t[*] in [1, 3, 2]", NULL), "p,q");
+    HXCHECK_EQ_STR(ql(d, "c", "not exists(t[*])", NULL), "r,s");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+/* A document with many values when the index's pool is nearly full: a
+ * write (or a build) makes room for every one of its entries, at each
+ * fill of the pool around its first doubling. */
+HXTEST(multikey_pool_grows)
+{
+    int n, built;
+    for (built = 0; built < 2; built++)
+        for (n = 40; n < 140; n++) {
+            hxq_db *db = open_ram9();
+            hxq_docs *d = docs_of(db);
+            uint64_t entries = 0;
+            int i;
+            if (!built) { /* kept up to date by the writes */
+                HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+            }
+            for (i = 0; i < n; i++) {
+                char id[16], json[32];
+                snprintf(id, sizeof id, "a%03d", i);
+                snprintf(json, sizeof json, "{\"t\":[%d]}", i);
+                putj(d, "c", id, json);
+            }
+            putj(d, "c", "many", "{\"t\":[1000,1001,1002,1003,1004,1005,1006,1007,1008,1009,"
+                                 "1010,1011,1012,1013,1014,1015,1016,1017,1018,1019]}");
+            if (built) { /* built from them */
+                HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+            }
+            HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, NULL, &entries), HXQ_OK);
+            HXCHECK_EQ_UINT(entries, (uint64_t)n + 20);
+            HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+            HXCHECK_EQ_STR(ql(d, "c", "t[*] = 1019", NULL), "many");
+            HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+            hxq_close(db);
+        }
+}
+
+/* Documents for the plans: arrays of numbers with repeats, of maps,
+ * empty ones, scalars, none, and texts whose keys collide. */
+static void multikey_docs(hxq_docs *d, const char *coll)
+{
+    int i;
+    for (i = 0; i < 60; i++) {
+        char id[16], json[160];
+        snprintf(id, sizeof id, "d%02d", i);
+        switch (i % 7) {
+        case 0:
+            snprintf(json, sizeof json, "{\"a\":%d}", i % 4);
+            break;
+        case 1:
+            snprintf(json, sizeof json, "{\"a\":%d,\"t\":[]}", i % 4);
+            break;
+        case 2:
+            snprintf(json, sizeof json, "{\"a\":%d,\"t\":%d}", i % 4, i % 5);
+            break;
+        case 3:
+            snprintf(json, sizeof json,
+                     "{\"a\":%d,\"t\":[1,1.0,\"abcdefghijklmnopq%d\",\"abcdefghijklmnopq%d\"]}",
+                     i % 4, i % 3, (i + 1) % 3);
+            break;
+        case 4:
+            snprintf(json, sizeof json, "{\"a\":%d,\"t\":[{\"v\":%d},{\"v\":%d},{}]}", i % 4,
+                     i % 5, (i * 3) % 5);
+            break;
+        default:
+            snprintf(json, sizeof json, "{\"a\":%d,\"t\":[%d,%d,%d]}", i % 4, i % 5,
+                     (i * 3) % 5, i % 5);
+            break;
+        }
+        putj(d, coll, id, json);
+    }
+}
+
+/* Which plan, with indexes "t[*]", "a, t[*]", "a", "t[*].v, a" (in that
+ * order): a multikey index for =, in and ranges on any of its paths, never
+ * for an order or an aggregate's index plan; a document met again in it
+ * comes once, and every result is a full read's. */
+HXTEST(multikey_plans)
+{
+    static const struct
+    {
+        const char *q, *plan;
+    } cases[] = {
+        { "t[*] = 1", "index t[*] mode 0 ranges 1" },
+        { "t[*] = 1.0", "index t[*] mode 0 ranges 1" },
+        { "t[*] != 1", NULL },
+        { "not t[*] = 1", NULL },
+        { "t[*] in [1, 3, 4]", "index t[*] mode 0 ranges 3" },
+        { "t[*] in [1, 1.0]", "index t[*] mode 0 ranges 1" },
+        { "t[*] in []", "index t[*] mode 0 ranges 0" },
+        { "t[*] > 1", "index t[*] mode 0 ranges 1" },
+        { "t[*] >= 0 and t[*] < 3", "index t[*] mode 0 ranges 1" },
+        { "t[*] > 3 and t[*] < 1", "index t[*] mode 0 ranges 0" },
+        { "t[*] > \"abcdefghijklmnopq0\"", "index t[*] mode 0 ranges 1" },
+        { "t[*] = \"abcdefghijklmnopq2\"", "index t[*] mode 0 ranges 1" },
+        { "t[*] = 2 and a = 2", "index a, t[*] mode 0 ranges 1" },
+        { "a in [1, 2] and t[*] in [1, 4]", "index a, t[*] mode 0 ranges 4" },
+        { "a = 3 and t[*] > 0", "index a, t[*] mode 0 ranges 1" },
+        { "a = 1", "index a, t[*] mode 0 ranges 1" }, /* (a tie: the first declared) */
+        { "a > 1", "index a, t[*] mode 0 ranges 1" },
+        { "t[*].v = 3", "index t[*].v, a mode 0 ranges 1" },
+        { "t[*].v in [0, 3] and a = 1", "index t[*].v, a mode 0 ranges 2" },
+        { "exists(t[*].v)", NULL },
+        { "t = 2", NULL }, /* the whole value: no index of t */
+        { "t[0] = 1", NULL },
+        /* orders: never from a multikey index */
+        { "t[*] = 1 order by a", "index t[*] mode 1 ranges 1" },
+        { "a = 1 order by a", "index a mode 2 ranges 1" },
+        { "order by a desc limit 5", "index a mode 2 ranges 1" },
+        { "t[*] > 2 order by a desc limit 4 offset 1", "index a mode 2 ranges 1" },
+        { "a = 2 and t[*] = 4 order by t", "index a, t[*] mode 1 ranges 1" },
+        /* aggregates: a multikey index only to find the documents */
+        { "t[*] = 1 select count(*)", "index t[*] mode 3 ranges 1" },
+        { "t[*] in [1, 4] select count(*), sum(a)", "index t[*] mode 3 ranges 2" },
+        { "a > 1 select max(a)", "index a mode 4 ranges 1" },
+        { "a = 1 select max(a)", "index a, t[*] mode 3 ranges 1" },
+        { "select count(distinct a)", "index a mode 7 ranges 1" },
+        { "group by a select count(*)", "index a mode 5 ranges 1" },
+        { "t[*] = 4 group by a select count(*)", "index t[*] mode 3 ranges 1" },
+        { "a = 1 and t[*] = 1 select count(distinct a)", "index a, t[*] mode 3 ranges 1" },
+    };
+    /* with the multikey ones alone, nothing an order or an aggregate's
+     * index plan could take */
+    static const struct
+    {
+        const char *q, *plan;
+    } alone[] = {
+        { "order by a", NULL },
+        { "select max(a)", NULL },
+        { "group by a select count(*)", NULL },
+        { "select count(distinct a)", NULL },
+        { "a = 1 select max(a)", "index a, t[*] mode 3 ranges 1" },
+        { "a = 1 order by a", "index a, t[*] mode 1 ranges 1" },
+        { "a = 1 group by a select count(*)", "index a, t[*] mode 3 ranges 1" },
+        { "t[*] = 1 or t[*] = 2", NULL },
+    };
+    hxq_db *db = open_ram9();
+    hxq_docs *d = docs_of(db);
+    static char plain[65536];
+    char plan[160];
+    size_t k;
+    multikey_docs(d, "t");
+    multikey_docs(d, "u"); /* no indexes */
+    multikey_docs(d, "m"); /* multikey indexes alone */
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "t[*]"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "a, t[*]"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "a"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "t[*].v, a"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "m", "a, t[*]"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "m", "t[*]"), HXQ_OK);
+    for (k = 0; k < sizeof cases / sizeof cases[0] + sizeof alone / sizeof alone[0]; k++) {
+        int is_alone = k >= sizeof cases / sizeof cases[0];
+        size_t a = k - sizeof cases / sizeof cases[0];
+        const char *q = is_alone ? alone[a].q : cases[k].q;
+        const char *want = is_alone ? alone[a].plan : cases[k].plan;
+        const char *coll = is_alone ? "m" : "t";
+        int agg = strstr(q, "select") != NULL, mode, nr;
+        if (agg) { /* the rows; the plan from ql, which plans the same */
+            snprintf(plain, sizeof plain, "%s", rows(d, "u", q, &mode, &nr));
+            HXCHECK_EQ_STR(rows(d, coll, q, &mode, &nr), plain);
+            ql(d, coll, q, plan);
+        } else {
+            snprintf(plain, sizeof plain, "%s", ql(d, "u", q, NULL));
+            HXCHECK_EQ_STR(ql(d, coll, q, plan), plain);
+        }
+        if (want ? strcmp(plan, want) != 0 : strncmp(plan, "scan", 4) != 0) {
+            hxtests_note("%s: %s", q, plan);
+            HXCHECK(0);
+        }
+        if (strlen(plain) < 3 && strstr(q, "in []") == NULL && strstr(q, "< 1") == NULL)
+            hxtests_note("%s: few results (%s)", q, plain);
+    }
+    /* documents in a range or an in list several times come once */
+    HXCHECK_EQ_STR(ql(d, "t", "t[*] in [0, 1, 2, 3, 4] and a = 1", plan),
+                   ql(d, "u", "exists(t[*]) and a = 1", NULL));
+    HXCHECK_EQ_STR(plan, "index a, t[*] mode 0 ranges 5");
+    {
+        int mode, nr;
+        snprintf(plain, sizeof plain, "%s",
+                 rows(d, "u", "exists(t[*]) and t[*] >= 0 select count(*)", &mode, &nr));
+        HXCHECK_EQ_STR(rows(d, "t", "t[*] >= 0 select count(*)", &mode, &nr), plain);
+        HXCHECK_EQ_INT(mode, 3);
+        hxtests_note("every document with a number in t, once: %s", plain);
     }
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     hxq_close(db);

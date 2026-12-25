@@ -66,10 +66,11 @@ typedef enum hxq_status
                                    prefix iteration) at open, not when
                                    first wanted */
 #define HXQ_OPEN_COMPOUND_INDEXES 0x200u /* the documents' indexes may have
-                                     several paths (format 9.0: a new
-                                     database is created so, and a
-                                     compaction converts one; 9.0 is 8.0
-                                     and more) */
+                                     several paths, or one with [*]
+                                     (format 10.0: a new database is
+                                     created so, and a compaction
+                                     converts one; 10.0 is 9.0 and more,
+                                     9.0 8.0 and more) */
 
 /* Limits. The defaults apply when an option is 0; the caps are hard. */
 #define HXQ_DEFAULT_MAX_KEY   (1u << 10) /* 1 KiB */

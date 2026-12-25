@@ -267,6 +267,7 @@ typedef struct hxq__cindex
     hxq_path *path[HXQ_IX_PATHS]; /* path[0..np) */
     uint32_t np;
     int unique;       /* (format 9.0) */
+    int multi;        /* a path has [*] (format 10.0): an entry per value */
     hxq__dix *ix;     /* NULL until built */
     int loaded;       /* ix came from a checkpoint's saved entries */
     hxq__dix *mapped; /* ix at the offsets of a compaction's copy, while
@@ -300,6 +301,7 @@ struct hxq_docs
     hxq_buf old;      /* the document a write replaces (index upkeep) */
     hxq_buf other;    /* another document a unique index's check reads */
     uint8_t *ikeys;   /* 2 * HXQ_MAX_INDEXES keys: old and new, per index */
+    hxq_buf mk;       /* ... a multikey index's: old ones, then new ones */
     int txn;          /* a transaction is open */
     hxq__collection *saved; /* the collections as they were at its begin */
     uint32_t nsaved;
@@ -377,6 +379,13 @@ int hxq__ix_same(const hxq__cindex *a, const hxq__cindex *b);
 int hxq__ix_wide(const hxq__cindex *x);
 /* The keys of a document's values at x's paths: 16 bytes each, into k. */
 hxq_status hxq__ikeys_doc(const uint8_t *doc, size_t n, const hxq__cindex *x, uint8_t *k);
+/* The keys of a document's entries in x, appended to b in order, each
+ * once: one (as hxq__ikeys_doc), or for a multikey index one for each
+ * distinct key of the values its [*] path reaches (one with that path
+ * missing if none). *count of them; b as it was on a failure (HXQ_E_NOMEM,
+ * HXQ_E_INVALID). */
+hxq_status hxq__ikeys_all(const uint8_t *doc, size_t n, const hxq__cindex *x, hxq_buf *b,
+                          size_t *count);
 /* Read c's metadata value (at open). HXQ_E_CORRUPT if it is not one. */
 hxq_status hxq__docs_ix_meta(hxq_docs *d, hxq__collection *c, const uint8_t *v,
                              size_t n);
@@ -390,6 +399,9 @@ typedef struct hxq__ixchange
     int any;      /* some index is built */
     int had_old;
     uint64_t old_off;
+    /* a multikey index i: its old keys (nold[i]), then its new ones, at
+     * d->mk.p + mat[i] */
+    size_t mat[HXQ_MAX_INDEXES], nold[HXQ_MAX_INDEXES], nnew[HXQ_MAX_INDEXES];
 } hxq__ixchange;
 hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
                                 const uint8_t *key, uint32_t klen,

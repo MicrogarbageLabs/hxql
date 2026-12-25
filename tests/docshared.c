@@ -114,6 +114,8 @@ static const char *view(hxq_docs *d)
         run(d, nm, "s = \"b\" or n = 3 order by n", out, &at, sizeof out);
         at += (size_t)sprintf(out + at, "|");
         run(d, nm, "s = \"a\" and n < 25 order by n desc", out, &at, sizeof out);
+        at += (size_t)sprintf(out + at, "|");
+        run(d, nm, "t[*] in [1, 3] and s != \"c\" order by n", out, &at, sizeof out);
         at += (size_t)sprintf(out + at, ";");
     }
     return out;
@@ -130,6 +132,8 @@ static int built_now(const hxq_docs *d)
             n += d->c[i].ix[j].ix != NULL;
     return n;
 }
+
+static int multi_compared; /* multikey indexes (milestone 56) */
 
 /* Every index built in both r and w (the same file, synced) has the same
  * entries. Returns how many were compared. */
@@ -155,6 +159,7 @@ static int same_indexes(hxq_docs *r, hxq_docs *w)
             HXREQUIRE(!a.nomem && !b.nomem);
             HXREQUIRE_EQ_UINT(a.n, b.n);
             HXREQUIRE(a.n == 0 || memcmp(a.p, b.p, a.n) == 0);
+            multi_compared += r->c[i].ix[j].multi;
             n++;
         }
     }
@@ -296,7 +301,8 @@ static uint32_t rnd(void)
 
 static int loaded_runs, compared_ix, at_once, at_once_ix;
 
-/* wide: compound indexes too (9.0, which saves them as 7.0 does) */
+/* wide: compound and multikey indexes too (10.0, which saves them as 7.0
+ * does), and documents with an array t */
 static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions)
 {
     (void)compactions; /* none on Windows */
@@ -304,7 +310,7 @@ static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions
     int synced = 1, compacted = 0, fresh = 0, kept = 0, refresh_next = 0;
     static char at_sync[1 << 15];
     static const char *const colls[3] = { "c", "d", "e" };
-    static const char *const paths[4] = { "n", "s", "n, s", "s, n" };
+    static const char *const paths[6] = { "n", "s", "n, s", "s, n", "t[*]", "s, t[*]" };
     const char *p = test_path("docshared3.db");
     hxq_db *wdb = NULL, *rdb = NULL;
     hxq_docs *w = NULL, *r = NULL;
@@ -323,7 +329,15 @@ static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions
         sprintf(id, "i%u", rnd() % 12);
         if (k < 76)
             synced = 0; /* (a write, or a transaction's end) */
-        if (k < 40) {
+        if (k < 40 && wide && rnd() % 2) { /* an array t: 0 to 3 values, some equal */
+            uint32_t m = rnd() % 4, e;
+            int at = sprintf(j, "{\"n\":%u,\"s\":\"%c\",\"t\":[", rnd() % 40,
+                             (char)('a' + rnd() % 3));
+            for (e = 0; e < m; e++)
+                at += sprintf(j + at, "%s%u", e ? "," : "", rnd() % 5);
+            sprintf(j + at, "]}");
+            HXREQUIRE_EQ_INT(put(w, c, id, j), HXQ_OK);
+        } else if (k < 40) {
             sprintf(j, "{\"n\":%u,\"s\":\"%c\"}", rnd() % 40, (char)('a' + rnd() % 3));
             HXREQUIRE_EQ_INT(put(w, c, id, j), HXQ_OK);
         } else if (k < 50) {
@@ -333,9 +347,9 @@ static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions
             hxq_status s = hxq_doc_delete(w, c, id, (uint32_t)strlen(id));
             HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
         } else if (k < 65) {
-            HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % (wide ? 4 : 2)]), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % (wide ? 6 : 2)]), HXQ_OK);
         } else if (k < 67) {
-            hxq_status s = hxq_index_drop(w, c, paths[rnd() % (wide ? 4 : 2)]);
+            hxq_status s = hxq_index_drop(w, c, paths[rnd() % (wide ? 6 : 2)]);
             HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
         } else if (k < 68) {
             hxq_status s = hxq_coll_drop(w, c);
@@ -425,7 +439,9 @@ HXTEST(random_runs_against_the_writer, .timeout_ms = 300000)
                  loaded_runs, compared_ix);
     hxtests_note("%d refreshes right after a compaction (7.0), with %d indexes from its copy",
                  at_once, at_once_ix);
+    hxtests_note("%d multikey indexes compared with the writer's", multi_compared);
     HXCHECK(refreshes > 800);
+    HXCHECK(multi_compared > 30);
 #ifndef _WIN32
     HXCHECK(loaded_runs > 5 && compared_ix > 5);
     HXCHECK(at_once > 10 && at_once_ix > 30);

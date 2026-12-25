@@ -758,9 +758,9 @@ HXTEST(array_elements)
     HXCHECK_EQ_STR(ql(d, "a", "exists(\"[*]\") order by \"[*]\" desc"), "p8");
     HXCHECK_EQ_STR(rows(d, "a", "group by \"[*]\" select count(*) having \"[*]\" = 1"),
                    "{\"\\\"[*]\\\"\":1,\"count(*)\":1};");
-    /* no index of [*] yet (milestone 56); one of an element is not one of
-     * each element */
-    HXCHECK_EQ_INT(hxq_index_create(d, "a", "tags[*]"), HXQ_E_INVALID);
+    /* an index of [*] only from 10.0 (milestone 56); one of an element is
+     * not one of each element */
+    HXCHECK_EQ_INT(hxq_index_create(d, "a", "tags[*]"), HXQ_E_FORMAT);
     HXCHECK_EQ_INT(hxq_index_create(d, "a", "\"[*]\""), HXQ_OK);
     HXCHECK_EQ_INT(hxq_index_create(d, "a", "tags[0]"), HXQ_OK);
     HXCHECK_EQ_STR(ql(d, "a", "tags[*] = \"b\""), "p1,p2");

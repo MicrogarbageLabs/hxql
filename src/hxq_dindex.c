@@ -23,6 +23,11 @@
  * keys holds every document whose value is in the range, and perhaps
  * some others, which the query's filter then drops.
  *
+ * Multikey indexes (format 10.0): one path of an index may have [*]. A
+ * document then has an entry for each distinct key among the values it
+ * reaches there (the other paths' keys with it), or one with that path
+ * missing if it reaches none; so it may be in a range several times.
+ *
  * Public domain (CC0). No warranty.
  */
 #include "hxq_doc_internal.h"
@@ -166,16 +171,20 @@ static void dix_free(hxq_mem *mem, hxq__dix *x)
     hxq__free(mem, x, sizeof *x);
 }
 
-/* Room for one insert: a free node, the pool doubled if it is full. */
-static hxq_status dix_reserve(hxq_mem *mem, hxq__dix *x)
+/* Room for `need` inserts: free nodes, the pool doubled until there are. */
+static hxq_status dix_reserve_n(hxq_mem *mem, hxq__dix *x, size_t need)
 {
-    size_t cap = hxds_tree_capacity(&x->t), ncap, nbytes;
+    size_t cap = hxds_tree_capacity(&x->t), cnt = hxds_tree_count(&x->t), ncap, nbytes;
     uint8_t *np;
-    if (!hxds_tree_full(&x->t))
+    if (cap - cnt >= need)
         return HXQ_OK;
-    ncap = cap * 2;
+    for (ncap = cap; ncap - cnt < need;) {
+        if (ncap > (size_t)-1 / 2)
+            return HXQ_E_NOMEM;
+        ncap *= 2;
+    }
     /* checked before the realloc, so the grow below cannot refuse */
-    if (ncap <= cap || ncap >= HXDS_TREE_NIL || ncap > (size_t)-1 / (x->t.stride))
+    if (ncap >= HXDS_TREE_NIL || ncap > (size_t)-1 / (x->t.stride))
         return HXQ_E_NOMEM;
     nbytes = hxds_tree_pool_bytes(ncap, x->w + 8);
     np = (uint8_t *)hxq__realloc(mem, x->pool, x->bytes, nbytes);
@@ -185,6 +194,12 @@ static hxq_status dix_reserve(hxq_mem *mem, hxq__dix *x)
     x->bytes = nbytes;
     hxds_tree_grow(&x->t, np, nbytes);
     return HXQ_OK;
+}
+
+/* Room for one insert. */
+static hxq_status dix_reserve(hxq_mem *mem, hxq__dix *x)
+{
+    return dix_reserve_n(mem, x, 1);
 }
 
 /* After dix_reserve: cannot fail (the offset makes every entry new). */
@@ -302,11 +317,12 @@ static hxq_status fill(hxq_docs *d, const hxq__collection *c, hxq__cindex *const
 {
     uint32_t i;
     hxq_iter *it = NULL;
-    hxq_buf v;
+    hxq_buf v, keys;
     const void *kp;
     uint32_t kl, vl;
     hxq_status s;
     hxq__buf_init(&v, d->mem);
+    hxq__buf_init(&keys, d->mem);
     s = hxq__docs_iter(d, c->name, c->len, 1, &it); /* expired ones too */
     while (s == HXQ_OK && (s = hxq_iter_next(it, &kp, &kl, &vl)) == HXQ_OK) {
         uint64_t off = hxq__iter_offset(it);
@@ -319,22 +335,24 @@ static hxq_status fill(hxq_docs *d, const hxq__collection *c, hxq__cindex *const
         }
         s = hxq_iter_value(it, v.p, vl, &vl);
         for (i = 0; s == HXQ_OK && i < n; i++) {
-            uint8_t k[HXQ_IKEY_MAX];
+            size_t cnt, e;
             if (!fresh[i])
                 continue;
-            s = hxq__ikeys_doc(v.p, vl, xs[i], k);
+            keys.n = 0;
+            s = hxq__ikeys_all(v.p, vl, xs[i], &keys, &cnt);
             if (s == HXQ_E_INVALID)
                 s = HXQ_E_CORRUPT;
             if (s == HXQ_OK)
-                s = dix_reserve(d->mem, fresh[i]);
-            if (s == HXQ_OK)
-                dix_insert(fresh[i], k, off);
+                s = dix_reserve_n(d->mem, fresh[i], cnt);
+            for (e = 0; s == HXQ_OK && e < cnt; e++)
+                dix_insert(fresh[i], keys.p + e * fresh[i]->w, off);
         }
     }
     if (s == HXQ_NOT_FOUND)
         s = HXQ_OK;
     hxq_iter_close(it);
     hxq__buf_free(&v);
+    hxq__buf_free(&keys);
     return s;
 }
 
@@ -469,7 +487,7 @@ static hxq_status add_path(hxq_mem *mem, hxq__cindex *x, const char *t, size_t n
     hxq_status s = hxq__path_parse(mem, t, n, &x->path[x->np], err_at);
     if (s != HXQ_OK)
         return s;
-    if (x->path[x->np]->nstar) { /* (an index of [*]: not yet) */
+    if (x->path[x->np]->nstar && x->multi) { /* one [*] path an index */
         hxq__path_free(mem, x->path[x->np]);
         if (err_at)
             *err_at = hxq__path_star_at(t, n);
@@ -482,6 +500,8 @@ static hxq_status add_path(hxq_mem *mem, hxq__cindex *x, const char *t, size_t n
                 *err_at = 0;
             return HXQ_E_INVALID; /* a path twice */
         }
+    if (x->path[x->np]->nstar)
+        x->multi = 1;
     x->np++;
     return HXQ_OK;
 }
@@ -598,6 +618,8 @@ hxq_status hxq__ix_decl_cbor(hxq_mem *mem, const uint8_t *p, size_t n, size_t *u
                 s = HXQ_E_CORRUPT;
             if (s == HXQ_OK)
                 x->unique = p[at++] == 0xF5;
+            if (s == HXQ_OK && x->unique && x->multi)
+                s = HXQ_E_CORRUPT; /* (never declared) */
         }
     } else {
         s = HXQ_E_CORRUPT;
@@ -643,6 +665,102 @@ hxq_status hxq__ikeys_doc(const uint8_t *doc, size_t n, const hxq__cindex *x, ui
         if (s != HXQ_OK)
             return s;
     }
+    return HXQ_OK;
+}
+
+typedef struct keyat
+{
+    const uint8_t *doc;
+    hxq_buf *b;
+    uint8_t k[HXQ_IKEY_MAX]; /* the entry's key: the other paths' keys */
+    size_t w, slot;          /* its width; where the [*] path's key goes */
+} keyat;
+
+static int key_of(void *ctx, size_t at, size_t size)
+{
+    keyat *a = (keyat *)ctx;
+    (void)size;
+    hxq__ikey_item(a->doc + at, a->k + a->slot);
+    hxq__buf_put(a->b, a->k, a->w);
+    return a->b->nomem;
+}
+
+static void key_swap(uint8_t *a, uint8_t *b, size_t w)
+{
+    uint8_t t[HXQ_IKEY_MAX];
+    memcpy(t, a, w);
+    memcpy(a, b, w);
+    memcpy(b, t, w);
+}
+
+static void key_sift(uint8_t *p, size_t w, size_t i, size_t n)
+{
+    for (;;) {
+        size_t l = 2 * i + 1, m = i;
+        if (l < n && memcmp(p + l * w, p + m * w, w) > 0)
+            m = l;
+        if (l + 1 < n && memcmp(p + (l + 1) * w, p + m * w, w) > 0)
+            m = l + 1;
+        if (m == i)
+            return;
+        key_swap(p + i * w, p + m * w, w);
+        i = m;
+    }
+}
+
+/* The keys p[0..n) (w bytes each) sorted, each once: how many. */
+static size_t keys_unique(uint8_t *p, size_t n, size_t w)
+{
+    size_t i, out;
+    for (i = n / 2; i-- > 0;)
+        key_sift(p, w, i, n);
+    for (i = n; i > 1;) {
+        i--;
+        key_swap(p, p + i * w, w);
+        key_sift(p, w, 0, i);
+    }
+    for (i = out = 0; i < n; i++)
+        if (out == 0 || memcmp(p + (out - 1) * w, p + i * w, w) != 0) {
+            if (out != i)
+                memcpy(p + out * w, p + i * w, w);
+            out++;
+        }
+    return out;
+}
+
+hxq_status hxq__ikeys_all(const uint8_t *doc, size_t n, const hxq__cindex *x, hxq_buf *b,
+                          size_t *count)
+{
+    keyat a;
+    size_t start = b->n;
+    uint32_t i;
+    int stopped = 0;
+    hxq_status s = HXQ_OK;
+    a.doc = doc;
+    a.b = b;
+    a.w = (size_t)x->np * HXQ_IKEY;
+    a.slot = a.w; /* (none) */
+    for (i = 0; s == HXQ_OK && i < x->np; i++)
+        if (x->path[i]->nstar)
+            a.slot = (size_t)i * HXQ_IKEY;
+        else
+            s = hxq__ikey_doc(doc, n, x->path[i], a.k + (size_t)i * HXQ_IKEY);
+    if (s == HXQ_OK && a.slot < a.w)
+        s = hxq__cbor_each(doc, n, x->path[a.slot / HXQ_IKEY], key_of, &a, &stopped);
+    if (s == HXQ_OK && b->n == start) { /* one entry: no [*], or no value there */
+        if (a.slot < a.w)
+            hxq__ikey_item(NULL, a.k + a.slot);
+        hxq__buf_put(b, a.k, a.w);
+    }
+    if (s == HXQ_OK && b->nomem)
+        s = HXQ_E_NOMEM;
+    if (s != HXQ_OK) {
+        b->nomem = 0;
+        b->n = start;
+        return s;
+    }
+    *count = keys_unique(b->p + start, (b->n - start) / a.w, a.w);
+    b->n = start + *count * a.w;
     return HXQ_OK;
 }
 
@@ -914,6 +1032,7 @@ hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
     uint32_t i, kl, vl = 0;
     hxq_status s;
     memset(ch, 0, sizeof *ch);
+    d->mk.n = 0;
     if (newdoc) /* a put: its unique indexes are built now, to check it */
         for (i = 0; i < c->nix; i++)
             if (c->ix[i].unique && !c->ix[i].ix) {
@@ -950,6 +1069,22 @@ hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
         uint8_t *ok = d->ikeys + (2 * (size_t)i) * HXQ_IKEY_MAX, *nk = ok + HXQ_IKEY_MAX;
         if (!x->ix)
             continue;
+        if (x->multi) { /* each one's keys in d->mk (never unique) */
+            ch->mat[i] = d->mk.n;
+            if (ch->had_old) {
+                s = hxq__ikeys_all(d->old.p, d->old.n, x, &d->mk, &ch->nold[i]);
+                if (s != HXQ_OK)
+                    return s == HXQ_E_NOMEM ? s : HXQ_E_CORRUPT;
+            }
+            if (newdoc) {
+                s = hxq__ikeys_all(newdoc, newn, x, &d->mk, &ch->nnew[i]);
+                if (s == HXQ_OK)
+                    s = dix_reserve_n(d->mem, x->ix, ch->nnew[i]);
+                if (s != HXQ_OK)
+                    return s == HXQ_E_NOMEM ? s : HXQ_E_INVALID;
+            }
+            continue;
+        }
         if (ch->had_old && hxq__ikeys_doc(d->old.p, d->old.n, x, ok) != HXQ_OK)
             return HXQ_E_CORRUPT;
         if (newdoc) {
@@ -982,6 +1117,15 @@ void hxq__docs_ix_apply(hxq_docs *d, hxq__collection *c, const uint8_t *key,
         const uint8_t *ok = d->ikeys + (2 * (size_t)i) * HXQ_IKEY_MAX, *nk = ok + HXQ_IKEY_MAX;
         if (!x->ix)
             continue;
+        if (x->multi) {
+            const uint8_t *k = d->mk.p + ch->mat[i];
+            size_t e, w = x->ix->w;
+            for (e = 0; e < ch->nold[i]; e++, k += w)
+                dix_remove(x->ix, k, ch->old_off);
+            for (e = 0; put && e < ch->nnew[i]; e++, k += w)
+                dix_insert(x->ix, k, off);
+            continue;
+        }
         if (ch->had_old)
             dix_remove(x->ix, ok, ch->old_off);
         if (put)
@@ -1006,22 +1150,27 @@ hxq_status hxq__docs_ix_move(hxq_docs *d, hxq__collection *c, uint64_t old_off,
         return s;
     for (i = 0; i < c->nix; i++) {
         hxq__cindex *x = &c->ix[i];
-        uint8_t ok[HXQ_IKEY_MAX], nk[HXQ_IKEY_MAX];
+        size_t no = 0, nn = 0, e;
+        const uint8_t *k;
         if (!x->ix)
             continue;
-        if (old_off != HXQ_NOTE_NONE) {
-            if (hxq__ikeys_doc(d->old.p, d->old.n, x, ok) != HXQ_OK)
-                return HXQ_E_CORRUPT;
-            dix_remove(x->ix, ok, old_off);
-        }
-        if (new_off != HXQ_NOTE_NONE) {
-            if (hxq__ikeys_doc(d->buf.p, d->buf.n, x, nk) != HXQ_OK)
-                return HXQ_E_CORRUPT;
-            s = dix_reserve(d->mem, x->ix);
-            if (s != HXQ_OK)
-                return s;
-            dix_insert(x->ix, nk, new_off);
-        }
+        d->mk.n = 0; /* the old document's keys, then the new one's */
+        s = HXQ_OK;
+        if (old_off != HXQ_NOTE_NONE)
+            s = hxq__ikeys_all(d->old.p, d->old.n, x, &d->mk, &no);
+        if (s == HXQ_OK && new_off != HXQ_NOTE_NONE)
+            s = hxq__ikeys_all(d->buf.p, d->buf.n, x, &d->mk, &nn);
+        if (s == HXQ_E_INVALID)
+            s = HXQ_E_CORRUPT;
+        if (s == HXQ_OK)
+            s = dix_reserve_n(d->mem, x->ix, nn);
+        if (s != HXQ_OK)
+            return s;
+        k = d->mk.p;
+        for (e = 0; e < no; e++, k += x->ix->w)
+            dix_remove(x->ix, k, old_off);
+        for (e = 0; e < nn; e++, k += x->ix->w)
+            dix_insert(x->ix, k, new_off);
     }
     return HXQ_OK;
 }

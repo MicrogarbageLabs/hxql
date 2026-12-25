@@ -235,7 +235,11 @@ HXTEST(header_versions)
     reseal(b);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
 
-    hxq__put_u16(b + 8, 10); /* a newer major is refused */
+    hxq__put_u16(b + 8, 10); /* and 10 (multikey indexes) */
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+
+    hxq__put_u16(b + 8, 11); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -794,6 +798,13 @@ static const uint8_t golden_header9[HXQ_HEADER_SIZE] = {
     0x00, 0x00, 0x00, 0x00, 0xF4, 0xE7, 0xD6, 0x71, /* reserved, CRC */
 };
 
+static const uint8_t golden_header10[HXQ_HEADER_SIZE] = {
+    0x48, 0x58, 0x51, 0x4C, 0x44, 0x42, 0x00, 0x01, /* HXQLDB 00 01 */
+    0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* major 10, minor 0, flags 0 */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, /* epoch 0 */
+    0x00, 0x00, 0x00, 0x00, 0x33, 0xFF, 0x12, 0x28, /* reserved, CRC */
+};
+
 /* PUT "key" = "abc", expiring at 0x0102030405060708: flags 2, vlen 11. */
 static const uint8_t golden_expiring[HXQ_RECORD_HEADER_SIZE + 3 + 11] = {
     0x01, 0x02, 0x03, 0x00, 0x0B, 0x00, 0x00, 0x00, /* op 1, flags 2, klen 3, vlen 11 */
@@ -832,6 +843,13 @@ HXTEST(expiring_record_golden)
     HXCHECK_EQ_INT(hxq__record_decode(golden_expiring, 9, 1024, 1 << 20, sizeof golden_expiring,
                                       &r),
                    HXQ_OK); /* (9.0 reads it too) */
+    hxq__header_encode(b, 10);
+    HXCHECK_EQ_MEM(b, golden_header10, HXQ_HEADER_SIZE);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK(h.major == 10 && h.minor == 0 && h.epoch == 0);
+    HXCHECK_EQ_INT(hxq__record_decode(golden_expiring, 10, 1024, 1 << 20,
+                                      sizeof golden_expiring, &r),
+                   HXQ_OK); /* (and 10.0) */
     HXREQUIRE_EQ_INT(hxq__record_encode_pre(rec, HXQ_OP_PUT, HXQ_REC_EXPIRES, 0, "key", 3, pre,
                                             8, "abc", 3),
                      HXQ_OK);

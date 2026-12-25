@@ -1068,9 +1068,22 @@ static const char *const compound_sets[3][4] = {
     { "b, a", "b", "c, n.x", NULL },
 };
 
-static void declare(hxq_docs *d, int compound)
+/* Multikey rounds (milestone 56): sets with [*] paths, alone and among
+ * others (the documents have arrays t). */
+static const char *const multikey_sets[3][4] = {
+    { "t[*]", "a, t[*]", "b", NULL },
+    { "t[*].v", "t[*], c", "n.x, t[*].v", NULL },
+    { "c, t[*]", "t[*].v, b, a", "a, b", "t[*]" },
+};
+
+static void declare(hxq_docs *d, int compound, int multi)
 {
     int i;
+    if (multi >= 0) {
+        for (i = 0; i < 4 && multikey_sets[multi][i]; i++)
+            HXREQUIRE_EQ_INT(hxq_index_create(d, "r", multikey_sets[multi][i]), HXQ_OK);
+        return;
+    }
     if (compound < 0) {
         for (i = 0; i < 3; i++)
             HXREQUIRE_EQ_INT(hxq_index_create(d, "r", paths[i]), HXQ_OK);
@@ -1084,32 +1097,37 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
 {
     static char text[16384], want[8200], got[8200], plain[8200];
     int round, t, i, used = 0, grouped = 0, queries = 0, writes = 0, wide = 0, wide_grouped = 0;
-    for (round = 0; round < 9; round++) {
+    int multi_used = 0;
+    for (round = 0; round < 12; round++) {
         /* rounds 3 and 5: both with the ordered index (the indexed one
          * builds its indexes from the collection's keys alone); 4, 5 and
          * 8: documents expire (the indexes hold them, the queries do not);
-         * 6 to 8: compound indexes, and more conditions on their paths */
+         * 6 to 8: compound indexes, and more conditions on their paths;
+         * 9 to 11: multikey indexes (10 and 11 expire, 11 ordered too) */
         hxq_db *db1, *db2;
         hxq_docs *d[2];
-        int compound = round >= 6 ? round - 6 : -1;
-        expiring = round == 4 || round == 5 || round == 8;
-        qm_arrays = round == 2 || round == 5 || round == 7; /* [*] beside indexed paths */
+        int compound = round >= 6 && round < 9 ? round - 6 : -1;
+        int multi = round >= 9 ? round - 9 : -1;
+        int ordered = round == 3 || round == 5 || round == 11;
+        expiring = round == 4 || round == 5 || round == 8 || round >= 10;
+        /* [*] beside indexed paths, or on them */
+        qm_arrays = round == 2 || round == 5 || round == 7 || multi >= 0;
         qm_now = 200;
-        db1 = open_ram_flags(round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0);
-        db2 = open_ram_flags((round == 3 || round == 5 ? HXQ_OPEN_ORDERED : 0) |
-                             (compound >= 0 ? HXQ_OPEN_COMPOUND_INDEXES : 0));
+        db1 = open_ram_flags(ordered ? HXQ_OPEN_ORDERED : 0);
+        db2 = open_ram_flags((ordered ? HXQ_OPEN_ORDERED : 0) |
+                             (compound >= 0 || multi >= 0 ? HXQ_OPEN_COMPOUND_INDEXES : 0));
         d[0] = docs_of(db1);
         d[1] = docs_of(db2);
-        if (round == 3 || round == 5) {
+        if (ordered) {
             neighbours(d[0]);
             neighbours(d[1]);
         }
         rng = 0x51ED270Bu ^ (uint32_t)round * 104729u;
-        if (round != 1 && round != 7) /* declared before the documents, or after */
-            declare(d[1], compound);
+        if (round != 1 && round != 7 && round != 10) /* declared before the documents, or after */
+            declare(d[1], compound, multi);
         make_docs_in(d, 2);
-        if (round == 1 || round == 7)
-            declare(d[1], compound);
+        if (round == 1 || round == 7 || round == 10)
+            declare(d[1], compound, multi);
         for (t = 0; t < 600; t++) {
             hxq_query *q1, *q2 = NULL;
             hxq_qn f;
@@ -1162,10 +1180,11 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
                 f = and_cond(q1, f, &m, p, 0, op == HXQ_NE ? HXQ_EQ : op);
                 HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
             }
-            if (compound >= 0) {
+            if (compound >= 0 || multi >= 0) {
                 int extra = 1 + (int)(rnd() % 3), e;
                 for (e = 0; e < extra; e++) {
-                    int p = (int)(rnd() % NPATH), r = (int)(rnd() % 6);
+                    int p = (int)(rnd() % (multi >= 0 ? NPATH + NSTAR : NPATH)),
+                        r = (int)(rnd() % 6);
                     f = and_cond(q1, f, &m, p, r == 0, r < 4 ? HXQ_EQ : 2 + (int)(rnd() % 4));
                 }
                 HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
@@ -1205,6 +1224,10 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
             grouped += mode == 2;
             wide += ixp && strchr(ixp, ',') != NULL;
             wide_grouped += ixp && strchr(ixp, ',') != NULL && mode == 2;
+            if (ixp && strstr(ixp, "[*]")) { /* a multikey index: never its order */
+                multi_used++;
+                HXCHECK(mode != 2);
+            }
             hxq_cursor_close(cur);
 
             snprintf(plain, sizeof plain, "%s", run(d[0], "r", q1, nord_here == 0));
@@ -1271,9 +1294,11 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
                  queries, used, grouped, writes);
     hxtests_note("%d through an index of several paths, %d of them in its order", wide,
                  wide_grouped);
+    hxtests_note("%d through a multikey index", multi_used);
     HXCHECK(used > queries / 4);
     HXCHECK(grouped > queries / 20);
     HXCHECK(wide > 600 && wide_grouped > 60);
+    HXCHECK(multi_used > 300);
 }
 
 /* ---- projections (milestone 51) -------------------------------------------------------------- */
@@ -1661,7 +1686,7 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
         d[0] = docs_of(db1);
         d[1] = docs_of(db2);
         rng = 0xA66A66u ^ (uint32_t)round * 7877u;
-        declare(d[1], compound);
+        declare(d[1], compound, -1);
         make_docs_in(d, 2);
         for (t = 0; t < 300; t++) {
             hxq_query *q1, *q2 = NULL;

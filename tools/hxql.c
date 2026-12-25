@@ -53,6 +53,7 @@
     "  doc-delete COLL ID    delete a document\n"                                     \
     "  index-create COLL PATHS | index-drop COLL PATHS\n"                             \
     "                        PATHS: a path, or several (\"a, b\": --compound)\n"     \
+    "                        (a path tags[*]: an entry per element, --compound)\n"  \
     "                        (--unique: no two documents with one value there)\n"  \
     "  export COLL           a collection's documents as JSON lines\n"                \
     "  import COLL           JSON lines from standard input, in one transaction\n"    \
@@ -100,8 +101,9 @@
     "--ns NAME: get, put, delete, keys, range, dump and load work in namespace NAME\n" \
     "--save-indexes: checkpoints keep the documents' built indexes (format 7.0: a\n"  \
     "  new database is created so, and compact converts one; a 7.0 one has it anyway)\n" \
-    "--compound: indexes may have several paths, or be unique (format 9.0: a new\n"  \
-    "  database is created so, and compact converts one; a 9.0 one has it anyway)\n" \
+    "--compound: indexes may have several paths, be unique, or have a path with\n"  \
+    "  [*] (format 10.0: a new database is created so, and compact converts one;\n" \
+    "  a 10.0 one has it anyway; a 9.0 one has all but [*])\n"                    \
     "--unique: index-create declares a unique index (9.0)\n"
 
 typedef struct image
@@ -1726,14 +1728,31 @@ static int query_ids(cli *c, const char *coll, const char *text, bytes *ids,
 
 /* The index on path, built by a query ordered by it, gives the same
  * documents in the same order as one ordered first by [0], which no
- * document has (it is a map) and so no index serves: a scan, sorted. */
-static int check_index(cli *c, const char *coll, const char *path, uint64_t count)
+ * document has (it is a map) and so no index serves: a scan, sorted. A
+ * multikey index (a path with [*]) gives no order: built, it is compared
+ * entry for entry with one built from the documents. */
+static int check_index(cli *c, const char *coll, uint32_t i, const char *path, uint64_t count)
 {
     size_t pl = strlen(path);
-    char *a = (char *)malloc(pl + 16), *b = (char *)malloc(pl + 16);
+    char *a, *b;
     bytes x, y;
     uint64_t nx = 0, ny = 0;
     int r = 1;
+    if (strstr(path, "[*]")) {
+        hxq_status s = hxq_index_build(c->docs, coll);
+        if (s == HXQ_OK)
+            s = hxq_index_check(c->docs, coll, i);
+        if (s == HXQ_OK)
+            return 0;
+        fputs("hxql: check: collection ", c->err);
+        put_escaped(c->err, coll, strlen(coll));
+        fputs(", index ", c->err);
+        put_escaped(c->err, path, pl);
+        fprintf(c->err, ": %s\n", hxq_status_str(s));
+        return 1;
+    }
+    a = (char *)malloc(pl + 16);
+    b = (char *)malloc(pl + 16);
     x.p = y.p = NULL;
     if (!a || !b) {
         r = fail(c, "check", HXQ_E_NOMEM);
@@ -1853,7 +1872,7 @@ static int check_docs(cli *c)
         }
         docs += count;
         for (j = 0; hxq_index_at(c->docs, name, j, &path) == HXQ_OK; j++, nix++)
-            if (check_index(c, name, path, count) != 0)
+            if (check_index(c, name, j, path, count) != 0)
                 return 1;
     }
     if (s != HXQ_NOT_FOUND)
@@ -2228,8 +2247,9 @@ static int run_command(cli *c, char **args, int nargs)
         s = c->unique ? hxq_index_create_unique(c->docs, args[0], args[1])
                       : hxq_index_create(c->docs, args[0], args[1]);
         if (s == HXQ_E_FORMAT)
-            fprintf(c->err, "hxql: index-create: an index of several paths, or a unique "
-                            "one, needs a 9.0 database: compact it with --compound first\n");
+            fprintf(c->err, "hxql: index-create: an index of several paths, a unique one "
+                            "(9.0) or one of [*] (10.0) needs a newer format: compact it "
+                            "with --compound first\n");
         return s == HXQ_OK ? 0 : fail(c, "index-create", s);
     }
     if (is(c, "index-drop"))

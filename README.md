@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** twenty-two phases are done.
+**Status:** twenty-three phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -20,6 +20,7 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    parameters, order by, limit and offset, built in C or written in a small
    query language ([docs/QUERY.md](docs/QUERY.md)). Secondary indexes, on
    one path or (format 9.0) several, are used by queries on their own.
+   Multikey ones (format 10.0) index each element of an array.
 4. **Transactions** (format 3.0), on keys and on documents.
 5. **Shared readers** beside a writer, for keys and documents
    (`hxq_refresh`, `hxq_docs_refresh`).
@@ -78,6 +79,10 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 19. **Compound and unique indexes** (format 9.0): indexes of up to four
     paths, used through a prefix of `=` and `in`, and unique ones that
     refuse a write giving two documents one value.
+20. **Array elements**: conditions on any element of an array
+    (`tags[*] = "x"`, `items[*].price > 100`), and multikey indexes
+    (format 10.0) with an entry for each element, alone or among other
+    paths ([examples/doc_tags.c](examples/doc_tags.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -169,13 +174,21 @@ one.
   were loaded, `hxq_index_build` builds them before a checkpoint, and
   `hxq_index_check` compares one with a build from the documents.
 * **An index can have several paths.** With `HXQ_OPEN_COMPOUND_INDEXES`
-  (format 9.0: a new database, or a compaction converts one),
+  (format 9.0: a new database is made 10.0, which is 9.0 and more, or a
+  compaction converts one),
   `hxq_index_create(d, "readings", "sensor, t")` orders the documents by
   sensor, then time: `sensor = "s1" and t > 100` reads only that sensor's
   part, `sensor = "s1" order by t desc limit 5` stops after five, and
   `sensor = "s1" select max(t)` reads one entry from its end. Several
   values (`in`) read each combination. A query uses the index with the
   most leading paths it has `=` or `in` on.
+* **Or index each element of an array.** `hxq_index_create(d, "posts",
+  "tags[*]")` (format 10.0, with `HXQ_OPEN_COMPOUND_INDEXES` as above) has
+  an entry for each distinct tag of each post, so `tags[*] = "db"` and
+  `tags[*] in ["c", "db"]` read only the posts with those tags, each
+  once; `"author, tags[*]"` serves `author = "ann" and tags[*] = "db"`.
+  One path of an index may have `[*]`; such an index is never used for
+  an order, and is never unique.
 * **Or be unique.** `hxq_index_create_unique(d, "users", "email")` (9.0)
   refuses, with `HXQ_E_EXISTS` and nothing written, a put or insert that
   would give two documents one email (`1` and `1.0` count as one value; a
@@ -374,8 +387,9 @@ hxql my.db collections               # names, counts, indexes
 hxql --ttl 60 my.db doc-insert readings '{"t": 21.5}'   # gone in a minute (8.0)
 hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0),
                                      # and compactions
-hxql --compound my.db compact        # indexes of several paths (9.0):
+hxql --compound my.db compact        # indexes of several paths, or of [*] (10.0):
 hxql my.db index-create readings 'sensor, t'
+hxql my.db index-create posts 'tags[*]'
 hxql --unique my.db index-create users email   # a shared email: "exists"
 hxql my.db checkpoint                # (builds them first, for it to save)
 hxql my.db export people > people.jsonl   # {"id": ..., "doc": {...}} lines
