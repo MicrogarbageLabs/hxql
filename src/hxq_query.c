@@ -13,6 +13,14 @@
  * a step. Literal operands are kept as CBOR, so a comparison is
  * hxq__cbor_cmp of two items; parameters are CBOR too once bound.
  *
+ * Expressions (milestone 57) are nodes too, that give a value: a path, an
+ * operand, arithmetic (src/hxq_expr.c), a function. A comparison of a
+ * path with an expression of operands alone is a plain comparison whose
+ * operand is computed when the query opens (`expr` of its qval), so the
+ * planner sees it as any other; the rest are N_CMPX and N_INX. Computed
+ * values go into the query's scratch buffer (xs), emptied for each
+ * document.
+ *
  * Public domain (CC0). No warranty.
  */
 #include "hxq_doc_internal.h"
@@ -22,14 +30,20 @@
 #include <string.h>
 
 enum { N_CMP = HXQ__Q_CMP, N_IN = HXQ__Q_IN, N_EXISTS = HXQ__Q_EXISTS,
-       N_AND, N_OR, N_NOT };
+       N_AND, N_OR, N_NOT, N_CMPX, N_INX,
+       N_XPATH, N_XVAL, N_XARITH, N_XNEG, N_XFN }; /* (expressions last) */
+
+#define XF_PATHS 1 /* an expression that reads a path */
+#define XF_STAR 2  /* a path with [*], alone */
 
 typedef struct qnode
 {
-    uint8_t kind, op;
+    uint8_t kind, op, flags;
     uint16_t depth;
-    uint32_t path; /* comparisons: which path */
-    uint32_t a, n; /* and/or: kid[a..a+n); not: node a; cmp/in: val[a..a+n) */
+    uint32_t path; /* comparisons, XPATH: which path */
+    uint32_t a, n; /* and/or: kid[a..a+n); not: node a; cmp/in/inx: val[a..a+n);
+                      XVAL: val a; XARITH, XNEG, CMPX: node a; XFN: kid[a..a+n) */
+    uint32_t x;    /* XARITH, CMPX: node b (its right side); INX: node a */
     int32_t prev;  /* and/or: a node of the same kind whose kids are ours
                       too (-1: none), so extending a chain adds one kid */
 } qnode;
@@ -39,6 +53,8 @@ typedef struct qval
     uint32_t param; /* 0: a literal at pool[off..off+len); else par[param - 1] */
     uint32_t len;
     size_t off;
+    int32_t expr;   /* >= 0: computed from that node at the open, at
+                       fold[off..off+len) (len MISSING: missing) */
 } qval;
 
 typedef struct qparam
@@ -51,6 +67,7 @@ typedef struct qparam
 typedef struct qorder
 {
     uint32_t path;
+    int32_t expr; /* >= 0: by that expression's value (path unused) */
     int desc;
 } qorder;
 
@@ -106,6 +123,8 @@ struct hxq_query
     qparam *par; /* one for each parameter used, in order of first use */
     uint32_t npar, cpar, max_param;
     hxq_buf pool;
+    hxq_buf xs;   /* values computed for one document */
+    hxq_buf fold; /* operands computed at the open */
     int32_t root; /* -1: every document */
     int32_t hroot; /* having (-1: none) */
     uint64_t limit, offset;
@@ -175,6 +194,9 @@ struct hxq_cursor
     uint32_t pidl;       /* making it ran out of memory */
     int ppending;
     uint64_t total;      /* the collection's documents (AP_COUNT) */
+    const uint8_t *mid;  /* STREAM: a candidate whose match ran out of */
+    uint32_t midl;       /* memory, matched again by the next call */
+    int rematch;
 };
 
 /* ---- values ---------------------------------------------------------------------------- */
@@ -365,6 +387,8 @@ hxq_status hxq_query_new(hxq_docs *docs, hxq_query **out)
     q->hroot = -1;
     hxq__buf_init(&q->pool, docs->mem);
     hxq__buf_init(&q->names, docs->mem);
+    hxq__buf_init(&q->xs, docs->mem);
+    hxq__buf_init(&q->fold, docs->mem);
     docs->queries++;
     *out = q;
     return HXQ_OK;
@@ -392,6 +416,8 @@ hxq_status hxq_query_free(hxq_query *q)
     hxq__free(q->mem, q->par, (size_t)q->cpar * sizeof *q->par);
     hxq__buf_free(&q->names);
     hxq__buf_free(&q->pool);
+    hxq__buf_free(&q->xs);
+    hxq__buf_free(&q->fold);
     q->d->queries--;
     hxq__free(q->mem, q, sizeof *q);
     return HXQ_OK;
@@ -448,6 +474,7 @@ static hxq_status add_val(hxq_query *q, const hxq_value *v)
     if (GROW(q, val, cval, (uint64_t)q->nval + 1) != 0)
         return HXQ_E_NOMEM;
     qv = &q->val[q->nval];
+    qv->expr = -1;
     if (v->type == HXQ_V_PARAM) {
         uint32_t i = v->v.param, k = find_param(q, i);
         if (i == 0 || i > 0x7FFFFFFF)
@@ -488,17 +515,31 @@ static hxq_qn add_node(hxq_query *q, uint8_t kind, uint8_t op, uint32_t path,
     nd = &q->node[q->nnode];
     nd->kind = kind;
     nd->op = op;
+    nd->flags = 0;
     nd->depth = (uint16_t)depth;
     nd->path = path;
     nd->a = a;
     nd->n = n;
+    nd->x = 0;
     nd->prev = -1;
     return (hxq_qn)q->nnode++;
 }
 
+static int is_expr(uint8_t kind)
+{
+    return kind >= N_XPATH;
+}
+
+/* A node of the filter (a truth)? */
 static int node_ok(const hxq_query *q, hxq_qn k)
 {
-    return k >= 0 && (uint32_t)k < q->nnode;
+    return k >= 0 && (uint32_t)k < q->nnode && !is_expr(q->node[k].kind);
+}
+
+/* A node of an expression (a value)? */
+static int xnode_ok(const hxq_query *q, hxq_qn k)
+{
+    return k >= 0 && (uint32_t)k < q->nnode && is_expr(q->node[k].kind);
 }
 
 hxq_qn hxq__q_leaf(hxq_query *q, int kind, hxq_op op, const char *path,
@@ -552,6 +593,204 @@ hxq_qn hxq_q_exists(hxq_query *q, const char *path)
     if (!q)
         return HXQ_QN_ERROR;
     return leaf(q, N_EXISTS, 0, path, NULL, 0);
+}
+
+/* ---- expressions ------------------------------------------------------------------------- */
+
+hxq_qn hxq__x_path(hxq_query *q, const char *path, size_t plen, size_t *path_err)
+{
+    uint32_t pi;
+    hxq_status s;
+    hxq_qn k;
+    if (q->err != HXQ_OK)
+        return HXQ_QN_ERROR;
+    s = add_path(q, path, plen, &pi, path_err, 1);
+    if (s != HXQ_OK)
+        return fail(q, s);
+    k = add_node(q, N_XPATH, 0, pi, 0, 0, 0);
+    if (k >= 0)
+        q->node[k].flags = (uint8_t)(XF_PATHS | (q->path[pi]->nstar ? XF_STAR : 0));
+    return k;
+}
+
+hxq_qn hxq_x_path(hxq_query *q, const char *path)
+{
+    if (!q)
+        return HXQ_QN_ERROR;
+    if (!path)
+        return fail(q, HXQ_E_INVALID);
+    return hxq__x_path(q, path, strlen(path), NULL);
+}
+
+hxq_qn hxq_x_value(hxq_query *q, hxq_value v)
+{
+    hxq_status s;
+    if (!q)
+        return HXQ_QN_ERROR;
+    if (q->err != HXQ_OK)
+        return HXQ_QN_ERROR;
+    s = add_val(q, &v);
+    if (s != HXQ_OK)
+        return fail(q, s);
+    return add_node(q, N_XVAL, 0, 0, q->nval - 1, 1, 0);
+}
+
+/* Can k be an operand of arithmetic or a function: an expression, and not
+ * a path with [*] (whose values would pair with any other's)? */
+static int operand_ok(const hxq_query *q, hxq_qn k)
+{
+    return xnode_ok(q, k) && !(q->node[k].flags & XF_STAR);
+}
+
+hxq_qn hxq_x_arith(hxq_query *q, hxq_arith op, hxq_qn a, hxq_qn b)
+{
+    hxq_qn k;
+    uint32_t depth;
+    if (!q)
+        return HXQ_QN_ERROR;
+    if (q->err != HXQ_OK)
+        return HXQ_QN_ERROR;
+    if ((unsigned)op > (unsigned)HXQ_MOD || !operand_ok(q, a) || !operand_ok(q, b))
+        return fail(q, HXQ_E_INVALID);
+    depth = (q->node[a].depth > q->node[b].depth ? q->node[a].depth : q->node[b].depth) + 1u;
+    k = add_node(q, N_XARITH, (uint8_t)op, 0, (uint32_t)a, 0, depth);
+    if (k >= 0) {
+        q->node[k].x = (uint32_t)b;
+        q->node[k].flags = (uint8_t)((q->node[a].flags | q->node[b].flags) & XF_PATHS);
+    }
+    return k;
+}
+
+hxq_qn hxq_x_neg(hxq_query *q, hxq_qn a)
+{
+    hxq_qn k;
+    if (!q)
+        return HXQ_QN_ERROR;
+    if (q->err != HXQ_OK)
+        return HXQ_QN_ERROR;
+    if (!operand_ok(q, a))
+        return fail(q, HXQ_E_INVALID);
+    k = add_node(q, N_XNEG, 0, 0, (uint32_t)a, 0, q->node[a].depth + 1u);
+    if (k >= 0)
+        q->node[k].flags = (uint8_t)(q->node[a].flags & XF_PATHS);
+    return k;
+}
+
+hxq_qn hxq_x_fn(hxq_query *q, hxq_fn f, const hxq_qn *args, uint32_t n)
+{
+    uint32_t i, depth = 0, at;
+    uint8_t flags = 0;
+    hxq_qn k;
+    if (!q)
+        return HXQ_QN_ERROR;
+    if (q->err != HXQ_OK)
+        return HXQ_QN_ERROR;
+    if ((unsigned)f > (unsigned)HXQ_FN_COALESCE || !args ||
+        (f == HXQ_FN_COALESCE ? n < 2 || n > 16 : n != 1))
+        return fail(q, HXQ_E_INVALID);
+    for (i = 0; i < n; i++) {
+        if (!operand_ok(q, args[i]))
+            return fail(q, HXQ_E_INVALID);
+        if (q->node[args[i]].depth > depth)
+            depth = q->node[args[i]].depth;
+        flags |= q->node[args[i]].flags & XF_PATHS;
+    }
+    if (depth + 1u > HXQ_QUERY_MAX_DEPTH)
+        return fail(q, HXQ_E_TOO_LARGE);
+    if (GROW(q, kid, ckid, (uint64_t)q->nkid + n) != 0)
+        return fail(q, HXQ_E_NOMEM);
+    at = q->nkid;
+    k = add_node(q, N_XFN, (uint8_t)f, 0, at, n, depth + 1u);
+    if (k < 0)
+        return k;
+    for (i = 0; i < n; i++)
+        q->kid[q->nkid++] = (uint32_t)args[i];
+    q->node[k].flags = flags;
+    return k;
+}
+
+static uint8_t swapped(uint8_t op)
+{
+    switch (op) {
+    case HXQ_LT: return HXQ_GT;
+    case HXQ_LE: return HXQ_GE;
+    case HXQ_GT: return HXQ_LT;
+    case HXQ_GE: return HXQ_LE;
+    default:     return op;
+    }
+}
+
+hxq_qn hxq_q_cmpx(hxq_query *q, hxq_qn a, hxq_op op, hxq_qn b)
+{
+    const qnode *na, *nb;
+    uint32_t depth;
+    hxq_qn k;
+    if (!q)
+        return HXQ_QN_ERROR;
+    if (q->err != HXQ_OK)
+        return HXQ_QN_ERROR;
+    if ((unsigned)op > (unsigned)HXQ_GE || !xnode_ok(q, a) || !xnode_ok(q, b))
+        return fail(q, HXQ_E_INVALID);
+    na = &q->node[a];
+    nb = &q->node[b];
+    if ((na->flags & XF_STAR) && (nb->flags & XF_STAR))
+        return fail(q, HXQ_E_INVALID); /* [*] on one side only */
+    if ((nb->flags & XF_STAR) || (nb->kind == N_XPATH && !(na->flags & XF_PATHS))) {
+        hxq_qn t = a; /* the path on the left */
+        a = b;
+        b = t;
+        op = (hxq_op)swapped((uint8_t)op);
+        na = &q->node[a];
+        nb = &q->node[b];
+    }
+    if (na->kind == N_XPATH && nb->kind == N_XVAL)
+        return add_node(q, N_CMP, (uint8_t)op, na->path, nb->a, 1, 1);
+    if (na->kind == N_XPATH && !(nb->flags & XF_PATHS)) {
+        /* a path and operands alone: computed at the open */
+        uint32_t path = na->path;
+        depth = nb->depth + 1u;
+        if (GROW(q, val, cval, (uint64_t)q->nval + 1) != 0)
+            return fail(q, HXQ_E_NOMEM);
+        k = add_node(q, N_CMP, (uint8_t)op, path, q->nval, 1, depth);
+        if (k >= 0) {
+            qval *v = &q->val[q->nval++];
+            memset(v, 0, sizeof *v);
+            v->expr = b;
+            v->len = MISSING;
+        }
+        return k;
+    }
+    depth = (na->depth > nb->depth ? na->depth : nb->depth) + 1u;
+    k = add_node(q, N_CMPX, (uint8_t)op, 0, (uint32_t)a, 0, depth);
+    if (k >= 0)
+        q->node[k].x = (uint32_t)b;
+    return k;
+}
+
+hxq_qn hxq_q_inx(hxq_query *q, hxq_qn a, const hxq_value *v, uint32_t n)
+{
+    uint32_t first, i;
+    hxq_status s;
+    hxq_qn k;
+    int path;
+    if (!q)
+        return HXQ_QN_ERROR;
+    if (q->err != HXQ_OK)
+        return HXQ_QN_ERROR;
+    if (!xnode_ok(q, a) || (n && !v))
+        return fail(q, HXQ_E_INVALID);
+    first = q->nval;
+    for (i = 0; i < n; i++) {
+        s = add_val(q, &v[i]);
+        if (s != HXQ_OK)
+            return fail(q, s);
+    }
+    path = q->node[a].kind == N_XPATH;
+    k = add_node(q, path ? N_IN : N_INX, 0, path ? q->node[a].path : 0, first, n,
+                 q->node[a].depth + 1u);
+    if (k >= 0 && !path)
+        q->node[k].x = (uint32_t)a;
+    return k;
 }
 
 /* An and / or of k[0..n). The deepest kid of the same kind is extended
@@ -681,6 +920,7 @@ hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,
     if (s != HXQ_OK)
         return s;
     q->ord[q->nord].path = pi;
+    q->ord[q->nord].expr = -1;
     q->ord[q->nord].desc = desc != 0;
     q->nord++;
     return HXQ_OK;
@@ -691,6 +931,31 @@ hxq_status hxq_query_order(hxq_query *q, const char *path, int desc)
     if (!path)
         return HXQ_E_INVALID;
     return hxq__query_order_n(q, path, strlen(path), desc, NULL);
+}
+
+hxq_status hxq_query_orderx(hxq_query *q, hxq_qn e, int desc)
+{
+    qorder *o;
+    if (!q)
+        return HXQ_E_INVALID;
+    if (q->cursors)
+        return HXQ_E_BUSY;
+    if (q->err != HXQ_OK)
+        return q->err;
+    if (!xnode_ok(q, e) || (q->node[e].flags & XF_STAR))
+        return HXQ_E_INVALID; /* (a path with [*] names several values) */
+    if (GROW(q, ord, cord, (uint64_t)q->nord + 1) != 0)
+        return HXQ_E_NOMEM;
+    o = &q->ord[q->nord++];
+    o->desc = desc != 0;
+    if (q->node[e].kind == N_XPATH) { /* a plain path */
+        o->path = q->node[e].path;
+        o->expr = -1;
+    } else {
+        o->path = 0;
+        o->expr = e;
+    }
+    return HXQ_OK;
 }
 
 hxq_status hxq_query_limit(hxq_query *q, uint64_t limit)
@@ -995,13 +1260,17 @@ static uint32_t row_col(const hxq_query *q, const hxq_path *p)
     return NO_PATH;
 }
 
+static int having_ok(const hxq_query *q, uint32_t i);
+
 int hxq__query_leaf_row(const hxq_query *q, hxq_qn leaf)
 {
-    return row_col(q, q->path[q->node[leaf].path]) != NO_PATH;
+    return having_ok(q, (uint32_t)leaf);
 }
 
 static uint32_t order_col(const hxq_query *q, uint32_t k)
 {
+    if (q->ord[k].expr >= 0)
+        return NO_PATH; /* (an expression of the rows: not yet) */
     return row_col(q, q->path[q->ord[k].path]);
 }
 
@@ -1034,6 +1303,9 @@ static int having_ok(const hxq_query *q, uint32_t i)
         }
     case N_NOT:
         return having_ok(q, nd->a);
+    case N_CMPX:
+    case N_INX:
+        return 0; /* (expressions of the rows: not yet) */
     default:
         return row_col(q, q->path[nd->path]) != NO_PATH;
     }
@@ -1071,7 +1343,10 @@ hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v)
 static void operand(const hxq_query *q, uint32_t vi, const uint8_t **p, size_t *n)
 {
     const qval *v = &q->val[vi];
-    if (v->param) {
+    if (v->expr >= 0) {
+        *p = q->fold.p + v->off;
+        *n = v->len;
+    } else if (v->param) {
         *p = q->par[v->param - 1].p;
         *n = q->par[v->param - 1].n;
     } else {
@@ -1080,31 +1355,22 @@ static void operand(const hxq_query *q, uint32_t vi, const uint8_t **p, size_t *
     }
 }
 
+/* An operand computed at the open that came out missing? */
+static int val_missing(const hxq_query *q, uint32_t vi)
+{
+    return q->val[vi].expr >= 0 && q->val[vi].len == MISSING;
+}
+
 static void row_field(const uint8_t *p, uint32_t col, const uint8_t **item, uint32_t *n);
 
-/* Does the value f[0..size) satisfy leaf nd, != taken as = (its caller
- * negates)? */
-static int leaf_holds(const hxq_query *q, const qnode *nd, const uint8_t *f, size_t size)
+/* Does f[0..fn) compare with o[0..on) as op says (!= taken as =)? */
+static int cmp_holds(uint8_t op, const uint8_t *f, size_t fn, const uint8_t *o, size_t on)
 {
-    const uint8_t *o;
-    size_t on;
-    uint32_t k;
     int c;
-    if (nd->kind == N_EXISTS)
-        return 1;
-    if (nd->kind == N_IN) {
-        for (k = 0; k < nd->n; k++) {
-            operand(q, nd->a + k, &o, &on);
-            if (hxq__cbor_class(f) == hxq__cbor_class(o) && hxq__cbor_cmp(f, size, o, on) == 0)
-                return 1;
-        }
-        return 0;
-    }
-    operand(q, nd->a, &o, &on);
     if (hxq__cbor_class(f) != hxq__cbor_class(o))
         return 0;
-    c = hxq__cbor_cmp(f, size, o, on);
-    switch (nd->op) {
+    c = hxq__cbor_cmp(f, fn, o, on);
+    switch (op) {
     case HXQ_EQ:
     case HXQ_NE: return c == 0;
     case HXQ_LT: return c < 0;
@@ -1112,6 +1378,232 @@ static int leaf_holds(const hxq_query *q, const qnode *nd, const uint8_t *f, siz
     case HXQ_GT: return c > 0;
     default:     return c >= 0;
     }
+}
+
+/* Does f[0..size) equal one of the operands val[a..a+n)? */
+static int in_holds(const hxq_query *q, uint32_t a, uint32_t n, const uint8_t *f, size_t size)
+{
+    const uint8_t *o;
+    size_t on;
+    uint32_t k;
+    for (k = 0; k < n; k++) {
+        operand(q, a + k, &o, &on);
+        if (cmp_holds(HXQ_EQ, f, size, o, on))
+            return 1;
+    }
+    return 0;
+}
+
+/* Does the value f[0..size) satisfy leaf nd, != taken as = (its caller
+ * negates)? */
+static int leaf_holds(const hxq_query *q, const qnode *nd, const uint8_t *f, size_t size)
+{
+    const uint8_t *o;
+    size_t on;
+    if (nd->kind == N_EXISTS)
+        return 1;
+    if (nd->kind == N_IN)
+        return in_holds(q, nd->a, nd->n, f, size);
+    if (val_missing(q, nd->a))
+        return 0;
+    operand(q, nd->a, &o, &on);
+    return cmp_holds(nd->op, f, size, o, on);
+}
+
+/* ---- the value of an expression ---------------------------------------------------------- */
+
+/* A value: missing, an item at p[0..n) (a document, an operand), or one
+ * computed into the query's scratch at xs[off..off+n). */
+enum { XV_MISSING, XV_AT, XV_XS };
+
+typedef struct xv
+{
+    int where;
+    const uint8_t *p;
+    size_t off, n;
+} xv;
+
+static const uint8_t *xv_ptr(const hxq_query *q, const xv *v)
+{
+    return v->where == XV_XS ? q->xs.p + v->off : v->p;
+}
+
+/* Append b[0..n) to the scratch as the value *out. */
+static hxq_status xs_put(const hxq_query *q, const uint8_t *b, size_t n, xv *out)
+{
+    hxq_buf *xs = (hxq_buf *)&q->xs; /* (scratch: no part of the query's meaning) */
+    if (hxq__buf_reserve(xs, n) != 0) {
+        xs->nomem = 0;
+        return HXQ_E_NOMEM;
+    }
+    out->where = XV_XS;
+    out->off = xs->n;
+    out->n = n;
+    memcpy(xs->p + xs->n, b, n);
+    xs->n += n;
+    return HXQ_OK;
+}
+
+static size_t put_uint(uint8_t *out, uint64_t v)
+{
+    int k = v < 24 ? 0 : v <= 0xFF ? 1 : v <= 0xFFFF ? 2 : v <= 0xFFFFFFFFu ? 4 : 8, i;
+    out[0] = (uint8_t)(k == 0 ? v : k == 1 ? 24 : k == 2 ? 25 : k == 4 ? 26 : 27);
+    for (i = 0; i < k; i++)
+        out[1 + i] = (uint8_t)(v >> (8 * (k - 1 - i)));
+    return 1 + (size_t)k;
+}
+
+static hxq_status xeval(const hxq_query *q, uint32_t i, const uint8_t *doc, size_t n, xv *out);
+
+/* A function's value. */
+static hxq_status xfn(const hxq_query *q, const qnode *nd, const uint8_t *doc, size_t n,
+                      xv *out)
+{
+    uint8_t tmp[9];
+    size_t tn;
+    xv a;
+    hxq_chead h;
+    const uint8_t *p;
+    hxq_status s;
+    uint32_t k;
+    out->where = XV_MISSING;
+    if (nd->op == HXQ_FN_COALESCE) {
+        for (k = 0; k < nd->n; k++) {
+            s = xeval(q, q->kid[nd->a + k], doc, n, out);
+            if (s != HXQ_OK || out->where != XV_MISSING)
+                return s;
+        }
+        return HXQ_OK;
+    }
+    s = xeval(q, q->kid[nd->a], doc, n, &a);
+    if (s != HXQ_OK || a.where == XV_MISSING)
+        return s;
+    p = xv_ptr(q, &a);
+    if (nd->op <= HXQ_FN_TRUNC)
+        return hxq__num_round(nd->op, p, a.n, tmp, &tn) ? HXQ_OK : xs_put(q, tmp, tn, out);
+    if (hxq__cbor_head(p, a.n, &h) != HXQ_OK)
+        return HXQ_E_INVALID;
+    if (nd->op == HXQ_FN_LENGTH) {
+        uint64_t len = h.arg, j;
+        if (h.major == 3)
+            for (j = 0, len = 0; j < h.arg; j++)
+                len += (p[h.len + j] & 0xC0) != 0x80; /* code points */
+        else if (h.major != 2 && h.major != 4 && h.major != 5)
+            return HXQ_OK;
+        return xs_put(q, tmp, put_uint(tmp, len), out);
+    }
+    if (h.major != 3) /* lower, upper: text */
+        return HXQ_OK;
+    {
+        hxq_buf *xs = (hxq_buf *)&q->xs;
+        size_t total = h.len + (size_t)h.arg, j;
+        uint8_t *d;
+        if (hxq__buf_reserve(xs, total) != 0) {
+            xs->nomem = 0;
+            return HXQ_E_NOMEM;
+        }
+        p = xv_ptr(q, &a); /* (the scratch may have moved) */
+        d = xs->p + xs->n;
+        memcpy(d, p, total);
+        for (j = h.len; j < total; j++) {
+            if (nd->op == HXQ_FN_LOWER && d[j] >= 'A' && d[j] <= 'Z')
+                d[j] = (uint8_t)(d[j] + 32);
+            else if (nd->op == HXQ_FN_UPPER && d[j] >= 'a' && d[j] <= 'z')
+                d[j] = (uint8_t)(d[j] - 32);
+        }
+        out->where = XV_XS;
+        out->off = xs->n;
+        out->n = total;
+        xs->n += total;
+        return HXQ_OK;
+    }
+}
+
+/* The value of expression node i on doc[0..n) (NULL: no document, for an
+ * expression of operands alone). HXQ_E_INVALID if doc is malformed. */
+static hxq_status xeval(const hxq_query *q, uint32_t i, const uint8_t *doc, size_t n, xv *out)
+{
+    const qnode *nd = &q->node[i];
+    uint8_t tmp[9];
+    size_t tn, at;
+    xv a, b;
+    hxq_status s;
+    out->where = XV_MISSING;
+    switch (nd->kind) {
+    case N_XPATH:
+        if (!doc)
+            return HXQ_OK;
+        s = hxq__cbor_find(doc, n, q->path[nd->path], &at, &out->n);
+        if (s == HXQ_NOT_FOUND)
+            return HXQ_OK;
+        if (s != HXQ_OK)
+            return s;
+        out->where = XV_AT;
+        out->p = doc + at;
+        return HXQ_OK;
+    case N_XVAL:
+        operand(q, nd->a, &out->p, &out->n);
+        out->where = XV_AT;
+        return HXQ_OK;
+    case N_XNEG:
+        s = xeval(q, nd->a, doc, n, &a);
+        if (s != HXQ_OK || a.where == XV_MISSING)
+            return s;
+        if (hxq__num_neg(xv_ptr(q, &a), a.n, tmp, &tn))
+            return HXQ_OK;
+        return xs_put(q, tmp, tn, out);
+    case N_XARITH:
+        s = xeval(q, nd->a, doc, n, &a);
+        if (s != HXQ_OK || a.where == XV_MISSING)
+            return s;
+        s = xeval(q, nd->x, doc, n, &b);
+        if (s != HXQ_OK || b.where == XV_MISSING)
+            return s;
+        if (hxq__num_arith(nd->op, xv_ptr(q, &a), a.n, xv_ptr(q, &b), b.n, tmp, &tn))
+            return HXQ_OK;
+        return xs_put(q, tmp, tn, out);
+    default: /* N_XFN */
+        return xfn(q, nd, doc, n, out);
+    }
+}
+
+typedef struct cmpat
+{
+    uint8_t op;
+    const uint8_t *o; /* the other side */
+    size_t on;
+    const uint8_t *doc;
+} cmpat;
+
+static int cmp_each(void *ctx, size_t at, size_t size)
+{
+    const cmpat *c = (const cmpat *)ctx;
+    return cmp_holds(c->op, c->doc + at, size, c->o, c->on);
+}
+
+/* A comparison of two expressions (!= taken as =): *out. */
+static hxq_status cmpx(const hxq_query *q, const qnode *nd, const uint8_t *doc, size_t n,
+                       int *out)
+{
+    xv a, b;
+    hxq_status s;
+    *out = 0;
+    s = xeval(q, nd->x, doc, n, &b);
+    if (s != HXQ_OK || b.where == XV_MISSING)
+        return s;
+    if (q->node[nd->a].flags & XF_STAR) { /* any value the path reaches */
+        cmpat c;
+        c.op = nd->op;
+        c.o = xv_ptr(q, &b);
+        c.on = b.n;
+        c.doc = doc;
+        return hxq__cbor_each(doc, n, q->path[q->node[nd->a].path], cmp_each, &c, out);
+    }
+    s = xeval(q, nd->a, doc, n, &a);
+    if (s != HXQ_OK || a.where == XV_MISSING)
+        return s;
+    *out = cmp_holds(nd->op, xv_ptr(q, &a), a.n, xv_ptr(q, &b), b.n);
+    return HXQ_OK;
 }
 
 typedef struct anyat
@@ -1166,6 +1658,17 @@ static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
         s = eval(q, nd->a, doc, n, row, &r);
         *out = !r;
         return s;
+    case N_CMPX:
+        s = cmpx(q, nd, doc, n, &r);
+        *out = nd->op == HXQ_NE ? !r : r;
+        return s;
+    case N_INX: {
+        xv a;
+        s = xeval(q, nd->x, doc, n, &a);
+        *out = s == HXQ_OK && a.where != XV_MISSING &&
+               in_holds(q, nd->a, nd->n, xv_ptr(q, &a), a.n);
+        return s;
+    }
     default:
         break;
     }
@@ -1205,6 +1708,7 @@ static hxq_status matches(const hxq_query *q, const uint8_t *doc, size_t n, int 
         *m = 1;
         return HXQ_OK;
     }
+    ((hxq_buf *)&q->xs)->n = 0;
     s = eval(q, (uint32_t)q->root, doc, n, NULL, m);
     return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
 }
@@ -1294,9 +1798,26 @@ static hxq_status make_entry(hxq_cursor *c, const uint8_t *id, uint32_t idlen,
     uint8_t *p;
     sentry *e;
     uint32_t k;
+    ((hxq_buf *)&q->xs)->n = 0;
     for (k = 0; k < q->nord; k++) {
-        hxq_status s = hxq__cbor_find(doc, n, q->path[q->ord[k].path],
-                                      &c->kat[2 * k], &c->kat[2 * k + 1]);
+        hxq_status s;
+        if (q->ord[k].expr >= 0) { /* computed: copied to the scratch */
+            xv v;
+            s = xeval(q, (uint32_t)q->ord[k].expr, doc, n, &v);
+            if (s == HXQ_OK && v.where == XV_AT)
+                s = xs_put(q, v.p, v.n, &v);
+            if (s == HXQ_OK && v.where == XV_MISSING)
+                s = HXQ_NOT_FOUND;
+            if (s == HXQ_OK) {
+                c->kat[2 * k] = v.off;
+                c->kat[2 * k + 1] = v.n;
+            }
+        } else {
+            s = hxq__cbor_find(doc, n, q->path[q->ord[k].path], &c->kat[2 * k],
+                               &c->kat[2 * k + 1]);
+        }
+        if (s == HXQ_E_NOMEM)
+            return s;
         if (s == HXQ_NOT_FOUND) {
             c->kat[2 * k + 1] = (size_t)-1;
             total += 4;
@@ -1319,7 +1840,7 @@ static hxq_status make_entry(hxq_cursor *c, const uint8_t *id, uint32_t idlen,
         memcpy(p + at, &l, 4);
         at += 4;
         if (l != MISSING) {
-            memcpy(p + at, doc + c->kat[2 * k], sz);
+            memcpy(p + at, (q->ord[k].expr >= 0 ? q->xs.p : doc) + c->kat[2 * k], sz);
             at += sz;
         }
     }
@@ -2448,14 +2969,20 @@ static int each_cond(const hxq_query *q, int (*fn)(const hxq_query *, const qnod
     }
 }
 
-static int is_range(const qnode *leaf)
+/* A comparison of a path with an operand (not one computed missing). */
+static int cmp_leaf(const hxq_query *q, const qnode *leaf)
 {
-    return leaf->kind == N_CMP && leaf->op != HXQ_EQ && leaf->op != HXQ_NE;
+    return leaf->kind == N_CMP && !val_missing(q, leaf->a);
 }
 
-static int is_eqin(const qnode *leaf)
+static int is_range(const hxq_query *q, const qnode *leaf)
 {
-    return leaf->kind == N_IN || (leaf->kind == N_CMP && leaf->op == HXQ_EQ);
+    return cmp_leaf(q, leaf) && leaf->op != HXQ_EQ && leaf->op != HXQ_NE;
+}
+
+static int is_eqin(const hxq_query *q, const qnode *leaf)
+{
+    return leaf->kind == N_IN || (cmp_leaf(q, leaf) && leaf->op == HXQ_EQ);
 }
 
 enum { COND_EQIN, COND_EQ, COND_RANGE };
@@ -2472,9 +2999,9 @@ typedef struct condat
 static int find_cond(const hxq_query *q, const qnode *leaf, void *ctx)
 {
     condat *f = (condat *)ctx;
-    int kind = f->kind == COND_EQIN ? is_eqin(leaf)
-               : f->kind == COND_EQ ? leaf->kind == N_CMP && leaf->op == HXQ_EQ
-                                    : is_range(leaf);
+    int kind = f->kind == COND_EQIN ? is_eqin(q, leaf)
+               : f->kind == COND_EQ ? cmp_leaf(q, leaf) && leaf->op == HXQ_EQ
+                                    : is_range(q, leaf);
     f->n++;
     if (!kind || !hxq__path_eq(q->path[leaf->path], f->path))
         return 0;
@@ -2513,7 +3040,7 @@ static int narrow(const hxq_query *q, const qnode *leaf, void *ctx)
     const uint8_t *o;
     size_t on;
     uint8_t key[HXQ_IKEY];
-    if (!is_range(leaf) || !hxq__path_eq(q->path[leaf->path], ra->path))
+    if (!is_range(q, leaf) || !hxq__path_eq(q->path[leaf->path], ra->path))
         return 0;
     operand(q, leaf->a, &o, &on);
     hxq__ikey_item(o, key);
@@ -2599,7 +3126,8 @@ static void ix_score(const hxq_query *q, const hxq__cindex *x, uint32_t nord, ix
         if (p->j == 0)
             p->first = pos;
     }
-    if (nord && !x->multi) { /* (a multikey index gives no order) */
+    if (nord && !x->multi && q->ord[0].expr < 0) { /* (a multikey index gives no
+                                                      order, nor one an expression) */
         for (m = 0; m < x->np; m++)
             if (hxq__path_eq(q->path[q->ord[0].path], x->path[m]))
                 break;
@@ -2696,7 +3224,7 @@ static int eqin_indexed(const hxq_query *q, const qnode *leaf, void *ctx)
 {
     const eqat *e = (const eqat *)ctx;
     uint32_t i;
-    if (!is_eqin(leaf))
+    if (!is_eqin(q, leaf))
         return 0;
     for (i = 0; i < e->col->nix; i++)
         if (usable(e->c, e->col, i) && hxq__path_eq(q->path[leaf->path], e->col->ix[i].path[0]))
@@ -2715,9 +3243,9 @@ static int other_cond(const hxq_query *q, const qnode *leaf, void *ctx)
 {
     const onlyat *o = (const onlyat *)ctx;
     uint32_t k;
-    if (is_range(leaf))
+    if (is_range(q, leaf))
         return !hxq__path_eq(q->path[leaf->path], o->x->path[o->m]);
-    if (leaf->kind == N_CMP && leaf->op == HXQ_EQ)
+    if (cmp_leaf(q, leaf) && leaf->op == HXQ_EQ)
         for (k = 0; k < o->m; k++)
             if (hxq__path_eq(q->path[leaf->path], o->x->path[k]))
                 return 0;
@@ -2874,6 +3402,36 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
     return HXQ_OK;
 }
 
+/* The operands computed at the open (those of a path's comparison with an
+ * expression of operands alone), into q->fold; when no cursor of q is
+ * open (else they are made, and cannot have changed). */
+static hxq_status fold(hxq_query *q)
+{
+    uint32_t i;
+    q->fold.n = 0;
+    for (i = 0; i < q->nval; i++) {
+        qval *v = &q->val[i];
+        xv r;
+        hxq_status s;
+        if (v->expr < 0)
+            continue;
+        q->xs.n = 0;
+        s = xeval(q, (uint32_t)v->expr, NULL, 0, &r);
+        if (s != HXQ_OK)
+            return s;
+        v->off = q->fold.n;
+        v->len = MISSING;
+        if (r.where == XV_MISSING)
+            continue;
+        if (hxq__buf_put(&q->fold, xv_ptr(q, &r), r.n) != 0) {
+            q->fold.nomem = 0;
+            return HXQ_E_NOMEM;
+        }
+        v->len = (uint32_t)r.n;
+    }
+    return HXQ_OK;
+}
+
 /* A cursor on the database (ds NULL) or on a document snapshot. */
 static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hxq_query *q,
                              hxq_cursor **out)
@@ -2900,6 +3458,11 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
             return HXQ_E_INVALID;
         if (q->hroot >= 0 && (!is_agg(q) || !having_ok(q, (uint32_t)q->hroot)))
             return HXQ_E_INVALID;
+        if (!q->cursors) {
+            s = fold(q);
+            if (s != HXQ_OK)
+                return s;
+        }
     }
     s = ds ? hxq__dsnap_coll(ds, coll, &col) : hxq__docs_coll(docs, coll, &col);
     if (s != HXQ_OK)
@@ -3026,11 +3589,24 @@ static hxq_status next_streamed(hxq_cursor *c, const void **id, uint32_t *idlen,
         return HXQ_NOT_FOUND;
     for (;;) {
         int m;
-        s = candidate(c, &i, &il);
-        if (s == HXQ_OK && !i)
-            continue;
-        if (s == HXQ_OK)
+        if (c->rematch) { /* its match ran out of memory: c->val still holds it */
+            c->rematch = 0;
+            i = c->mid;
+            il = c->midl;
+            s = HXQ_OK;
+        } else {
+            s = candidate(c, &i, &il);
+            if (s == HXQ_OK && !i)
+                continue;
+        }
+        if (s == HXQ_OK) {
             s = matches(c->q, c->val.p, c->val.n, &m);
+            if (s == HXQ_E_NOMEM) {
+                c->rematch = 1;
+                c->mid = i;
+                c->midl = il;
+            }
+        }
         if (s != HXQ_OK)
             return s;
         if (!m)

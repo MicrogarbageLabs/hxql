@@ -70,6 +70,10 @@ typedef struct hxq_chead
  * raw bits. */
 hxq_status hxq__cbor_head(const uint8_t *p, size_t n, hxq_chead *h);
 
+/* d as a CBOR float in the shortest width that holds it exactly, into
+ * out (9 bytes at most): how many bytes. Every NaN is f9 7e00. */
+size_t hxq__cbor_float_bytes(double d, uint8_t *out);
+
 /* Append the shortest head for major / arg (b->nomem on failure). */
 void hxq__cbor_put_head(hxq_buf *b, uint8_t major, uint64_t arg);
 
@@ -210,6 +214,15 @@ double hxq__xsum_mean(const hxq_xsum *x);
 /* d as hxql writes a number it computed: an integer when it is integral
  * and fits int64 or uint64, else a double. */
 void hxq__put_number(hxq_buf *b, double d);
+/* Expressions' arithmetic (src/hxq_expr.c), on numbers as CBOR items:
+ * a op b (hxq_arith), -a, and the functions HXQ_FN_ABS to HXQ_FN_TRUNC.
+ * 0: the result, exact or the nearest double, in out[0..*on) (9 bytes at
+ * most); 1: missing (an operand that is no number, x / 0, x % 0). */
+int hxq__num_arith(int op, const uint8_t *a, size_t an, const uint8_t *b, size_t bn,
+                   uint8_t *out, size_t *on);
+int hxq__num_neg(const uint8_t *a, size_t an, uint8_t *out, size_t *on);
+int hxq__num_round(int fn, const uint8_t *a, size_t an, uint8_t *out, size_t *on);
+
 /* The canonical form of a value: every number as hxq__put_number writes
  * it, inside arrays and maps too, in the deterministic encoding; equal
  * values (as hxq__cbor_cmp compares them) have the same bytes. */
@@ -461,6 +474,9 @@ enum { HXQ__Q_CMP, HXQ__Q_IN, HXQ__Q_EXISTS };
  * the offending byte. */
 hxq_qn hxq__q_leaf(hxq_query *q, int kind, hxq_op op, const char *path,
                   size_t plen, const hxq_value *v, uint32_t n, size_t *path_err);
+
+/* hxq_x_path with the path as text[0..plen) (*path_err as above). */
+hxq_qn hxq__x_path(hxq_query *q, const char *path, size_t plen, size_t *path_err);
 
 /* hxq_query_order with the path as text[0..plen). */
 /* Aggregates, for the QL: paths and names with lengths (*path_err

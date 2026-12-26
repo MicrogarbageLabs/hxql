@@ -210,10 +210,10 @@ static int narrow(uint64_t u, int ebits, int mbits, uint32_t *out)
     return 0;
 }
 
-/* d in the shortest width that holds it exactly; every NaN as f9 7e00. */
-static void put_float(hxq_buf *b, double d)
+/* d in the shortest width that holds it exactly, into h (9 bytes at
+ * most): how many bytes. Every NaN is f9 7e00. */
+size_t hxq__cbor_float_bytes(double d, uint8_t *h)
 {
-    uint8_t h[9];
     uint64_t u = dbits(d);
     uint32_t v;
     int i;
@@ -221,23 +221,30 @@ static void put_float(hxq_buf *b, double d)
         h[0] = 0xF9;
         h[1] = 0x7E;
         h[2] = 0x00;
-        hxq__buf_put(b, h, 3);
-    } else if (narrow(u, 5, 10, &v)) {
+        return 3;
+    }
+    if (narrow(u, 5, 10, &v)) {
         h[0] = 0xF9;
         h[1] = (uint8_t)(v >> 8);
         h[2] = (uint8_t)v;
-        hxq__buf_put(b, h, 3);
-    } else if (narrow(u, 8, 23, &v)) {
+        return 3;
+    }
+    if (narrow(u, 8, 23, &v)) {
         h[0] = 0xFA;
         for (i = 0; i < 4; i++)
             h[1 + i] = (uint8_t)(v >> (8 * (3 - i)));
-        hxq__buf_put(b, h, 5);
-    } else {
-        h[0] = 0xFB;
-        for (i = 0; i < 8; i++)
-            h[1 + i] = (uint8_t)(u >> (8 * (7 - i)));
-        hxq__buf_put(b, h, 9);
+        return 5;
     }
+    h[0] = 0xFB;
+    for (i = 0; i < 8; i++)
+        h[1 + i] = (uint8_t)(u >> (8 * (7 - i)));
+    return 9;
+}
+
+static void put_float(hxq_buf *b, double d)
+{
+    uint8_t h[9];
+    hxq__buf_put(b, h, hxq__cbor_float_bytes(d, h));
 }
 
 /* ---- UTF-8 ------------------------------------------------------------------- */
@@ -854,8 +861,15 @@ static int int_dbl(int neg, uint64_t arg, double d)
         return -1;
     if (d >= 18446744073709551616.0) /* 2^64 */
         return -1;
-    if (d < -9223372036854775808.0) /* -2^63 */
-        return 1;
+    if (d < -9223372036854775808.0) { /* below -2^63, where CBOR has integers
+                                         down to -2^64 (and d is integral) */
+        if (!neg || arg < 9223372036854775808ull || d < -18446744073709551616.0)
+            return 1;
+        if (d == -18446744073709551616.0)
+            return arg == UINT64_MAX ? 0 : 1;
+        m = (uint64_t)(-d);
+        return cmp_u64(m - 1, arg); /* (-1 - arg) - (-m) */
+    }
     if (d >= 0) {
         if (neg)
             return -1;

@@ -171,6 +171,7 @@ static void check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
         uint64_t limit = 0, offset = 0;
         HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
         nmn = 0;
+        nmx = 0;
         nbind = 0;
         f = gen_filter(q, 3, &m);
         HXREQUIRE(f >= 0);

@@ -1737,6 +1737,32 @@ HXTEST(multikey_indexes)
     HXCHECK_EQ_INT(run(NULL, DB("mk.db"), "check", NULL), 0);
 }
 
+/* Expressions (milestone 57): find takes them in a filter and an order;
+ * the help lists them; their errors say where. */
+HXTEST(expressions_in_find)
+{
+    fresh("ex.db");
+    HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);
+    HXCHECK(strstr(out_buf, "price * qty > 100") != NULL);
+    HXREQUIRE_EQ_INT(run("{\"id\": 1, \"doc\": {\"price\": 30, \"qty\": 4, \"name\": \"Ann\"}}\n"
+                         "{\"id\": 2, \"doc\": {\"price\": 2.5, \"qty\": 10}}\n"
+                         "{\"id\": 3, \"doc\": {\"price\": 99, \"qty\": 1, \"name\": \"bob\"}}\n",
+                         DB("ex.db"), "import", "o", NULL),
+                     0);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "find", "o", "price * qty > 50 order by price * qty desc",
+                       NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 1, \"doc\": {\"qty\":4,\"name\":\"Ann\",\"price\":30}}\n"
+                            "{\"id\": 3, \"doc\": {\"qty\":1,\"name\":\"bob\",\"price\":99}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "find", "o", "lower(name) = \"ann\" or qty / 4 = 2.5",
+                       NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 1, \"doc\": {\"qty\":4,\"name\":\"Ann\",\"price\":30}}\n"
+                            "{\"id\": 2, \"doc\": {\"qty\":10,\"price\":2.5}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "find", "o", "price < qty < 3", NULL), 1);
+    HXCHECK(strstr(err_buf, "one comparison at a time") != NULL);
+}
+
 /* --save-indexes (format 7.0): checkpoints keep the built indexes, which
  * the tool's own checkpoint builds first; info and collections say which
  * were loaded from the checkpoint, check compares each with a build from

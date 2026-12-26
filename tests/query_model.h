@@ -6,7 +6,9 @@
  * model's orders. tests/query.c checks queries against it; tests/docsnap.c
  * checks the queries of document snapshots. A document may expire
  * (milestone 47): at exp, by the model's clock qm_now, it is not in its
- * collection (qm_live). Header-only: static
+ * collection (qm_live). With qm_exprs (milestone 57), filters compare
+ * expressions (arithmetic and functions over paths and operands, computed
+ * by tests/num_model.h) and orders may be by one. Header-only: static
  * functions and state, one copy per suite.
  *
  * Public domain (CC0). No warranty.
@@ -15,6 +17,7 @@
 #define HXQ_TEST_QUERY_MODEL_H
 
 #include "hxq_doc.h"
+#include "num_model.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -331,13 +334,15 @@ static void qm_encode(const mdoc *m, wbuf *w)
     }
 }
 
-/* The model's filter tree. */
-enum { M_CMP, M_IN, M_EXISTS, M_AND, M_OR, M_NOT };
+/* The model's filter tree. M_CMPX compares expressions xl and xr (xl may
+ * be a path with [*]); M_INX is expression xl in the list v. */
+enum { M_CMP, M_IN, M_EXISTS, M_AND, M_OR, M_NOT, M_CMPX, M_INX };
 typedef struct mnode
 {
     int kind, op, path, nv, nk;
     int v[3];
     int kid[3];
+    int xl, xr;
 } mnode;
 
 static mnode mn[4096];
@@ -358,6 +363,315 @@ static hxq_value operand_for(hxq_query *q, int k, int *use_param)
     return pv_value(k);
 }
 
+/* ---- expressions (milestone 57) ----------------------------------------------------------- */
+
+/* An expression: a path (paths[path]), an operand (pool lit, or parameter
+ * param), arithmetic (op hxq_arith, kids 0 and 1), a negation (kid 0), a
+ * function (op hxq_fn, nk kids). */
+enum { X_PATH, X_LIT, X_ARITH, X_NEG, X_FN };
+typedef struct mx
+{
+    int kind, op, path, lit, param, nk;
+    int kid[2];
+} mx;
+
+static int qm_exprs;
+static mx mxs[8192];
+static int nmx;
+
+/* A random expression, built in both: its model node through *x. Paths
+ * without [*]; konst: operands alone (no path). */
+static hxq_qn gen_x(hxq_query *q, int depth, int konst, int *x)
+{
+    mx *e = &mxs[*x = nmx++];
+    int r = (int)(rnd() % 10), p;
+    memset(e, 0, sizeof *e);
+    if (depth == 0 || r < 4) {
+        if (!konst && rnd() % 2) {
+            e->kind = X_PATH;
+            e->path = (int)(rnd() % NPATH);
+            return hxq_x_path(q, paths[e->path]);
+        }
+        e->kind = X_LIT;
+        e->lit = (int)(rnd() % NOPERAND);
+        {
+            hxq_value v = operand_for(q, e->lit, &p);
+            e->param = p ? nbind : 0;
+            return hxq_x_value(q, v);
+        }
+    }
+    if (r < 7) {
+        int a, b;
+        hxq_qn ka, kb;
+        e->kind = X_ARITH;
+        e->op = (int)(rnd() % 5);
+        ka = gen_x(q, depth - 1, konst, &a);
+        kb = gen_x(q, depth - 1, konst, &b);
+        mxs[*x].kid[0] = a;
+        mxs[*x].kid[1] = b;
+        return hxq_x_arith(q, (hxq_arith)mxs[*x].op, ka, kb);
+    }
+    if (r < 8) {
+        int a;
+        hxq_qn ka;
+        e->kind = X_NEG;
+        ka = gen_x(q, depth - 1, konst, &a);
+        mxs[*x].kid[0] = a;
+        return hxq_x_neg(q, ka);
+    }
+    {
+        int a, k;
+        hxq_qn ks[2];
+        e->kind = X_FN;
+        e->op = (int)(rnd() % 9);
+        e->nk = e->op == HXQ_FN_COALESCE ? 2 : 1;
+        for (k = 0; k < mxs[*x].nk; k++) {
+            ks[k] = gen_x(q, depth - 1, konst, &a);
+            mxs[*x].kid[k] = a;
+        }
+        return hxq_x_fn(q, (hxq_fn)mxs[*x].op, ks, (uint32_t)mxs[*x].nk);
+    }
+}
+
+static const char *const fn_ql[9] = { "abs",    "FLOOR", "ceil",  "Round",   "trunc",
+                                      "length", "lower", "UPPER", "coalesce" };
+static const char *const arith_ql[5] = { "+", "-", "*", "/", "%" };
+
+/* Expression x as QL text. Where a condition begins (cstart) a first
+ * operand is read as a path, so an operand or a negation there goes
+ * inside coalesce(e, e), where it is read as a value. */
+static void render_x(int x, int cstart, char *out, size_t cap, size_t *at)
+{
+    const mx *e = &mxs[x];
+    int k;
+#define PUT(...) (*at += (size_t)snprintf(out + *at, cap - *at, __VA_ARGS__))
+    if (cstart && (e->kind == X_LIT || e->kind == X_NEG)) {
+        PUT("coalesce(");
+        render_x(x, 0, out, cap, at);
+        PUT(", ");
+        render_x(x, 0, out, cap, at);
+        PUT(")");
+        return;
+    }
+    switch (e->kind) {
+    case X_PATH:
+        PUT("%s", paths[e->path]);
+        return;
+    case X_LIT:
+        if (e->param)
+            PUT("?%d", e->param);
+        else
+            PUT("%s", pool_ql[e->lit]);
+        return;
+    case X_NEG:
+        PUT("-(");
+        render_x(e->kid[0], 0, out, cap, at);
+        PUT(")");
+        return;
+    case X_ARITH:
+        PUT("(");
+        render_x(e->kid[0], cstart, out, cap, at);
+        /* (a - b needs its blanks: a-b is one name) */
+        PUT(rnd() % 2 || e->op == HXQ_SUB ? " %s " : "%s", arith_ql[e->op]);
+        render_x(e->kid[1], 0, out, cap, at);
+        PUT(")");
+        return;
+    default:
+        PUT("%s(", fn_ql[e->op]);
+        for (k = 0; k < e->nk; k++) {
+            if (k)
+                PUT(", ");
+            render_x(e->kid[k], 0, out, cap, at);
+        }
+        PUT(")");
+        return;
+    }
+#undef PUT
+}
+
+/* A value as the model sees one: missing (cls 0), a pool value (pool), a
+ * number computed (num), a text computed (text). */
+typedef struct qv
+{
+    int cls, pool;
+    exr num;
+    char text[8];
+    size_t tn;
+} qv;
+
+static qv qv_pool(int k)
+{
+    qv v;
+    memset(&v, 0, sizeof v);
+    v.cls = pv_class(k);
+    v.pool = k;
+    return v;
+}
+
+static qv qv_missing(void)
+{
+    qv v;
+    memset(&v, 0, sizeof v);
+    v.pool = -1;
+    return v;
+}
+
+static void qv_nm(const qv *v, exn *x)
+{
+    exr n;
+    if (v->pool < 0) {
+        nm_of(x, &v->num);
+        return;
+    }
+    n.t = pool[v->pool].t;
+    n.i = pool[v->pool].i;
+    n.u = pool[v->pool].u;
+    n.f = pool[v->pool].f;
+    nm_of(x, &n);
+}
+
+static qv qv_num(exr n)
+{
+    qv v = qv_missing();
+    if (n.t == 'x')
+        return v;
+    v.cls = 3;
+    v.num = n;
+    return v;
+}
+
+static const char *qv_text(const qv *v, size_t *n)
+{
+    if (v->pool >= 0) {
+        *n = pool[v->pool].sn;
+        return pool[v->pool].s;
+    }
+    *n = v->tn;
+    return v->text;
+}
+
+static qv m_xeval(int x, const mdoc *doc)
+{
+    const mx *e = &mxs[x];
+    qv a, b;
+    exn na, nb;
+    switch (e->kind) {
+    case X_PATH:
+        return doc->f[e->path] >= 0 ? qv_pool(doc->f[e->path]) : qv_missing();
+    case X_LIT:
+        return qv_pool(e->lit);
+    case X_NEG:
+        a = m_xeval(e->kid[0], doc);
+        if (a.cls != 3)
+            return qv_missing();
+        qv_nm(&a, &na);
+        return qv_num(nm_neg(&na));
+    case X_ARITH:
+        a = m_xeval(e->kid[0], doc);
+        b = m_xeval(e->kid[1], doc);
+        if (a.cls != 3 || b.cls != 3)
+            return qv_missing();
+        qv_nm(&a, &na);
+        qv_nm(&b, &nb);
+        return qv_num(nm_op(e->op, &na, &nb));
+    default:
+        break;
+    }
+    if (e->op == HXQ_FN_COALESCE) {
+        a = m_xeval(e->kid[0], doc);
+        return a.cls ? a : m_xeval(e->kid[1], doc);
+    }
+    a = m_xeval(e->kid[0], doc);
+    if (e->op <= HXQ_FN_TRUNC) {
+        if (a.cls != 3)
+            return qv_missing();
+        qv_nm(&a, &na);
+        return qv_num(nm_round(e->op, &na));
+    }
+    if (e->op == HXQ_FN_LENGTH) {
+        exr n;
+        size_t len, k;
+        const char *s;
+        memset(&n, 0, sizeof n);
+        n.t = 'i';
+        if (a.cls == 4) {
+            s = qv_text(&a, &len);
+            for (k = 0; k < len; k++)
+                n.i += ((uint8_t)s[k] & 0xC0) != 0x80;
+        } else if (a.cls == 5) {
+            n.i = (int64_t)pool[a.pool].sn;
+        } else if (a.cls == 6 || a.cls == 7) {
+            n.i = hexval(pool[a.pool].s[1]); /* (one hex digit: few elements) */
+        } else {
+            return qv_missing();
+        }
+        return qv_num(n);
+    }
+    if (a.cls != 4)
+        return qv_missing();
+    {
+        qv t = qv_missing();
+        const char *s = qv_text(&a, &t.tn);
+        size_t k;
+        t.cls = 4;
+        memcpy(t.text, s, t.tn);
+        for (k = 0; k < t.tn; k++) {
+            if (e->op == HXQ_FN_LOWER && t.text[k] >= 'A' && t.text[k] <= 'Z')
+                t.text[k] = (char)(t.text[k] + 32);
+            else if (e->op == HXQ_FN_UPPER && t.text[k] >= 'a' && t.text[k] <= 'z')
+                t.text[k] = (char)(t.text[k] - 32);
+        }
+        return t;
+    }
+}
+
+/* Two present values of one class in the query order: -1, 0, 1. */
+static int qv_cmp(const qv *a, const qv *b)
+{
+    if (a->pool >= 0 && b->pool >= 0)
+        return pool[a->pool].rank < pool[b->pool].rank ? -1
+                                                       : pool[a->pool].rank > pool[b->pool].rank;
+    if (a->cls == 3) {
+        exn x, y;
+        qv_nm(a, &x);
+        qv_nm(b, &y);
+        return nm_cmp(&x, &y);
+    }
+    {
+        size_t an, bn;
+        const char *as = qv_text(a, &an), *bs = qv_text(b, &bn);
+        int c = memcmp(as, bs, an < bn ? an : bn);
+        if (c)
+            return c < 0 ? -1 : 1;
+        return an < bn ? -1 : an > bn;
+    }
+}
+
+/* Does a compare with b as op says (!= taken as =)? */
+static int qv_holds(int op, const qv *a, const qv *b)
+{
+    int c;
+    if (!a->cls || a->cls != b->cls)
+        return 0;
+    c = qv_cmp(a, b);
+    switch (op) {
+    case HXQ_EQ:
+    case HXQ_NE: return c == 0;
+    case HXQ_LT: return c < 0;
+    case HXQ_LE: return c <= 0;
+    case HXQ_GT: return c > 0;
+    default:     return c >= 0;
+    }
+}
+
+/* The order of values (missing first, then by class): -1, 0, 1. */
+static int qv_order(const qv *a, const qv *b)
+{
+    if (a->cls != b->cls)
+        return a->cls < b->cls ? -1 : 1;
+    return a->cls ? qv_cmp(a, b) : 0;
+}
+
 /* A random filter, built in both: its model node through *m. */
 static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
 {
@@ -365,6 +679,55 @@ static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
     int r = (int)(rnd() % 10), i, p;
     memset(x, 0, sizeof *x);
     memset(param_of[*m], 0, sizeof param_of[*m]);
+    if ((depth == 0 || r < 4) && qm_exprs && rnd() % 2) {
+        /* expressions compared: a path (with [*] too) and one of operands
+         * alone (computed at the open: an index can answer it), or any two;
+         * or an expression in a list */
+        int a, b, k;
+        hxq_qn ka, kb;
+        r = (int)(rnd() % 8);
+        if (r < 5) {
+            x->kind = M_CMPX;
+            x->op = (int)(rnd() % 6);
+            if (r < 2) {
+                mx *e = &mxs[a = nmx++];
+                memset(e, 0, sizeof *e);
+                e->kind = X_PATH;
+                e->path = (int)(rnd() % (qm_arrays ? NPATH + NSTAR : NPATH));
+                ka = hxq_x_path(q, paths[e->path]);
+                kb = gen_x(q, 2, 1, &b);
+            } else {
+                ka = gen_x(q, 2, 0, &a);
+                kb = gen_x(q, 2, r == 4, &b);
+            }
+            if (rnd() % 4 == 0 && mxs[a].path < NPATH) { /* the other way round */
+                static const int sw[6] = { HXQ_EQ, HXQ_NE, HXQ_GT, HXQ_GE, HXQ_LT, HXQ_LE };
+                hxq_qn kt = ka;
+                int t = a;
+                ka = kb;
+                kb = kt;
+                a = b;
+                b = t;
+                mn[*m].op = sw[mn[*m].op];
+            }
+            mn[*m].xl = a;
+            mn[*m].xr = b;
+            return hxq_q_cmpx(q, ka, (hxq_op)mn[*m].op, kb);
+        }
+        {
+            hxq_value v[3];
+            x->kind = M_INX;
+            ka = gen_x(q, 2, 0, &a);
+            mn[*m].xl = a;
+            mn[*m].nv = (int)(rnd() % 4);
+            for (k = 0; k < mn[*m].nv; k++) {
+                mn[*m].v[k] = (int)(rnd() % NOPERAND);
+                v[k] = operand_for(q, mn[*m].v[k], &p);
+                param_of[*m][k] = p ? nbind : 0;
+            }
+            return hxq_q_inx(q, ka, v, (uint32_t)mn[*m].nv);
+        }
+    }
     if (depth == 0 || r < 4) {
         x->path = (int)(rnd() % (qm_arrays ? NPATH + NSTAR : NPATH));
         r = (int)(rnd() % 8);
@@ -447,8 +810,18 @@ static void render(int i, char *out, size_t cap, size_t *at)
     case M_EXISTS:
         PUT("exists( %s )", paths[x->path]);
         return;
+    case M_CMPX:
+        render_x(x->xl, 1, out, cap, at);
+        PUT(" %s ", op_ql[x->op]);
+        render_x(x->xr, 0, out, cap, at);
+        return;
+    case M_INX:
     case M_IN:
-        PUT("%s in [", paths[x->path]);
+        if (x->kind == M_INX)
+            render_x(x->xl, 1, out, cap, at);
+        else
+            PUT("%s", paths[x->path]);
+        PUT(" in [");
         for (k = 0; k < x->nv; k++) {
             if (param_of[i][k])
                 PUT("%s?%d", k ? ", " : "", param_of[i][k]);
@@ -536,6 +909,30 @@ static int m_eval(int i, const mdoc *doc)
         return 0;
     case M_NOT:
         return !m_eval(x->kid[0], doc);
+    case M_CMPX: {
+        qv b = m_xeval(x->xr, doc);
+        const mx *l = &mxs[x->xl];
+        if (l->kind == X_PATH && l->path >= NPATH) { /* any value of a [*] path */
+            m_values(doc, l->path, v, &nv);
+            for (k = 0; k < nv && !any; k++)
+                if (v[k] != MAPV) {
+                    qv a = qv_pool(v[k]);
+                    any = b.cls && qv_holds(x->op, &a, &b);
+                }
+        } else {
+            qv a = m_xeval(x->xl, doc);
+            any = b.cls && qv_holds(x->op, &a, &b);
+        }
+        return x->op == HXQ_NE ? !any : any;
+    }
+    case M_INX: {
+        qv a = m_xeval(x->xl, doc);
+        for (k = 0; k < x->nv && !any; k++) {
+            qv b = qv_pool(x->v[k]);
+            any = qv_holds(HXQ_EQ, &a, &b);
+        }
+        return any;
+    }
     default:
         break;
     }
@@ -546,7 +943,34 @@ static int m_eval(int i, const mdoc *doc)
     return x->kind == M_CMP && x->op == HXQ_NE ? !any : any;
 }
 
-static int nord, ord_path[2], ord_desc[2];
+/* The order: by paths[ord_path[k]], or with ord_x[k] >= 0 (milestone 57)
+ * by that expression's value. */
+static int nord, ord_path[2], ord_desc[2], ord_x[2] = { -1, -1 };
+
+/* An order key computed for a document, kept while one sort goes on
+ * (computing is slow, sorting asks often): the documents' keys, by the
+ * document's address. */
+static struct
+{
+    const mdoc *d;
+    int x;
+    qv v;
+} okeys[2 * NDOC];
+static int nokeys;
+
+static qv order_key(int x, const mdoc *d)
+{
+    int k;
+    for (k = 0; k < nokeys; k++)
+        if (okeys[k].d == d && okeys[k].x == x)
+            return okeys[k].v;
+    if (nokeys == 2 * NDOC)
+        nokeys = 0; /* (a new sort: start again) */
+    okeys[nokeys].d = d;
+    okeys[nokeys].x = x;
+    okeys[nokeys].v = m_xeval(x, d);
+    return okeys[nokeys++].v;
+}
 
 static int m_order(const void *pa, const void *pb)
 {
@@ -554,9 +978,14 @@ static int m_order(const void *pa, const void *pb)
     int k, c;
     uint32_t n;
     for (k = 0; k < nord; k++) {
-        int fa = a->f[ord_path[k]], fb = b->f[ord_path[k]];
-        int ra = fa < 0 ? -1 : pool[fa].rank, rb = fb < 0 ? -1 : pool[fb].rank;
-        c = ra < rb ? -1 : ra > rb;
+        if (ord_x[k] >= 0) {
+            qv va = order_key(ord_x[k], a), vb = order_key(ord_x[k], b);
+            c = qv_order(&va, &vb);
+        } else {
+            int fa = a->f[ord_path[k]], fb = b->f[ord_path[k]];
+            int ra = fa < 0 ? -1 : pool[fa].rank, rb = fb < 0 ? -1 : pool[fb].rank;
+            c = ra < rb ? -1 : ra > rb;
+        }
         if (ord_desc[k])
             c = -c;
         if (c)

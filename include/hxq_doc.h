@@ -430,6 +430,46 @@ hxq_qn hxq_q_not(hxq_query *q, hxq_qn a);
 hxq_qn hxq_q_all(hxq_query *q, const hxq_qn *k, uint32_t n);
 hxq_qn hxq_q_any(hxq_query *q, const hxq_qn *k, uint32_t n);
 
+/*
+ * Expressions (docs/QUERY.md, "Expressions"): nodes too, that give a value
+ * instead of a truth, compared with hxq_q_cmpx and hxq_q_inx or ordered
+ * by with hxq_query_orderx. Arithmetic is on numbers, exact, then rounded
+ * once: an integer when the exact result is integral and fits int64 or
+ * uint64, else the nearest double. An operand that is missing or not a
+ * number (or a function's argument of the wrong class) makes the result
+ * missing, and so does x / 0 or x % 0; a comparison with a missing side is
+ * false (HXQ_NE true). A path with [*] may only be a whole side of a
+ * comparison, the other side without one (HXQ_E_INVALID). A side of only
+ * values and parameters is computed when the query opens, so a path
+ * compared with it can be answered from an index, as with hxq_q_cmp.
+ *   HXQ_FN_ABS, _FLOOR, _CEIL, _ROUND (halves away from zero), _TRUNC: one
+ *          number; HXQ_FN_LENGTH: text in code points, bytes, an array's
+ *          elements, a map's entries; HXQ_FN_LOWER, _UPPER: text, ASCII
+ *          letters only; HXQ_FN_COALESCE: the first of 2 to 16 that is
+ *          present.
+ */
+typedef enum hxq_arith
+{
+    HXQ_ADD, HXQ_SUB, HXQ_MUL, HXQ_DIV, HXQ_MOD
+} hxq_arith;
+
+typedef enum hxq_fn
+{
+    HXQ_FN_ABS, HXQ_FN_FLOOR, HXQ_FN_CEIL, HXQ_FN_ROUND, HXQ_FN_TRUNC,
+    HXQ_FN_LENGTH, HXQ_FN_LOWER, HXQ_FN_UPPER, HXQ_FN_COALESCE
+} hxq_fn;
+
+hxq_qn hxq_x_path(hxq_query *q, const char *path);          /* the value at a path */
+hxq_qn hxq_x_value(hxq_query *q, hxq_value v);              /* a value or parameter */
+hxq_qn hxq_x_arith(hxq_query *q, hxq_arith op, hxq_qn a, hxq_qn b);
+hxq_qn hxq_x_neg(hxq_query *q, hxq_qn a);
+hxq_qn hxq_x_fn(hxq_query *q, hxq_fn f, const hxq_qn *args, uint32_t n);
+/* a op b, two expressions; hxq_q_cmp(q, p, op, v) is
+ * hxq_q_cmpx(q, hxq_x_path(q, p), op, hxq_x_value(q, v)). */
+hxq_qn hxq_q_cmpx(hxq_query *q, hxq_qn a, hxq_op op, hxq_qn b);
+/* The expression a equals one of v[0..n). */
+hxq_qn hxq_q_inx(hxq_query *q, hxq_qn a, const hxq_value *v, uint32_t n);
+
 /* HXQ_OK, or the failure a builder kept. */
 hxq_status hxq_query_status(const hxq_query *q);
 
@@ -438,6 +478,9 @@ hxq_status hxq_query_where(hxq_query *q, hxq_qn node);
 
 /* Then order by path (appended to the order so far); desc: descending. */
 hxq_status hxq_query_order(hxq_query *q, const char *path, int desc);
+/* Then order by the value of expression e (missing first, as a missing
+ * path); not in an aggregate query (HXQ_E_INVALID at the open). */
+hxq_status hxq_query_orderx(hxq_query *q, hxq_qn e, int desc);
 
 /* At most limit results, after skipping offset of them. */
 hxq_status hxq_query_limit(hxq_query *q, uint64_t limit);

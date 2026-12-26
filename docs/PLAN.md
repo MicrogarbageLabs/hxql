@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is done. Phase 24 (section 30: expressions, milestones 57-58) is planned; milestone 57 is done. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -2032,3 +2032,107 @@ matrix[*][*] = 0
     Mutation checks: 17 of 18 planted bugs caught, two only after `multikey_pool_grows` was added (a write, or a build, making room for one entry where a document has several); the one left is equivalent (a document's repeated keys not dropped: the tree refuses an entry it has, and a second remove finds none).
 
 Not in this phase: one element meeting several conditions (`any(items, a = 1 and b = 2)`), `[*]` in orders, groups and selects (unwinding an array into rows), a scalar taken as a one-element array, multikey unique indexes, an order read from a multikey index, and more than one `[*]` path in an index.
+
+## 30. Phase 24: expressions
+
+Decided (2026-12-25): Phase 24 adds **expressions** to queries: arithmetic and a few functions over a document's values, wherever a query names a value today. A filter can compare two fields (`end > start`) or a computed value (`price * qty > 100`), an order or a group can be computed (`group by floor(t / 3600) as hour`), and the rows can hold computed values (`sum(price * qty)`, `max(temp) - min(temp) as spread`). Today each condition is a path against a literal, and every item of a row is a path or an aggregate of one. The choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### No format step
+
+Expressions are computed when a query reads; nothing new is written, and every database from 1.0 on can be asked. Indexes stay indexes of paths.
+
+### The language (`docs/QUERY.md` changes with it)
+
+```
+end > start
+price * qty >= 100 and abs(delta) < 0.5
+t % 3600 in [0, 1800] order by price * qty desc
+lower(name) = "ann" and length(tags) > 2
+group by sensor, floor(t / 3600) as hour select avg(temp) as mean, max(temp) - min(temp) as spread
+```
+
+* **Operators**: `+`, `-`, `*`, `/`, `%` and a unary `-`, with the usual precedence (`*`, `/`, `%` over `+`, `-`, left-associative), brackets, and below them the comparisons, then `not`, `and`, `or`. A comparison takes two expressions; comparisons do not chain (`a < b < c` is an error, "one comparison at a time").
+* **Functions** *(default)*, each name a word only right before `(`, any case, as the aggregates' names are, so none is reserved: `abs`, `floor`, `ceil`, `round` (halves away from zero), `trunc` (numbers); `length` (text in code points, bytes in bytes, an array's elements, a map's entries); `lower`, `upper` (text, ASCII letters only: no Unicode case tables in the library); `coalesce(e1, ..., en)` (the first that is present, 2 to 16 of them). A wrong count of arguments, or a name that is no function, is an error at the name.
+* **Every query that parses today means what it meant.** So:
+  * **A condition's first operand is read as today**: at the start of the filter, and right after `and`, `or`, `not` or `(`, a name, digits, a value word or a quoted name is a path (`null = 1` and `1 = x` still compare fields called `null` and `1`). Everywhere else an operand is read as a value is today (`"x"` a string, `1` a number, `true`, `nan`, `?2`), and any other name is a path: `x = y` (an error today) compares two fields. A path that needs quotes, or a field named like a number or value word, goes first: `"odd name" > y`.
+  * **`-` inside a name is the name's** (it is a name byte): `a-b` is one field, `a - b` a difference, `a -1` too. Where a value is read, `-` before a number is that number's sign (`x = -1`), else negation (`x = -y`); at a condition's start `-y` is still a path.
+  * `+`, `*`, `/` and `%` are not name bytes, so `a+b` and `a*b` need no blanks; `[*]` and `count(*)` keep their stars.
+* **`in`**: its left side may be an expression (`t % 7 in [0, 6]`), its list still values. **`exists`** still takes a path.
+* **`[*]`** only as a whole side of a comparison (or `in`'s left), the other side without one *(default)*: `items[*].price > budget / 2` holds when some price is greater. Inside arithmetic or a function it is an error ("[*] not in an expression"): `items[*].price * items[*].qty` would pair any price with any quantity, not one item's (one element's values together is not in this phase).
+* **Names**: an item of `select` or `group by` that is not a plain path, `count(*)` or an aggregate of a plain path needs `as` ("name it with as"; NULL from the builders is `HXQ_E_INVALID`), so a row's names stay short and never depend on how an expression was spaced.
+* **Nesting**: each operator and function adds a level, as `not` does, under the same 64.
+
+### The meaning
+
+* **Arithmetic is on numbers, exact, rounded once** *(default)*: `+`, `-`, `*`, `/` give the exact result, as an integer when it is integral and fits int64 (or uint64), and otherwise rounded once to the nearest double (ties to even, infinite beyond the largest): the canonical form rows already use. A result then depends on the operands' values and never on their encodings (`1` and `1.0` give one result, as they are one group), and integers stay exact past 2^53. `%` is the remainder of the division truncated toward zero (the dividend's sign), also exact. The other way, converting to doubles and using the machine's arithmetic, would make `x + y` differ for `x` as `1` and as `1.0`.
+* **Infinities and NaN** as their limits: NaN in, NaN out; `inf - inf`, `0 * inf`, `inf / inf` and `inf % y` NaN; `x / inf` 0, `x % inf` x. **`x / 0` and `x % 0` are missing** *(default)*: no number is the answer, and `1 / 0` must equal `1.0 / 0.0`.
+* **Missing in, missing out**: an operand that is missing or not a number (an argument of the wrong class, for a function) makes the expression missing, so `a + b > 3` is false where `b` is missing or text, and `a + b != 3` true, as every condition on a missing path is today. `coalesce` is the way past a missing value.
+* **Functions** give canonical numbers too (`floor(2.5)` is `2`, an integer; a double beyond 2^64 is already integral and stays itself; NaN and infinities pass through); `lower` and `upper` change only `A`-`Z` and `a`-`z`.
+* **Comparisons** of two expressions follow the rules of today's: true when both sides are present, of one class, and compare as the operator says; `!=` is exactly `not =`.
+* **Orders**: `order by e` orders documents (or rows) by `e`'s value, missing first, then by id as today.
+* **The planner**: a side with only literals and parameters is computed when the query opens, so `t > 3600 * 24` is `t > 86400` and uses an index on `t`; such a side that is missing (`1 / 0`) makes its condition false. A condition with paths on both sides, or one whose path side is an expression, never uses an index, nor does an order or a group by an expression; they read the candidates the rest of the filter gives, as `!=` does. An index still never changes a result.
+* **Memory**: an expression's values are computed into a buffer the cursor keeps (`lower` and `upper` make text), `HXQ_E_NOMEM` if it cannot grow; a failed read can be called again, as today.
+
+### The API (`include/hxq_doc.h`)
+
+An expression is a node of the query, as a filter's are (`hxq_qn`), so the builders say everything the QL says:
+
+```c
+hxq_qn hxq_x_path(hxq_query *q, const char *path);         /* the value at a path */
+hxq_qn hxq_x_value(hxq_query *q, hxq_value v);             /* a literal or a parameter */
+hxq_qn hxq_x_arith(hxq_query *q, hxq_arith op, hxq_qn a, hxq_qn b); /* HXQ_ADD, _SUB, _MUL, _DIV, _MOD */
+hxq_qn hxq_x_neg(hxq_query *q, hxq_qn a);
+hxq_qn hxq_x_fn(hxq_query *q, hxq_fn f, const hxq_qn *args, uint32_t n); /* HXQ_FN_ABS, ... */
+hxq_qn hxq_q_cmpx(hxq_query *q, hxq_qn a, hxq_op op, hxq_qn b);
+hxq_qn hxq_q_inx(hxq_query *q, hxq_qn a, const hxq_value *v, uint32_t n);
+hxq_status hxq_query_orderx(hxq_query *q, hxq_qn e, int desc);
+/* milestone 58 */
+hxq_qn hxq_x_agg(hxq_query *q, hxq_agg kind, hxq_qn e);   /* e -1: count(*) */
+hxq_status hxq_query_selectx(hxq_query *q, hxq_qn e, const char *name);
+hxq_status hxq_query_groupx(hxq_query *q, hxq_qn e, const char *name);
+```
+
+An expression node where a filter is wanted (or the other way) is `HXQ_E_INVALID`, kept as the query's error as today. `hxq_q_cmp(q, path, op, v)` is `hxq_q_cmpx(q, hxq_x_path(q, path), op, hxq_x_value(q, v))`, and every older builder keeps its meaning.
+
+### Rows (milestone 58)
+
+* **Projections**: `select price * qty as total, name` gives each document's computed field, absent when it is missing.
+* **Aggregates of expressions**: `sum(price * qty) as revenue`, `avg(abs(delta)) as dev`, `count(distinct lower(name)) as names`; their meaning is the aggregate's over each document's value.
+* **Groups by expressions**: `group by floor(t / 3600) as hour`: documents whose values of the expression are equal are a group, those where it is missing one more; the row's field is the name. Several group items may mix paths and expressions.
+* **Items over a row**: in an aggregate query, an item may combine aggregates and group fields: `max(temp) - min(temp) as spread`, `sum(x) / count(*) as m`, `hour * 3600 as start`. Its paths name group fields (a group path by path, a group expression by its name), and every path outside an aggregate must be one ("not a group path: use an aggregate"); an aggregate inside an aggregate is an error.
+* **`having` and the rows' `order by`** take expressions of row fields (`having spread > 5`, `order by revenue / n desc`).
+* **The planner's aggregate plans** (an end, rows in an index's order, a run at a time, the collection's count) are chosen only for aggregates and groups of plain paths, as today; an item over a row is computed from its row and changes no plan.
+
+### The tool
+
+* `find` takes them as any query; its help lists the operators and functions.
+
+### Milestones (each a separate commit)
+
+57. **Expressions in filters and orders**: the grammar (one expression parser under the comparisons, the compatibility rules above), the exact arithmetic and the functions (`src/hxq_expr.c`, new, beside `src/hxq_agg.c`'s exact sum), missing values, comparisons of two expressions, `in` on an expression, `order by` an expression, constant sides computed at open for the planner, the builders, `QUERY.md`, the tool's help. Tests:
+    * `tests/expr.c` (new): each operator and function on random numbers of every class and magnitude (int64 and uint64 edges, doubles of any bit pattern, subnormals, infinities, NaN, -0.0) against an exact model (a big rational in the test): every result the exact integer or the nearest double, ties to even; equal values in different encodings giving identical bytes; division and remainder by zero missing; `length`, `lower`, `upper` and `coalesce` on every class;
+    * `tests/query_model.h` learns expressions (`qm_exprs`: off, every older round draws as it did); `tests/query.c`'s random filters compare expressions (both sides, missing operands, constant sides on indexed paths) and order by them, built in C and written in the QL, with and without indexes, in the expiring rounds, every result the model's; the allocation sweep runs one with `lower`;
+    * `tests/ql.c`: precedence and brackets, every compatibility rule (`null = 1`, `1 = x`, `a-b`, `a - b`, `x = -y`, `x = y`, `"a" > y`), functions and their errors, `[*]` in an expression refused, the token soup;
+    * `tests/dindex.c`: constant sides planned on an index (and a missing one reading nothing), conditions with paths on both sides never, each result a full read's; `tests/docsnap.c`: a snapshot's queries with expressions against its moment.
+    Done. The arithmetic is `src/hxq_expr.c` (new): a finite number is a sign, 64 bits and a power of two; a sum is exact in a fixed point total of 35 words, a product in 128 bits, a quotient 126 or 127 bits of it with the divisor made odd first (so a remainder means a fraction), a remainder by doubling modulo the divisor; one rounding gives the integer when it fits, else the nearest double. Expressions are nodes of the query (`N_XPATH`, `N_XVAL`, `N_XARITH`, `N_XNEG`, `N_XFN`), compared by `N_CMPX` and `N_INX`; a path compared with operands alone is a plain `N_CMP` whose operand (`qval.expr`) is computed into `q->fold` when the first cursor opens, so the planner sees it as any other. Computed values go into the query's scratch buffer, emptied for each document; `lower` and `upper` are the only ones that can need more of it. The QL has one parser for conditions and expressions (`src/hxq_ql.c`: `or_` down to `atom`, each giving a truth or a value). Changes and findings:
+    * **A bug found by the model**: `hxq__cbor_cmp` took every integer below -2^63 as below every double, so CBOR's -2^64 was not the double -2^64 (and the integers between them compared wrongly with doubles there). Fixed (`int_dbl`); `tests/expr.c` pins it.
+    * **A match that runs out of memory is matched again**: a streamed cursor keeps the candidate it was matching (`rematch`), so the next call goes on from it; before, a filter never allocated.
+    * **The comparison is a level too**: `a = 0 + 1 + ... + 1` takes 63 `+`, not 64 (each operator a level above its operands, the comparison one above its sides), as QUERY.md's nesting says now.
+    * **A side computed missing makes its condition false and uses no index**; the plan said it would read nothing, which only a condition in every combination could. It reads what the rest of the filter gives.
+    * **Errors that are now queries, or other errors**: `a = b` compares two fields; `a = -infinity` is `a = -(infinity)`, a field; `a = -` says "expected a value"; `count (*) = 1` says "no such function" (at the name). `x = [1]` stays an error: where a value is read, a path starts with a name byte. In a number a sign is taken only first and after `e`, so `x = 1+2` and `x = 1-2` are sums (they were bad numbers).
+    * **Expressions are of documents for now**: `having` compares a field with a value ("having compares a field with a value"), and an aggregate query's order key names a row field (an expression there is "not a field of the rows"; `hxq_query_orderx` is `HXQ_E_INVALID` at the open); milestone 58 lifts both.
+    * `hxq__cbor_float_bytes` (`src/hxq_cbor.c`): a double in its shortest width, into bytes, for results that need no buffer.
+
+    Tests:
+    * `tests/expr.c` (new, 6) against `tests/num_model.h` (new: fractions of 5,120-bit integers, rounded by bisecting the doubles' bit patterns and comparing exactly): 4,000 pairs of random numbers (int64 and uint64 at their edges, CBOR's least integers, doubles of any bit pattern in every float width, powers of two and their neighbours, subnormals, infinities, NaN, -0.0), each through the five operators, every result the model's bytes (6,547 integers, 1,828 infinite, 1,387 NaN, 112 missing, 930 subnormal); negation and the five rounding functions on 4,000 more; 48 pinned edges; 2,000 integers as an integer, a wide double and a narrow one, giving identical bytes through every operation; what is not a number, missing; 20,000 pairs ordered as the model orders them.
+    * `tests/query.c`: rounds 11 to 13 of the random filters have expressions (`qm_exprs`; with arrays, expiring, on the ordered index): 643 filters comparing expressions and 459 orders by one, each the model's, built in C and written in the QL; rounds 12 and 13 of the index test (indexes of one path, compound ones): 1,200 queries with expressions, 1,009 through an index, each a plain read's and the model's, never in an index's order when the first key is an expression; the allocation sweep runs one streamed with `upper` and `lower` and one sorted on the index by computed keys (980 points).
+    * `tests/ql.c`: `expressions` (56 queries: precedence, every compatibility rule, the functions, `[*]` as a side, orders; the builders, their refusals, a computed side rebound), `expressions_nest_64_deep`, 25 new errors (and three old ones that are queries now or say otherwise), and the operators and functions in the token soup.
+    * `tests/dindex.c`: `expression_plans` (22 queries, each plan pinned and each result a full read's); `tests/docsnap.c`: rounds 30 to 39 have expressions (99 queries comparing them, 133 orders by one); `tests/tool.c`: `expressions_in_find`.
+
+    Mutation checks: 23 of 24 planted bugs caught, one only after the allocation sweep's streamed query was made to match its first document (whose match is the first to want the scratch: a match that ran out of memory and was not tried again lost no matching document before). The one left is equivalent: a division's remainder left out of its rounding. Whenever there is a remainder, some bit of the 126-bit quotient below the rounding position is set already (the numerator is shifted 63 places or more, so a quotient with its lowest 72 bits zero leaves a remainder that is a multiple of 2^63, and of 2^72 when the divisor passes 2^63, which shifts it 126: below the divisor, only zero), so the remainder never changes a result.
+58. **Expressions in rows**: computed fields in projections, aggregates of expressions, groups by expressions, items over a row, `having` and the rows' order on expressions, the builders' `hxq_x_agg`, `hxq_query_selectx`, `hxq_query_groupx`; README, AGENTS.md, an example (`examples/doc_hourly.c`: readings per sensor and hour, the mean and the spread, the hours with a spread over a bound). Tests:
+    * `tests/agg_model.h` learns them; `tests/query.c`'s random aggregate queries and projections use them (in C and the QL, with indexes, and counting that the aggregate plans are taken only for plain paths), row for row the model's; the allocation sweep runs a group by an expression with an item over its rows;
+    * `tests/ql.c`: names needed with `as`, items naming group expressions, an aggregate inside one, plain paths outside a group, the builders' refusals; `tests/dindex.c`: groups by an expression never in an index's order, each a full read's;
+    * `tests/docsnap.c`: computed rows on snapshots; `tests/tool.c`: `find` with expressions in a filter and in rows.
+
+Not in this phase: indexes of expressions, `[*]` inside an expression (one element's values together), conditions as values (`select a > b as big`), text concatenation and other text functions, Unicode case, scalar `least` and `greatest`, dates and times, expressions in `in` lists, and chained comparisons.

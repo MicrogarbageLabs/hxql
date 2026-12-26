@@ -423,8 +423,7 @@ HXTEST(aggregate_clauses)
                    "{\"n\":4};{\"n\":1,\"select\":2};");
     HXCHECK_EQ_STR(rows(d, "s", "select count(*) as select group by select"),
                    "syntax error at 35: name used twice");
-    HXCHECK_EQ_STR(rows(d, "s", "count (*) = 1"),
-                   "syntax error at 6: expected an operator or 'in'");
+    HXCHECK_EQ_STR(rows(d, "s", "count (*) = 1"), "syntax error at 0: no such function");
     /* the builders: the same; names refused */
     {
         hxq_query *q = NULL;
@@ -769,6 +768,192 @@ HXTEST(array_elements)
     hxq_close(db);
 }
 
+/* ---- expressions (milestone 57) ------------------------------------------------------------ */
+
+HXTEST(expressions)
+{
+    static const struct
+    {
+        const char *q, *want;
+    } cases[] = {
+        { "a + b = 7", "p1" },
+        { "a * b > 10", "p1,p2,p6" },
+        { "a - b = -1", "p1" },
+        { "a / b = 5", "p2" },
+        { "a % 3 = 1", "p2,p4" },            /* (1.0 % 3 too) */
+        { "a / b = 5 or a / 0 = 1", "p2" },  /* x / 0: missing */
+        { "a / 0 != 1", "p1,p2,p3,p4,p5,p6" },
+        { "end > start", "p3" },
+        { "start < end", "p3" },
+        { "a = b", "" },
+        { "a = b - 1", "p1" },
+        { "a = 1+2", "p1" },                 /* (no blanks needed) */
+        { "a = 2+1.0", "p1" },
+        { "a + 0.0 = 9007199254740993", "p6" }, /* exact past 2^53 */
+        { "a + 1 > 9007199254740993", "p6" },
+        { "a + b * 2 = 11", "p1" },          /* precedence */
+        { "(a + b) * 2 = 14", "p1" },
+        { "a - b - 1 = -2", "p1" },          /* from the left */
+        { "a / b / 2 = 2.5", "p2" },
+        { "b * -a = -12", "p1" },            /* - of a value */
+        { "b * - a = -12", "p1" },
+        { "abs(a - b) < 2", "p1,p4" },
+        { "floor(n.x) = 1 and ceil(n.x) = 2 and round(n.x) = 2 and trunc(n.x) = 1", "p1" },
+        { "round(-n.x) = -2 and trunc(-n.x) = -1 and floor(-n.x) = -2", "p1" },
+        { "length(s) = 3", "p1,p2" },
+        { "length(s) = 5", "p3" },           /* code points */
+        { "length(t) = 3 or length(n) = 1", "p1" },
+        { "length(a) = 1", "p3" },           /* ("x"; numbers have none) */
+        { "lower(s) = \"ann\"", "p1" },
+        { "upper(s) = \"BOB\"", "p2" },
+        { "lower(s) = \"\u00c9cole\"", "p3" }, /* ASCII letters only */
+        { "coalesce(c, a) = 3", "p1" },
+        { "coalesce(zz, b, a) > 3", "p1" },
+        { "coalesce(zz, yy) = 1", "" },
+        { "ABS(a) = 3 or Lower(s) = \"bob\"", "p1,p2" },
+        { "a % 2 in [0, 1.5]", "p2" },
+        { "length(s) in [5]", "p3" },
+        { "not a + b = 7", "p2,p3,p4,p5,p6" },
+        { "t[*] = a - 1", "p1" },            /* any element */
+        { "a = t[*]", "p1" },
+        { "t[*] != a - 1", "p2,p3,p4,p5,p6" },
+        { "items[*].p > a * 5", "p1" },
+        /* where a condition begins, its first operand is read as it was: a path */
+        { "-a = -3", "" },                   /* the field "-a" */
+        { "coalesce(-a, 0) = -3", "p1" },
+        { "0 - a = -3", "" },                /* the field "0" */
+        { "1 = 2", "p4" },
+        { "null = 1", "p4" },
+        { "\"1\" = 2", "p4" },
+        { "a-b = 7", "p4" },                 /* one name */
+        { "a -b = 8", "p2" },                /* a - b */
+        { "(1 + 1) = 2", "" },               /* ("1" a field there too) */
+        { "abs (a) = 10", "p2" },
+        /* orders */
+        { "exists(a) order by a * -1", "p3,p6,p2,p1,p4" }, /* missing first */
+        { "exists(s) order by lower(s) desc", "p3,p2,p1" },
+        { "exists(a) order by a % 2, a", "p3,p2,p4,p1,p6" },
+        { "exists(a) order by a % 2 desc, a desc limit 2", "p6,p1" },
+    };
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    hxq_query *q = NULL;
+    hxq_qn x, y, k2[2];
+    size_t k;
+    putj(d, "e", "p1", "{\"a\":3,\"b\":4,\"s\":\"Ann\",\"t\":[1,2,3],\"n\":{\"x\":1.5},"
+                       "\"items\":[{\"p\":5,\"q\":2},{\"p\":20,\"q\":1}]}");
+    putj(d, "e", "p2", "{\"a\":10,\"b\":2,\"s\":\"bob\",\"t\":\"xy\",\"start\":5,\"end\":3}");
+    putj(d, "e", "p3", "{\"a\":\"x\",\"b\":1,\"s\":\"\u00c9COLE\",\"start\":1,\"end\":9}");
+    putj(d, "e", "p4", "{\"a\":1.0,\"b\":0,\"null\":1,\"1\":2,\"a-b\":7}");
+    putj(d, "e", "p5", "{}");
+    putj(d, "e", "p6", "{\"a\":9007199254740993,\"b\":1,\"c\":-9223372036854775808}");
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        if (strcmp(ql(d, "e", cases[k].q), cases[k].want) != 0)
+            hxtests_note("for \"%s\"", cases[k].q);
+        HXCHECK_EQ_STR(result, cases[k].want);
+    }
+
+    /* the builders say the same */
+    HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+    x = hxq_x_arith(q, HXQ_ADD, hxq_x_path(q, "a"), hxq_x_path(q, "b"));
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_cmpx(q, x, HXQ_EQ, hxq_x_value(q, hxq_v_int(7)))),
+                   HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "e", q, 1), "p1");
+    /* a path and operands alone: computed at the open, again after a bind */
+    y = hxq_x_arith(q, HXQ_MUL, hxq_x_value(q, hxq_v_param(1)), hxq_x_value(q, hxq_v_int(2)));
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_cmpx(q, hxq_x_path(q, "a"), HXQ_EQ, y)), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "e", q, 1), "<invalid argument>"); /* (unbound) */
+    HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_int(5)), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "e", q, 1), "p2");
+    HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_float(1.5)), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "e", q, 1), "p1");
+    HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_text("x")), HXQ_OK); /* missing: false */
+    HXCHECK_EQ_STR(run(d, "e", q, 1), "");
+    /* operands on the left, a path on the right */
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_cmpx(q, hxq_x_value(q, hxq_v_int(4)), HXQ_LT,
+                                                 hxq_x_path(q, "a"))), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "e", q, 1), "p2,p6");
+    k2[0] = hxq_x_path(q, "zz");
+    k2[1] = hxq_x_path(q, "b");
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_inx(q, hxq_x_fn(q, HXQ_FN_COALESCE, k2, 2),
+                                                (hxq_value[]){ hxq_v_int(0), hxq_v_int(4) }, 2)),
+                   HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "e", q, 1), "p1,p4");
+    HXCHECK_EQ_INT(hxq_query_orderx(q, hxq_x_neg(q, hxq_x_path(q, "b")), 0), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "e", q, 0), "p1,p4");
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK);
+    /* refused: [*] where several values cannot go, nodes of the wrong kind */
+    HXCHECK_EQ_INT(hxq_query_orderx(q, hxq_x_path(q, "t[*]"), 0), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_x_path(q, "a")), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_orderx(q, hxq_q_exists(q, "a"), 0), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK); /* (refused, not kept) */
+    HXCHECK(hxq_x_arith(q, HXQ_ADD, hxq_x_path(q, "t[*]"), hxq_x_path(q, "a")) < 0);
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    {
+        static const int bad_kind = 0;
+        int i;
+        for (i = 0; i < 7; i++) {
+            hxq_qn r = HXQ_QN_ERROR;
+            HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+            x = hxq_x_path(q, "a");
+            y = hxq_q_exists(q, "a");
+            switch (i + bad_kind) {
+            case 0: r = hxq_q_cmpx(q, x, HXQ_EQ, y); break;              /* a truth */
+            case 1: r = hxq_q_and(q, x, y); break;                        /* a value */
+            case 2: r = hxq_x_fn(q, HXQ_FN_COALESCE, &x, 1); break;       /* 2 to 16 */
+            case 3: r = hxq_x_fn(q, HXQ_FN_ABS, k2, 2); break;            /* one */
+            case 4: r = hxq_x_arith(q, (hxq_arith)9, x, x); break;
+            case 5: r = hxq_q_cmpx(q, hxq_x_path(q, "t[*]"), HXQ_EQ, hxq_x_path(q, "u[*]")); break;
+            default: r = hxq_x_neg(q, y); break;
+            }
+            HXCHECK(r < 0);
+            HXCHECK_EQ_INT(hxq_query_status(q), HXQ_E_INVALID);
+            HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+        }
+    }
+    /* expressions are of documents: not yet in having, nor an aggregate's order */
+    HXCHECK_EQ_STR(ql(d, "e", "group by b having b + 1 > 2"),
+                   "syntax error at 18: having compares a field with a value");
+    HXCHECK_EQ_STR(ql(d, "e", "group by b order by b + 1"),
+                   "syntax error at 20: not a field of the rows: a group path or a name in select");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+HXTEST(expressions_nest_64_deep)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    static char text[1024];
+    size_t at = 0;
+    int k;
+    putj(d, "e", "p1", "{\"a\":64}");
+    /* each + is a level, and the comparison one more: 63 of them, not 64 */
+    at = (size_t)sprintf(text, "a = 0");
+    for (k = 0; k < 64; k++)
+        at += (size_t)sprintf(text + at, "+1");
+    HXCHECK_EQ_STR(ql(d, "e", text), "syntax error at 0: nested too deep");
+    at = (size_t)sprintf(text, "a = 1");
+    for (k = 0; k < 63; k++)
+        at += (size_t)sprintf(text + at, "+1");
+    HXCHECK_EQ_STR(ql(d, "e", text), "p1");
+    at = (size_t)sprintf(text, "a = 0");
+    for (k = 0; k < 70; k++)
+        at += (size_t)sprintf(text + at, "+1");
+    HXCHECK_EQ_STR(ql(d, "e", text), "syntax error at 133: nested too deep");
+    /* brackets and negations bound the parser's recursion */
+    at = (size_t)sprintf(text, "a = ");
+    for (k = 0; k < 70; k++)
+        at += (size_t)sprintf(text + at, "-(");
+    at += (size_t)sprintf(text + at, "1");
+    for (k = 0; k < 70; k++)
+        at += (size_t)sprintf(text + at, ")");
+    HXCHECK_EQ_STR(ql(d, "e", text), "syntax error at 68: nested too deep");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* ---- errors ------------------------------------------------------------------------------- */
 
 static const struct
@@ -778,11 +963,36 @@ static const struct
     const char *msg;
 } errors[] = {
     { "a", 1, "expected an operator or 'in'" },
+    { "a + 1", 5, "expected an operator or 'in'" },
+    { "a < b < c", 6, "one comparison at a time" },
+    { "a = 1 != 2", 6, "one comparison at a time" },
+    { "abs(a, b) = 1", 0, "takes one value" },
+    { "coalesce(a) = 1", 0, "coalesce takes 2 to 16 values" },
+    { "coalesce(a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a) = 1", 0, "coalesce takes 2 to 16 values" },
+    { "foo(a) = 1", 0, "no such function" },
+    { "abs(a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a) = 1", 0, "takes one value" },
+    { "abs(a = 1", 6, "expected ',' or ')'" },
+    { "a = abs(t[*])", 9, "[*] not in an expression" },
+    { "t[*] + 1 = 2", 1, "[*] not in an expression" },
+    { "a = -t[*]", 6, "[*] not in an expression" },
+    { "t[*] = u[*]", 8, "[*] on one side only" },
+    { "(a = 1) = true", 0, "a condition is not a value" },
+    { "a + (b = 1) = 2", 4, "a condition is not a value" },
+    { "a = exists(b)", 4, "a condition is not a value" },
+    { "a = 1 +", 7, "expected a value" },
+    { "a = 1 * and", 8, "expected a value" },
+    { "a = not", 4, "expected a value" },
+    { "a = exists", 4, "expected a value" },
+    { "not a", 5, "expected an operator or 'in'" },
+    { "a and b = 1", 2, "expected an operator or 'in'" },
+    { "a = 1 order by (a = 1)", 15, "a condition is not a value" },
+    { "a = 1 order by t[*]", 16, "[*] only in a filter" },
+    { "a = 1 order by a +", 18, "expected a value" },
     { "a ~ 1", 2, "expected an operator or 'in'" },
     { "a ! 1", 2, "expected an operator or 'in'" },
     { "a =", 3, "expected a value" },
     { "a = ", 4, "expected a value" },
-    { "a = b", 4, "expected a value" },
+    { "a = )", 4, "expected a value" },
     { "= 1", 0, "expected a path" },
     { ")", 0, "expected a path" },
     { "a = 1 and", 9, "expected a path" },
@@ -802,10 +1012,11 @@ static const struct
     { "a = \"\xff\"", 4, "bad string" }, /* JSON's reader: at the string */
     { "a = 01", 5, "bad number" },
     { "a = 1x", 5, "bad number" },
-    { "a = -", 5, "bad number" },
+    { "a = -", 5, "expected a value" },
     { "a = 1.", 6, "bad number" },
     { "a = 1e999", 4, "bad number" },
-    { "a = -infinity", 5, "bad number" },
+    { "a = -infinity)", 13, "expected 'and', 'or', 'order by', 'group by', 'select', "
+                            "'having', 'limit' or 'offset'" },
     { "a = h\"0\"", 7, "bytes need an even number of hex digits" },
     { "a = h\"zz\"", 6, "not a hex digit" },
     { "a = h\"00", 4, "unterminated bytes" },
@@ -1001,6 +1212,8 @@ HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
         "group", "select", "count(", "sum(", "avg", "*", "as", "count(*)", "max(a)",
         "having", "select a", "as x", "having a = 1", "distinct", "count(distinct",
         "[*]", "a[*]", "t[*].v", "[*][*]",
+        "+", "-", "*", "/", "%", "abs(", "lower(", "coalesce(", "a + 1", "-(", "1-2", "-a",
+        "length(s)", "(a)", "a%2",
     };
     counting c;
     hxq_allocator al = counting_allocator(&c, -1);

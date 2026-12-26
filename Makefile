@@ -30,7 +30,7 @@ CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c src/hxq_storage_flash.
 # -DHXQ_ENABLE_DOCS; DOCS=0 is the KV store alone. Its sources compile to
 # nothing without the define, so compiling src/*.c by hand works either way.
 DOCS   ?= 1
-DOCS_SRC := src/hxq_cbor.c src/hxq_json.c src/hxq_doc.c src/hxq_query.c src/hxq_ql.c src/hxq_dindex.c src/hxq_agg.c
+DOCS_SRC := src/hxq_cbor.c src/hxq_json.c src/hxq_doc.c src/hxq_query.c src/hxq_ql.c src/hxq_dindex.c src/hxq_agg.c src/hxq_expr.c
 ifeq ($(DOCS),1)
 CORE   += $(DOCS_SRC)
 WARN   += -DHXQ_ENABLE_DOCS
@@ -74,7 +74,7 @@ T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
 TEST_SUITES := core format lz compress index storage flash kv txn shared ckpt ordered feed replica compact snapshot expire ns tool nomem crash lockfcntl
 ifeq ($(DOCS),1)
-TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt docsnap docexpire agg unique
+TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt docsnap docexpire agg expr unique
 endif
 
 SRC_core   := tests/core.c $(CORE)
@@ -116,6 +116,7 @@ SRC_docexpire := tests/docexpire.c $(CORE)
 SRC_unique := tests/unique.c $(CORE)
 SRC_docsnap := tests/docsnap.c $(CORE)
 SRC_agg     := tests/agg.c $(CORE)
+SRC_expr    := tests/expr.c $(CORE)
 
 # hxds' sources are built once, in build/tests/obj/hxds/, for every suite (their
 # depfiles name every test binary)

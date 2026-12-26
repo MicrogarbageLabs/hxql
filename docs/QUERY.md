@@ -26,6 +26,14 @@ projection, section 3, "Projections"):
 age >= 30 select name, address.city as city order by age desc limit 10
 ```
 
+Either side of a comparison, and an order key, may be an expression:
+arithmetic and a few functions over the document's values (section 3,
+"Expressions"):
+
+```
+end > start and price * qty >= 100 and lower(name) = "ann" order by price * qty desc
+```
+
 ```c
 hxq_query *q;
 hxq_cursor *cur;
@@ -46,7 +54,9 @@ string literals, where JSON's rules apply.
 **Blanks** are space, tab, CR and LF. They may appear between any two
 tokens and are needed only where two tokens would otherwise run together:
 between two words, and between a number and a word (`x = 1or y = 2` is a
-bad number, `1or`).
+bad number, `1or`). `-` is a name byte, so a difference of two names needs
+its blanks: `a-b` is the field `a-b`, `a - b` (or `a -b`) a difference;
+`+`, `*`, `/` and `%` are not, so `a+b` and `a*2` need none.
 
 **Keywords** are matched without regard to ASCII case (`and`, `AND`,
 `And`). A keyword is a whole word: `nota` and `orders` are names. These
@@ -68,7 +78,9 @@ aggregates' names only before `(` inside `select`, and `distinct` only
 right after `count(` with a path after it (`count(distinct)` and
 `count(distinct.x)` count a field called `distinct`). Anywhere else each
 is a name (`group = 1`, `select > 2`, `having = 1` and `count = 3`
-compare fields). A query whose only clause would be a `having` at the
+compare fields). The functions' names (`abs`, `lower`, ...) are words
+only right before `(` (blanks between allowed); a name before `(` that is
+no function is an error (`no such function`). A query whose only clause would be a `having` at the
 start writes another clause first, as their order is free.
 
 A **name byte** is an ASCII letter or digit, `_`, `$`, `-`, or any byte
@@ -84,7 +96,7 @@ clause     = "order" "by" key { "," key }
            | "group" "by" path { "," path }
            | "select" item { "," item }
            | "having" filter
-key        = path [ "asc" | "desc" ]
+key        = expr [ "asc" | "desc" ]
 item       = agg [ "as" name ] | path [ "as" name ]
 agg        = "count" "(" "*" ")"
            | "count" "(" "distinct" path ")"
@@ -96,9 +108,16 @@ and-expr   = not-expr { "and" not-expr }
 not-expr   = "not" not-expr | primary
 primary    = "(" filter ")"
            | "exists" "(" path ")"
-           | path "in" "[" [ value { "," value } ] "]"
-           | path op value
+           | expr "in" "[" [ value { "," value } ] "]"
+           | expr op expr                                     (one op: a < b < c is an error)
 op         = "=" | "!=" | "<" | "<=" | ">" | ">="
+
+expr       = term { ( "+" | "-" ) term }
+term       = unary { ( "*" | "/" | "%" ) unary }
+unary      = "-" unary | operand
+operand    = path | value | "(" expr ")" | function "(" expr { "," expr } ")"
+function   = "abs" | "floor" | "ceil" | "round" | "trunc"
+           | "length" | "lower" | "upper" | "coalesce"
 
 value      = string | number | bytes | "true" | "false" | "null"
            | "nan" | "inf" | "-inf" | param
@@ -106,8 +125,31 @@ param      = "?" | "?" digit1-9 { digit }
 count      = digit { digit }                               (at most 2^64 - 1)
 ```
 
-`not` binds tighter than `and`, and `and` tighter than `or`; both are
-left-associative and their order does not change the result. The clauses
+Arithmetic binds tighter than the comparisons: `*`, `/` and `%` tighter
+than `+` and `-`, each left-associative (`a - b - c` is `(a - b) - c`),
+and a unary `-` tighter than both. `not` binds tighter than `and`, and
+`and` tighter than `or`; both are left-associative and their order does
+not change the result.
+
+**Reading operands.** So that every query written before expressions
+came means what it meant:
+
+* **A condition's first operand is read as a path**, as it always was: at
+  the start of the filter (and of an order key), and right after `and`,
+  `or`, `not` or `(`, a name, digits, a value word or a quoted name is a
+  path. `null = 1` and `1 = x` compare the fields called `null` and `1`,
+  `"a" > y` the field `a`, and `-a = 1` the field `-a`. A constant
+  first goes inside a function: `coalesce(-a, 0) = 1`.
+* **Everywhere else an operand is read as a value is**: a string, a
+  number, `h"..."`, `true`, `false`, `null`, `nan`, `inf`, `-inf` or a
+  parameter, and any other name is a path (`x = y` compares two fields;
+  `x = null` is the value). A path there starts with a name byte: `[1]`
+  is no value (arrays are not values), and a field named like a value
+  word, or one that needs quotes, goes first: `"odd name" > y`.
+* **A `-`** where a value is read is a number's sign when a number (or
+  `inf`) follows it (`x = -1`), and else negation (`x = -y`, `x = -(a +
+  b)`). In a number a sign is taken only first and after `e`, so `x =
+  1+2` and `x = 1-2` are sums. The clauses
 may come in any order, but only after the filter: `limit 3 order by a` is
 the same as `order by a limit 3`. A query that is empty or only blanks
 selects every document.
@@ -150,7 +192,7 @@ escapes there.
   and `?5 ?` are 5, 6). Each is given a value with `hxq_query_bind` before
   the query runs; running it with one unbound is `HXQ_E_INVALID`.
 
-Arrays and maps are not values: a comparison has a scalar on its right.
+Arrays and maps are not values: a literal is a scalar.
 
 ## 3. Meaning
 
@@ -206,6 +248,58 @@ same) `b` 2.
   `null` included).
 * `and`, `or`, `not` are the usual two-valued logic: for any filter `f`,
   `f and not f` selects nothing and `f or not f` everything.
+
+### Expressions
+
+An expression gives a value, or none (it is **missing**, as a missing
+path is). A path in one gives the document's value there (missing where
+the path is); a value or parameter, itself.
+
+* **Arithmetic** (`+`, `-`, `*`, `/`, `%`, and `-` of one value) is on
+  numbers, **exactly, then rounded once**: the result is the exact
+  value as an integer when it is integral and fits int64 or uint64, and
+  otherwise the nearest double (ties to even; infinite beyond the
+  largest). So a result depends only on the operands' values, never on
+  their encodings (`1` and `1.0` give one result: they are one group),
+  and integers stay exact past 2^53: `9007199254740993 + 0.0` is
+  `9007199254740993`. A result is written as rows write a number (an
+  integral double in that range as an integer, `-0.0` as `0`).
+  `%` is the remainder of the division truncated toward zero, with the
+  dividend's sign (`-7 % 3` is `-1`, `5.5 % 2` is `1.5`), also exact.
+* **Infinities and NaN** go as their limits: any NaN gives NaN; `inf -
+  inf`, `0 * inf`, `inf / inf` and `inf % y` are NaN; `x / inf` is 0 and
+  `x % inf` is x. **`x / 0` and `x % 0` are missing**, whatever x: no
+  number is the answer (and `1 / 0` must be `1.0 / 0.0`).
+* **An operand that is missing, or not a number, makes the result
+  missing**, and so does an argument of the wrong class to a function: so
+  `a + b > 3` is false where `b` is missing or text, and `a + b != 3`
+  true, as for a missing path.
+* **Functions**: `abs`, `floor`, `ceil`, `round` (halves away from zero:
+  `round(-2.5)` is `-3`) and `trunc` of one number, written as above
+  (`floor(2.5)` is the integer `2`; NaN and infinities pass); `length` of
+  text in code points, of bytes in bytes, of an array its elements, of a
+  map its entries (missing for anything else); `lower` and `upper` of
+  text, changing the ASCII letters only (`lower("ÉCOLE")` is `"École"`);
+  `coalesce(e1, ..., en)`, 2 to 16 of them: the first that is present
+  (`null` is present).
+* **A comparison of two expressions** follows the rules of filters above:
+  true when both sides are present, of one class, and compare as the
+  operator says; `!=` is exactly `not =`. `e in [...]` is true when `e`
+  is present and equals one of the values.
+* **`[*]`** may be only a whole side of a comparison (or the left of
+  `in`), the other side without one: `items[*].price > budget / 2` holds
+  when some price is greater, the other side computed once. Inside
+  arithmetic or a function it is an error (`[*] not in an expression`):
+  `items[*].price * items[*].qty` would pair any price with any quantity,
+  not one item's; and so is `[*]` on both sides (`[*] on one side
+  only`).
+* **Orders**: `order by e` orders by `e`'s value as by a path's, missing
+  first.
+
+Expressions go in filters and in a query's `order by`; in `having`, in an
+aggregate query's `order by` and in `select` they are not (yet): `having`
+compares a field with a value ("having compares a field with a value"),
+and an aggregate query's order key names a field of the rows.
 
 ### Expired documents
 
@@ -335,14 +429,17 @@ a time.
 
 ### Nesting
 
-A filter is a tree. A comparison, `in` or `exists` is one level; each `not`
-adds one, and so does each `and` inside an `or` or `or` inside an `and`.
-Brackets add nothing, and neither does a chain: `a and b and c and ...` is
-one level above its parts however long it is. A tree deeper than 64 levels
+A filter is a tree. A comparison, `in` or `exists` is one level above its
+expressions; each `not` adds one, and so does each `and` inside an `or`
+or `or` inside an `and`. In an expression a path or value is none, and
+each operator, negation or function one above its operands (so `a = 0 +
+1 + ... + 1` with 64 `+` is 65 levels). Brackets add nothing, and neither
+does a chain of `and` or `or`: `a and b and c and ...` is one level above
+its parts however long it is. A tree deeper than 64 levels
 is refused (`HXQ_E_SYNTAX`, "nested too deep", from the QL;
 `HXQ_E_TOO_LARGE` from the builders). So that a pathological text cannot
-exhaust the stack, the parser also refuses more than 64 brackets or `not`s
-open at once.
+exhaust the stack, the parser also refuses more than 64 brackets, `not`s,
+negations and functions open at once.
 
 ## 4. Errors
 
@@ -396,6 +493,16 @@ indexed path; otherwise an `order by` whose first key is an indexed path;
 otherwise ranges on an indexed path.
 
 `!=`, `exists`, `not` and conditions under an `or` do not use an index.
+
+**Expressions**: a comparison of a path with an expression of values and
+parameters alone is computed when the query opens and is then `path op
+value` above: `t > 3600 * 24` uses an index on `t` as `t > 86400` does
+(and so does `coalesce(3, 3) = a`, turned round). Such a side that is
+missing (`a = 1 / 0`) makes its condition false, and uses no index. A
+condition whose path is inside an expression (`a + 0 = 3`, `abs(a) =
+3`), or with paths on both sides (`a > b`), never uses an index, nor
+does an order whose first key is an expression; they read the
+candidates the rest of the filter gives, as `!=` does.
 
 A **multikey** index (format 10.0) has one path with `[*]`, at most one
 (`"tags[*]"`, `"author, tags[*]"`, `"items[*].sku"`): a document has an
@@ -481,10 +588,14 @@ identical results (the tests check this on random queries):
 | `x = true`, `x = null`              | `hxq_v_bool(1)`, `hxq_v_null()`                            |
 | `x = ?2`                            | `hxq_v_param(2)`                                           |
 | `x in [1, "a"]`                     | `hxq_q_in(q, "x", (hxq_value[]){...}, 2)`                  |
+| `a + 1 > b`                         | `hxq_q_cmpx(q, hxq_x_arith(q, HXQ_ADD, hxq_x_path(q, "a"), hxq_x_value(q, hxq_v_int(1))), HXQ_GT, hxq_x_path(q, "b"))` |
+| `-x`, `abs(x)`, `coalesce(x, y)`    | `hxq_x_neg(q, x)`, `hxq_x_fn(q, HXQ_FN_ABS, &x, 1)`, `hxq_x_fn(q, HXQ_FN_COALESCE, xy, 2)` |
+| `a % 7 in [0, 6]`                   | `hxq_q_inx(q, hxq_x_arith(q, HXQ_MOD, ...), (hxq_value[]){...}, 2)` |
 | `exists(x)`                         | `hxq_q_exists(q, "x")`                                     |
 | `f and g`, `f or g`, `not f`        | `hxq_q_and(q, f, g)`, `hxq_q_or(q, f, g)`, `hxq_q_not(q, f)` |
 | *(the whole filter)*                | `hxq_query_where(q, node)`                                 |
 | `order by a desc, b`                | `hxq_query_order(q, "a", 1); hxq_query_order(q, "b", 0)`   |
+| `order by a * b`                    | `hxq_query_orderx(q, hxq_x_arith(q, HXQ_MUL, ...), 0)`     |
 | `limit 10 offset 20`                | `hxq_query_limit(q, 10); hxq_query_offset(q, 20)`          |
 | `group by a, b.c`                   | `hxq_query_group(q, "a"); hxq_query_group(q, "b.c")`       |
 | `select count(*), sum(x) as t`      | `hxq_query_agg(q, HXQ_AGG_COUNT, NULL, NULL); hxq_query_agg(q, HXQ_AGG_SUM, "x", "t")` |
@@ -494,3 +605,6 @@ identical results (the tests check this on random queries):
 
 The builders also have `hxq_q_all` / `hxq_q_any` (an and / or of a list,
 true / false when it is empty), which the QL writes as a chain.
+`hxq_q_cmp(q, p, op, v)` is `hxq_q_cmpx(q, hxq_x_path(q, p), op,
+hxq_x_value(q, v))`; an expression node where a filter is wanted, or the
+other way, is `HXQ_E_INVALID`.

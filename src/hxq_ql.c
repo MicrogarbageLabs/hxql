@@ -162,7 +162,8 @@ static int clause_at(const ql *p, size_t i)
         if (j >= p->n)
             return 0;
         c = p->s[j];
-        return c != '=' && c != '!' && c != '<' && c != '>' && !word_at(p, j, "in");
+        return c != '=' && c != '!' && c != '<' && c != '>' && c != '+' && c != '*' &&
+               c != '/' && c != '%' && !word_at(p, j, "in");
     }
     return 0;
 }
@@ -304,12 +305,15 @@ static hxq_status value(ql *p)
             if (i >= p->n)
                 return bad(p, at, "unterminated string");
             i++;
-        } else {
-            while (i < p->n && ((p->s[i] >= '0' && p->s[i] <= '9') || p->s[i] == '.' ||
-                                p->s[i] == 'e' || p->s[i] == 'E' || p->s[i] == '+' ||
-                                p->s[i] == '-'))
+        } else { /* (a sign only first and after e: 1-2 and 1+2 are sums) */
+            if (c == '-')
                 i++;
-            if (i < p->n && name_byte(p->s[i]))
+            while (i < p->n && ((p->s[i] >= '0' && p->s[i] <= '9') || p->s[i] == '.' ||
+                                p->s[i] == 'e' || p->s[i] == 'E' ||
+                                ((p->s[i] == '+' || p->s[i] == '-') &&
+                                 (p->s[i - 1] == 'e' || p->s[i - 1] == 'E'))))
+                i++;
+            if (i < p->n && name_byte(p->s[i]) && p->s[i] != '-')
                 return bad(p, i, "bad number");
         }
         s = hxq__json_to_cbor(p->mem, (const char *)p->s + at, i - at, 1, &p->lit, &err);
@@ -397,7 +401,28 @@ static hxq_status operands(ql *p, const hxq_value **v, uint32_t *n)
 
 /* ---- the filter ------------------------------------------------------------------------------ */
 
-static hxq_status expr_or(ql *p, hxq_qn *out);
+/*
+ * Conditions and expressions are read by one parser: or, and, not, then a
+ * comparison of two expressions (arith: + and -, term: * / %, unary -,
+ * atoms), each level giving what it read as an xr, a truth (a condition)
+ * or a value. Where a condition begins (the filter's start, after and,
+ * or, not or '(': cstart), its first operand is read as it always was: a
+ * name, digits, a value word or a quoted name is a path. Elsewhere an
+ * operand is read as a value is (a string, a number, true, ?2), and any
+ * other name is a path.
+ */
+typedef struct xr
+{
+    hxq_qn n;
+    int is_bool;    /* a truth, not a value */
+    int is_path;    /* a path alone */
+    int is_value;   /* a value or parameter alone */
+    size_t at;      /* where it began */
+    size_t star_at; /* a path alone with [*]: the [*]; else (size_t)-1 */
+} xr;
+
+static hxq_status or_(ql *p, int cstart, xr *out);
+static hxq_status arith(ql *p, int cstart, xr *out);
 
 static hxq_status deeper(ql *p, size_t at)
 {
@@ -414,65 +439,341 @@ static hxq_status no_star(ql *p, size_t pstart, size_t plen, const char *msg)
     return at == (size_t)-1 ? HXQ_OK : bad(p, pstart + at, msg);
 }
 
-/* A leaf made: in having, where its path began, checked at the end. */
-static hxq_status leaf_taken(ql *p, hxq_qn leaf, size_t pstart, size_t plen)
+/* x where a value must be: not a condition, nor a path with [*]. */
+static hxq_status a_value(ql *p, const xr *x)
 {
-    if (p->in_having && no_star(p, pstart, plen, "[*] not in having") != HXQ_OK)
-        return HXQ_E_SYNTAX;
+    if (x->is_bool)
+        return bad(p, x->at, "a condition is not a value");
+    if (x->star_at != (size_t)-1)
+        return bad(p, x->star_at, "[*] not in an expression");
+    return HXQ_OK;
+}
+
+/* x where a condition must be. */
+static hxq_status a_cond(ql *p, const xr *x)
+{
+    if (x->is_bool)
+        return HXQ_OK;
+    ws(p);
+    return bad(p, p->i, "expected an operator or 'in'");
+}
+
+static void xr_init(xr *x, hxq_qn n, size_t at)
+{
+    x->n = n;
+    x->is_bool = x->is_path = x->is_value = 0;
+    x->at = at;
+    x->star_at = (size_t)-1;
+}
+
+/* A leaf made: in having, where its path began, checked at the end. */
+static hxq_status leaf_taken(ql *p, hxq_qn leaf, size_t pstart, size_t star_at)
+{
+    if (p->in_having && star_at != (size_t)-1)
+        return bad(p, star_at, "[*] not in having");
     if (p->in_having && (hxq__buf_put(&p->leaf_at, &leaf, sizeof leaf) != 0 ||
                          hxq__buf_put(&p->leaf_at, &pstart, sizeof pstart) != 0))
         return HXQ_E_NOMEM;
     return HXQ_OK;
 }
 
-/* path op value | path in [values] | exists(path) | ( expr ) */
-static hxq_status primary(ql *p, hxq_qn *out)
-{
-    size_t at, pstart = 0, plen = 0, perr = 0;
-    int kind;
-    hxq_op op = HXQ_EQ;
-    const hxq_value *v = NULL;
-    uint32_t nv = 0;
-    hxq_status s;
+static const char *const fn_words[] = {
+    "abs", "floor", "ceil", "round", "trunc", "length", "lower", "upper", "coalesce", NULL
+};
 
+/* A name at i followed by '(': its length (0: none). */
+static size_t call_at(const ql *p, size_t i)
+{
+    size_t j = i;
+    while (j < p->n && name_byte(p->s[j]))
+        j++;
+    if (j == i)
+        return 0;
+    return after_word(p, i, j - i) < p->n && p->s[after_word(p, i, j - i)] == '(' ? j - i : 0;
+}
+
+/* name ( expr {, expr} ), the name at p->i, len bytes */
+static hxq_status call(ql *p, size_t len, xr *out)
+{
+    size_t at = p->i;
+    hxq_qn args[16];
+    uint32_t n = 0;
+    hxq_status s;
+    int f;
+    for (f = 0; fn_words[f] && !word_at(p, at, fn_words[f]); f++)
+        ;
+    if (!fn_words[f])
+        return bad(p, at, "no such function");
+    s = deeper(p, at);
+    if (s != HXQ_OK)
+        return s;
+    p->i = after_word(p, at, len) + 1; /* past '(' */
+    do {
+        xr a;
+        if (n == 16)
+            return bad(p, at, f == HXQ_FN_COALESCE ? "coalesce takes 2 to 16 values"
+                                                   : "takes one value");
+        s = arith(p, 0, &a);
+        if (s == HXQ_OK)
+            s = a_value(p, &a);
+        if (s != HXQ_OK)
+            return s;
+        args[n++] = a.n;
+    } while (punct(p, ','));
+    if (!punct(p, ')'))
+        return bad(p, p->i, "expected ',' or ')'");
+    if (f == HXQ_FN_COALESCE ? n < 2 : n != 1)
+        return bad(p, at, f == HXQ_FN_COALESCE ? "coalesce takes 2 to 16 values"
+                                               : "takes one value");
+    p->depth--;
+    xr_init(out, hxq_x_fn(p->q, (hxq_fn)f, args, n), at);
+    return out->n >= 0 ? HXQ_OK : built(p, at, at, 0);
+}
+
+/* A value where one is read as a value: appended to the query. */
+static hxq_status value_x(ql *p, xr *out)
+{
+    const hxq_value *v;
+    uint32_t nv;
+    hxq_status s;
+    ws(p);
+    p->ops.n = 0;
+    p->lit.n = 0;
+    p->lit.nomem = 0;
+    xr_init(out, HXQ_QN_ERROR, p->i);
+    s = value(p);
+    if (s == HXQ_OK)
+        s = operands(p, &v, &nv);
+    if (s != HXQ_OK)
+        return s;
+    out->n = hxq_x_value(p->q, v[0]);
+    out->is_value = 1;
+    return out->n >= 0 ? HXQ_OK : built(p, out->at, out->at, 0);
+}
+
+/* Does a value begin at i (where a value is read)? */
+static int value_at(const ql *p, size_t i)
+{
+    uint8_t c = p->s[i];
+    if (c == '?' || c == '"' || (c >= '0' && c <= '9'))
+        return 1;
+    if (c == '-')
+        return (i + 1 < p->n && p->s[i + 1] >= '0' && p->s[i + 1] <= '9') ||
+               word_at(p, i + 1, "inf");
+    if ((c == 'h' || c == 'H') && i + 1 < p->n && p->s[i + 1] == '"')
+        return 1;
+    return word_at(p, i, "true") || word_at(p, i, "false") || word_at(p, i, "null") ||
+           word_at(p, i, "nan") || word_at(p, i, "inf");
+}
+
+static hxq_status atom(ql *p, int cstart, xr *out)
+{
+    size_t at, pstart = 0, plen = 0, perr = 0, len;
+    hxq_status s;
+    int k;
     ws(p);
     at = p->i;
+    if (at >= p->n)
+        return bad(p, at, cstart ? "expected a path" : "expected a value");
     if (punct(p, '(')) {
         s = deeper(p, at);
         if (s == HXQ_OK)
-            s = expr_or(p, out);
+            s = or_(p, cstart, out);
         if (s != HXQ_OK)
             return s;
         if (!punct(p, ')'))
             return bad(p, p->i, "expected ')'");
         p->depth--;
+        out->at = at;
         return HXQ_OK;
     }
     if (word_at(p, at, "exists")) {
-        size_t save = p->i;
         p->i += 6;
         if (!punct(p, '(')) {
-            p->i = save;
-            return bad(p, at, "a keyword is not a field name: quote it");
+            p->i = at;
+            return bad(p, at, cstart ? "a keyword is not a field name: quote it"
+                                     : "expected a value");
         }
         s = path_span(p, &pstart, &plen);
         if (s != HXQ_OK)
             return s;
         if (!punct(p, ')'))
             return bad(p, p->i, "expected ')'");
-        *out = hxq__q_leaf(p->q, HXQ__Q_EXISTS, HXQ_EQ, (const char *)p->s + pstart,
-                           plen, NULL, 0, &perr);
-        return *out >= 0 ? leaf_taken(p, *out, pstart, plen) : built(p, at, pstart, perr);
+        xr_init(out, hxq__q_leaf(p->q, HXQ__Q_EXISTS, HXQ_EQ, (const char *)p->s + pstart,
+                                 plen, NULL, 0, &perr), at);
+        out->is_bool = 1;
+        if (out->n < 0)
+            return built(p, at, pstart, perr);
+        return leaf_taken(p, out->n, pstart,
+                          hxq__path_star_at((const char *)p->s + pstart, plen) ==
+                                  (size_t)-1
+                              ? (size_t)-1
+                              : pstart + hxq__path_star_at((const char *)p->s + pstart,
+                                                           plen));
+    }
+    if ((len = call_at(p, at)) != 0) {
+        for (k = 0; reserved[k]; k++)
+            if (word_at(p, at, reserved[k]))
+                break;
+        if (!reserved[k])
+            return call(p, len, out);
+    }
+    if (!cstart) {
+        if (value_at(p, at))
+            return value_x(p, out);
+        for (k = 0; reserved[k]; k++)
+            if (word_at(p, at, reserved[k]))
+                return bad(p, at, "expected a value");
+        if (!name_byte(p->s[at])) /* ([1] is no value: arrays are not) */
+            return bad(p, at, "expected a value");
     }
     s = path_span(p, &pstart, &plen);
     if (s != HXQ_OK)
         return s;
-    p->ops.n = 0;
-    p->lit.n = 0; /* the last leaf's literals are copied into the query */
-    p->lit.nomem = 0;
+    xr_init(out, hxq__x_path(p->q, (const char *)p->s + pstart, plen, &perr), pstart);
+    if (out->n < 0)
+        return built(p, at, pstart, perr);
+    out->is_path = 1;
+    perr = hxq__path_star_at((const char *)p->s + pstart, plen);
+    if (perr != (size_t)-1)
+        out->star_at = pstart + perr;
+    return HXQ_OK;
+}
+
+/* - unary, where a value is read; else an atom */
+static hxq_status unary(ql *p, int cstart, xr *out)
+{
+    size_t at;
+    hxq_status s;
+    xr a;
+    ws(p);
+    at = p->i;
+    if (cstart || at >= p->n || p->s[at] != '-' || value_at(p, at))
+        return atom(p, cstart, out);
+    p->i++;
+    s = deeper(p, at);
+    if (s == HXQ_OK)
+        s = unary(p, 0, &a);
+    if (s == HXQ_OK)
+        s = a_value(p, &a);
+    if (s != HXQ_OK)
+        return s;
+    p->depth--;
+    xr_init(out, hxq_x_neg(p->q, a.n), at);
+    return out->n >= 0 ? HXQ_OK : built(p, at, at, 0);
+}
+
+/* left op right, for arith and term */
+static hxq_status binary(ql *p, xr *left, int op, size_t at, const xr *right)
+{
+    hxq_status s = a_value(p, left);
+    if (s == HXQ_OK)
+        s = a_value(p, right);
+    if (s != HXQ_OK)
+        return s;
+    left->n = hxq_x_arith(p->q, (hxq_arith)op, left->n, right->n);
+    left->is_path = left->is_value = 0;
+    return left->n >= 0 ? HXQ_OK : built(p, at, at, 0);
+}
+
+static hxq_status term(ql *p, int cstart, xr *out)
+{
+    hxq_status s = unary(p, cstart, out);
+    while (s == HXQ_OK) {
+        size_t at;
+        int op;
+        xr b;
+        ws(p);
+        at = p->i;
+        if (at >= p->n)
+            break;
+        op = p->s[at] == '*' ? HXQ_MUL : p->s[at] == '/' ? HXQ_DIV
+           : p->s[at] == '%' ? HXQ_MOD : -1;
+        if (op < 0)
+            break;
+        p->i++;
+        s = unary(p, 0, &b);
+        if (s == HXQ_OK)
+            s = binary(p, out, op, at, &b);
+    }
+    return s;
+}
+
+static hxq_status arith(ql *p, int cstart, xr *out)
+{
+    hxq_status s = term(p, cstart, out);
+    while (s == HXQ_OK) {
+        size_t at;
+        int op;
+        xr b;
+        ws(p);
+        at = p->i;
+        if (at >= p->n || (p->s[at] != '+' && p->s[at] != '-'))
+            break;
+        op = p->s[at] == '+' ? HXQ_ADD : HXQ_SUB;
+        p->i++;
+        s = term(p, 0, &b);
+        if (s == HXQ_OK)
+            s = binary(p, out, op, at, &b);
+    }
+    return s;
+}
+
+/* A comparison operator at p->i, taken: 1 and *op, else 0. */
+static int cmp_op(ql *p, hxq_op *op)
+{
+    const uint8_t *c;
+    size_t left;
+    ws(p);
+    c = p->s + p->i;
+    left = p->n - p->i;
+    if (left >= 2 && c[0] == '!' && c[1] == '=') {
+        *op = HXQ_NE;
+        p->i += 2;
+    } else if (left >= 2 && c[0] == '<' && c[1] == '=') {
+        *op = HXQ_LE;
+        p->i += 2;
+    } else if (left >= 2 && c[0] == '>' && c[1] == '=') {
+        *op = HXQ_GE;
+        p->i += 2;
+    } else if (left >= 1 && c[0] == '=') {
+        *op = HXQ_EQ;
+        p->i += 1;
+    } else if (left >= 1 && c[0] == '<') {
+        *op = HXQ_LT;
+        p->i += 1;
+    } else if (left >= 1 && c[0] == '>') {
+        *op = HXQ_GT;
+        p->i += 1;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+/* arith [ op arith | in [values] ]: a truth, or (with neither) the value */
+static hxq_status comparison(ql *p, int cstart, xr *out)
+{
+    size_t at;
+    hxq_op op = HXQ_EQ;
+    xr l, r;
+    hxq_status s;
+    ws(p);
+    at = p->i;
+    s = arith(p, cstart, &l);
+    if (s != HXQ_OK)
+        return s;
     ws(p);
     if (keyword(p, "in")) {
-        kind = HXQ__Q_IN;
+        const hxq_value *v = NULL;
+        uint32_t nv = 0;
+        if (l.is_bool)
+            return bad(p, l.at, "a condition is not a value");
+        if (p->in_having && !l.is_path)
+            return bad(p, l.at, "having compares a field with a value");
+        p->ops.n = 0;
+        p->lit.n = 0;
+        p->lit.nomem = 0;
         if (!punct(p, '['))
             return bad(p, p->i, "expected '['");
         if (!punct(p, ']')) {
@@ -484,98 +785,128 @@ static hxq_status primary(ql *p, hxq_qn *out)
             if (!punct(p, ']'))
                 return bad(p, p->i, "expected ',' or ']'");
         }
-    } else {
-        const uint8_t *c = p->s + p->i;
-        size_t left = p->n - p->i;
-        kind = HXQ__Q_CMP;
-        if (left >= 2 && c[0] == '!' && c[1] == '=') {
-            op = HXQ_NE;
-            p->i += 2;
-        } else if (left >= 2 && c[0] == '<' && c[1] == '=') {
-            op = HXQ_LE;
-            p->i += 2;
-        } else if (left >= 2 && c[0] == '>' && c[1] == '=') {
-            op = HXQ_GE;
-            p->i += 2;
-        } else if (left >= 1 && c[0] == '=') {
-            op = HXQ_EQ;
-            p->i += 1;
-        } else if (left >= 1 && c[0] == '<') {
-            op = HXQ_LT;
-            p->i += 1;
-        } else if (left >= 1 && c[0] == '>') {
-            op = HXQ_GT;
-            p->i += 1;
-        } else {
-            return bad(p, p->i, "expected an operator or 'in'");
-        }
-        s = value(p);
+        s = operands(p, &v, &nv);
         if (s != HXQ_OK)
             return s;
+        xr_init(out, hxq_q_inx(p->q, l.n, v, nv), at);
+        out->is_bool = 1;
+        if (out->n < 0)
+            return built(p, at, at, 0);
+        return leaf_taken(p, out->n, l.at, l.star_at);
     }
-    s = operands(p, &v, &nv);
+    if (!cmp_op(p, &op)) {
+        *out = l; /* a value, or a truth in brackets */
+        return HXQ_OK;
+    }
+    if (l.is_bool)
+        return bad(p, l.at, "a condition is not a value");
+    s = arith(p, 0, &r);
     if (s != HXQ_OK)
         return s;
-    *out = hxq__q_leaf(p->q, kind, op, (const char *)p->s + pstart, plen, v, nv, &perr);
-    return *out >= 0 ? leaf_taken(p, *out, pstart, plen) : built(p, at, pstart, perr);
+    if (r.is_bool)
+        return bad(p, r.at, "a condition is not a value");
+    if (l.star_at != (size_t)-1 && r.star_at != (size_t)-1)
+        return bad(p, r.star_at, "[*] on one side only");
+    if (p->in_having && !(l.is_path && r.is_value))
+        return bad(p, l.at, "having compares a field with a value");
+    xr_init(out, hxq_q_cmpx(p->q, l.n, op, r.n), at);
+    out->is_bool = 1;
+    if (out->n < 0)
+        return built(p, at, at, 0);
+    {
+        size_t opat;
+        hxq_op o2;
+        ws(p);
+        opat = p->i;
+        if (cmp_op(p, &o2))
+            return bad(p, opat, "one comparison at a time");
+    }
+    return leaf_taken(p, out->n, l.at, l.star_at != (size_t)-1 ? l.star_at : r.star_at);
 }
 
-static hxq_status expr_not(ql *p, hxq_qn *out)
+static hxq_status not_(ql *p, int cstart, xr *out)
 {
     size_t at;
     hxq_status s;
-    hxq_qn x;
+    xr x;
     ws(p);
     at = p->i;
     if (!keyword(p, "not"))
-        return primary(p, out);
+        return comparison(p, cstart, out);
     s = deeper(p, at);
     if (s == HXQ_OK)
-        s = expr_not(p, &x);
+        s = not_(p, 1, &x);
+    if (s == HXQ_OK)
+        s = a_cond(p, &x);
     if (s != HXQ_OK)
         return s;
     p->depth--;
-    *out = hxq_q_not(p->q, x);
-    return *out >= 0 ? HXQ_OK : built(p, at, at, 0);
+    xr_init(out, hxq_q_not(p->q, x.n), at);
+    out->is_bool = 1;
+    return out->n >= 0 ? HXQ_OK : built(p, at, at, 0);
 }
 
-static hxq_status expr_and(ql *p, hxq_qn *out)
+static hxq_status and_(ql *p, int cstart, xr *out)
 {
-    hxq_status s = expr_not(p, out);
+    hxq_status s = not_(p, cstart, out);
     while (s == HXQ_OK) {
         size_t at;
-        hxq_qn b;
+        xr b;
         ws(p);
         at = p->i;
-        if (!keyword(p, "and"))
+        if (!word_at(p, at, "and"))
             break;
-        s = expr_not(p, &b);
+        s = a_cond(p, out);
         if (s != HXQ_OK)
             break;
-        *out = hxq_q_and(p->q, *out, b);
-        if (*out < 0)
+        p->i += 3;
+        s = not_(p, 1, &b);
+        if (s == HXQ_OK)
+            s = a_cond(p, &b);
+        if (s != HXQ_OK)
+            break;
+        out->n = hxq_q_and(p->q, out->n, b.n);
+        if (out->n < 0)
             s = built(p, at, at, 0);
     }
     return s;
 }
 
-static hxq_status expr_or(ql *p, hxq_qn *out)
+static hxq_status or_(ql *p, int cstart, xr *out)
 {
-    hxq_status s = expr_and(p, out);
+    hxq_status s = and_(p, cstart, out);
     while (s == HXQ_OK) {
         size_t at;
-        hxq_qn b;
+        xr b;
         ws(p);
         at = p->i;
-        if (!keyword(p, "or"))
+        if (!word_at(p, at, "or"))
             break;
-        s = expr_and(p, &b);
+        s = a_cond(p, out);
         if (s != HXQ_OK)
             break;
-        *out = hxq_q_or(p->q, *out, b);
-        if (*out < 0)
+        p->i += 2;
+        s = and_(p, 1, &b);
+        if (s == HXQ_OK)
+            s = a_cond(p, &b);
+        if (s != HXQ_OK)
+            break;
+        out->n = hxq_q_or(p->q, out->n, b.n);
+        if (out->n < 0)
             s = built(p, at, at, 0);
     }
+    return s;
+}
+
+/* A whole filter: a truth. */
+static hxq_status filter(ql *p, hxq_qn *root)
+{
+    xr x;
+    hxq_status s = or_(p, 1, &x);
+    if (s == HXQ_OK)
+        s = a_cond(p, &x);
+    if (s == HXQ_OK)
+        *root = x.n;
     return s;
 }
 
@@ -608,22 +939,22 @@ static hxq_status order(ql *p)
     if (!keyword(p, "by"))
         return bad(p, p->i, "expected 'by'");
     do {
-        size_t pstart, plen, perr = 0;
         int desc = 0;
-        s = path_span(p, &pstart, &plen);
+        xr k;
+        s = arith(p, 1, &k); /* (its first operand a path, as always) */
         if (s != HXQ_OK)
             return s;
-        if (hxq__buf_put(&p->ord_at, &pstart, sizeof pstart) != 0)
+        if (hxq__buf_put(&p->ord_at, &k.at, sizeof k.at) != 0)
             return HXQ_E_NOMEM;
-        if (no_star(p, pstart, plen, "[*] only in a filter") != HXQ_OK)
-            return HXQ_E_SYNTAX;
+        if (k.is_bool)
+            return bad(p, k.at, "a condition is not a value");
+        if (k.star_at != (size_t)-1)
+            return bad(p, k.star_at, "[*] only in a filter");
         if (keyword(p, "desc"))
             desc = 1;
         else
             keyword(p, "asc");
-        s = hxq__query_order_n(p->q, (const char *)p->s + pstart, plen, desc, &perr);
-        if (s == HXQ_E_INVALID)
-            return bad(p, pstart + perr, "bad path");
+        s = hxq_query_orderx(p->q, k.n, desc);
         if (s != HXQ_OK)
             return s;
     } while (punct(p, ','));
@@ -776,7 +1107,7 @@ static hxq_status query(ql *p)
     ws(p);
     if (p->i < p->n && !clause_at(p, p->i)) {
         hxq_qn root;
-        s = expr_or(p, &root);
+        s = filter(p, &root);
         if (s == HXQ_OK)
             s = hxq_query_where(p->q, root);
     }
@@ -816,7 +1147,7 @@ static hxq_status query(ql *p)
                 return bad(p, at, "a second 'having'");
             having_at = at;
             p->in_having = 1;
-            s = expr_or(p, &root);
+            s = filter(p, &root);
             p->in_having = 0;
             if (s == HXQ_OK)
                 s = hxq_query_having(p->q, root);

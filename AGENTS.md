@@ -69,6 +69,18 @@ its milestones in order, one commit each.
   paths) must give the documents of the same query without the items,
   in its order, each row the model's for its document; `having` and
   plain items naming group paths are in `tests/agg_model.h`.
+- Expressions (milestone 57): arithmetic and functions in filters and
+  orders. `tests/expr.c` checks the arithmetic (`src/hxq_expr.c`: exact,
+  rounded once) against `tests/num_model.h`, an exact model of big
+  fractions that rounds by searching the doubles: every result the bytes
+  the model gives, equal values in other encodings the same bytes.
+  `tests/query_model.h` computes its expressions with that model
+  (`qm_exprs`; off, every older round draws as it did), and
+  `tests/query.c`, `tests/docsnap.c` run them against it, in the QL too
+  (a condition's first operand is read as a path there: the renderer
+  wraps an operand in `coalesce(e, e)`); `tests/ql.c` checks the grammar
+  and its compatibility rules, `tests/dindex.c` the plans (a side of
+  operands alone computed at the open, on an index; anything else never).
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`

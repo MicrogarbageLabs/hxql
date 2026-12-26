@@ -357,6 +357,68 @@ HXTEST(which_plan)
     hxq_close(db);
 }
 
+/* Expressions (milestone 57): a path compared with operands alone is
+ * computed at the open and planned as any comparison; one computed
+ * missing is false; a path inside an expression, or paths on both sides,
+ * or an order by an expression, never uses an index. Each result is a
+ * full read's. */
+HXTEST(expression_plans)
+{
+    static const struct
+    {
+        const char *q, *plan, *want;
+    } cases[] = {
+        { "a = 1 + 2", "index a mode 0 ranges 1", "03,10,17" },
+        { "a = 3 * 1.0", "index a mode 0 ranges 1", "03,10,17" },
+        { "a = 7 % 4 and c > 5", "index a mode 0 ranges 1", "10,17" },
+        { "a > 10 / 2 and a <= 3 * 2", "index a mode 0 ranges 1", "06,13" },
+        { "a >= -(-5)", "index a mode 0 ranges 1", "05,06,12,13,19" },
+        { "coalesce(3, 3) = a", "index a mode 0 ranges 1", "03,10,17" }, /* (turned round) */
+        { "b = lower(\"Q\")", "index b mode 0 ranges 1", "01,04,07,10,13,16,19" },
+        { "b = upper(\"q\")", "index b mode 0 ranges 1", "" },
+        { "a = round(2.5) and b = \"p\"", "index a mode 0 ranges 1", "03" },
+        { "a = 1 / 0", NULL, "" },                     /* missing: false */
+        { "a = 1 / 0 and b = \"q\"", "index b mode 0 ranges 1", "" },
+        { "a != 1 / 0 and b = \"r\"", "index b mode 0 ranges 1", "02,05,08,11,14,17" },
+        { "a > c", NULL, "" },
+        { "a = c - 14", NULL, "14,15,16,17,18,19" },
+        { "a + 0 = 3", NULL, "03,10,17" },
+        { "abs(a) = 3", NULL, "03,10,17" },
+        { "a = coalesce(zz, 3)", NULL, "03,10,17" },
+        { "c % 7 = a", NULL, "00,01,02,03,04,05,06,07,08,09,10,11,12,13,14,15,16,17,18,19" },
+        { "a < 2 order by a * 1", "index a mode 1 ranges 1", "00,07,14,01,08,15" },
+        { "order by a * -1 limit 3", NULL, "06,13,05" },
+        { "order by a, c * -1 limit 3", "index a mode 2 ranges 1", "14,07,00" },
+        { "a in [1, 2] order by b, a + c", "index a mode 1 ranges 2", "09,15,01,16,02,08" },
+    };
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    char plan[128];
+    static char plain[4096];
+    size_t k;
+    int i;
+    for (i = 0; i < 20; i++) {
+        char id[16], json[64];
+        snprintf(id, sizeof id, "%02d", i);
+        snprintf(json, sizeof json, "{\"a\":%d,\"b\":\"%c\",\"c\":%d}", i % 7, 'p' + i % 3, i);
+        putj(d, "t", id, json);
+        putj(d, "u", id, json);
+    }
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "a"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "b"), HXQ_OK);
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        snprintf(plain, sizeof plain, "%s", ql(d, "u", cases[k].q, NULL));
+        HXCHECK_EQ_STR(ql(d, "t", cases[k].q, plan), plain);
+        HXCHECK_EQ_STR(plain, cases[k].want);
+        if (cases[k].plan ? strcmp(plan, cases[k].plan) != 0 : strncmp(plan, "scan", 4) != 0) {
+            hxtests_note("%s: %s", cases[k].q, plan);
+            HXCHECK(0);
+        }
+    }
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* Values whose keys collide still come out in their order. */
 /* ---- aggregates on an index (milestone 50) ----------------------------------------- */
 

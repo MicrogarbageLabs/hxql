@@ -426,6 +426,8 @@ static void check_projection(hxq_dsnap *ds, hxq_query *q, const world *w, const 
     hxq_cursor_close(cur);
 }
 
+static int snap_exprs, snap_xorders; /* (milestone 57) */
+
 static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
 {
     static char want[8200], got[8200], text[16384];
@@ -437,6 +439,7 @@ static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
         uint64_t limit = 0, offset = 0;
         HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
         nmn = 0;
+        nmx = 0;
         nbind = 0;
         f = gen_filter(q, 3, &m);
         HXREQUIRE(f >= 0);
@@ -450,8 +453,22 @@ static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
         for (i = 0; i < nord; i++) {
             ord_path[i] = (int)(rnd() % NPATH);
             ord_desc[i] = (int)(rnd() % 2);
-            HXREQUIRE_EQ_INT(hxq_query_order(q, paths[ord_path[i]], ord_desc[i]), HXQ_OK);
+            ord_x[i] = -1;
+            if (qm_exprs && rnd() % 2) { /* by an expression (milestone 57) */
+                hxq_qn e = gen_x(q, 2, 0, &ord_x[i]);
+                HXREQUIRE_EQ_INT(hxq_query_orderx(q, e, ord_desc[i]), HXQ_OK);
+                snap_xorders++;
+            } else {
+                HXREQUIRE_EQ_INT(hxq_query_order(q, paths[ord_path[i]], ord_desc[i]), HXQ_OK);
+            }
         }
+        for (i = 1; i <= nbind; i++)
+            HXREQUIRE_EQ_INT(hxq_query_bind(q, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
+        for (i = 0; i < nmn; i++)
+            if (mn[i].kind == M_CMPX || mn[i].kind == M_INX) {
+                snap_exprs++;
+                break;
+            }
         if (rnd() % 2) {
             has_limit = 1;
             limit = rnd() % 20;
@@ -468,6 +485,7 @@ static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
             for (k = 0; k < NDOC; k++)
                 if (!w->r[k].dead && m_eval(m, &w->r[k]))
                     l[n++] = &w->r[k];
+            nokeys = 0;
             qsort(l, n, sizeof *l, m_order);
             from = offset < n ? (size_t)offset : n;
             to = has_limit && limit < n - from ? from + (size_t)limit : n;
@@ -489,10 +507,17 @@ static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
             size_t at = 0;
             hxq_query *q2 = NULL;
             render(m, text, sizeof text, &at);
-            for (i = 0; i < nord; i++)
-                at += (size_t)snprintf(text + at, sizeof text - at, "%s%s%s",
-                                       i ? ", " : " order by ", paths[ord_path[i]],
+            for (i = 0; i < nord; i++) {
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s",
+                                       i ? ", " : " order by ");
+                if (ord_x[i] >= 0)
+                    render_x(ord_x[i], 1, text, sizeof text, &at);
+                else
+                    at += (size_t)snprintf(text + at, sizeof text - at, "%s",
+                                           paths[ord_path[i]]);
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s",
                                        ord_desc[i] ? " desc" : "");
+            }
             if (has_limit)
                 at += (size_t)snprintf(text + at, sizeof text - at, " limit %llu",
                                        (unsigned long long)limit);
@@ -527,6 +552,7 @@ static int check_aggs(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
         hxq_status s;
         HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
         nmn = 0;
+        nmx = 0;
         nbind = 0;
         ag_shape = rnd() % 4 == 0 ? 1 + (int)(rnd() % 2) : 0; /* (min, max; count(*)) */
         ag_shape_path = (int)(rnd() % NPATH);
@@ -643,8 +669,10 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
     start(&db, &d, NULL);
     for (round = 0; round < 40; round++) {
         /* from round 20, documents written may have arrays, and filters
-         * [*] (milestone 55) */
+         * [*] (milestone 55); from round 30, filters and orders have
+         * expressions (milestone 57) */
         qm_arrays = round >= 20;
+        qm_exprs = round >= 30;
         churn(db, d, &now_w, 15 + (int)(rnd() % 20));
         i = (int)(rnd() % NDS);
         if (ds[i] && rnd() % 2) {
@@ -669,11 +697,16 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
             }
     }
     qm_arrays = 0;
+    qm_exprs = 0;
+    ord_x[0] = ord_x[1] = -1;
     for (i = 0; i < NDS; i++)
         HXREQUIRE_EQ_INT(hxq_dsnap_close(ds[i]), HXQ_OK);
     hxtests_note("%d snapshots taken, %d queries checked (and %d aggregate ones), %d of them "
                  "on an index",
                  taken, queries, aggs, ix_plans);
+    hxtests_note("%d queries comparing expressions, %d orders by one", snap_exprs,
+                 snap_xorders);
+    HXCHECK(snap_exprs > 60 && snap_xorders > 40);
     HXCHECK(aggs > 200);
     hxtests_note("%d aggregate queries answered by the snapshot's count, %d projection rows",
                  count_plans, proj_rows);
@@ -719,6 +752,7 @@ HXTEST(cursors_through_writes, .timeout_ms = 120000)
         if (kind > 0) {
             HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
             nmn = 0;
+            nmx = 0;
             nbind = 0;
             HXREQUIRE_EQ_INT(hxq_query_where(q, gen_filter(q, 2, &m)), HXQ_OK);
             for (s = HXQ_OK, at = 1; at <= (size_t)nbind; at++)
@@ -1023,6 +1057,7 @@ HXTEST(every_allocation_failing, .timeout_ms = 300000)
                         c.paused = 1;
                         got = drain(cur, s, 0);
                         nmn = 0;
+                        nmx = 0;
                         nord = 1;
                         ord_path[0] = 0;
                         ord_desc[0] = 1;
