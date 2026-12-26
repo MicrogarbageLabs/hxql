@@ -2,7 +2,9 @@
 
 An embeddable key-value store in pure C99: an append-only log on a pluggable
 storage adapter, with an in-memory hash index. No dependencies beyond three
-source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no global
+source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in) and
+[Monocypher](https://monocypher.org) 4.0.3 (the cipher of encrypted databases,
+vendored in `third_party/monocypher`), no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 

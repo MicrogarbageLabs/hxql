@@ -10,7 +10,10 @@ its milestones in order, one commit each.
   hx* library at `HXDS ?= ../hxds`, provides the key index's avlhash and
   the documents' indexes' `hxds_tree`, which needs its lower/upper-bound
   seeks and `hxds_tree_grow` (hxds 4db4e7d or later); the three sources
-  are compiled in). The library
+  are compiled in; Monocypher 4.0.3, vendored in `third_party/monocypher`
+  with its names renamed `hxq__mc_`, is the cipher: never write a cipher,
+  a MAC or a comparison of secrets of our own, and change those two files
+  only by taking a new release the way its README says). The library
   builds clean with `-Wall -Wextra -Wshadow -Wpedantic`.
 - Every allocation goes through `hxq__alloc` / `hxq__realloc` /
   `hxq__free` (`src/hxq_internal.h`), never `malloc` directly. Every byte of
@@ -88,6 +91,17 @@ its milestones in order, one commit each.
   (`qv`), computed items in the canonical form; `tests/query.c` runs them
   and computed projection items against it, `tests/dindex.c` pins that
   only plain paths take the aggregate plans.
+- Encryption at rest (format 11.0, milestone 59): `tests/crypto.c` checks
+  the cipher (`src/hxq_crypto.c`: RFC 8439's AEAD over Monocypher)
+  against RFC 8439's vectors and tags pinned from another implementation; `tests/encrypt.c` runs a model on an
+  encrypted database (no key or value in the file's bytes, no nonce twice),
+  every byte of a small image changed (again with its CRC made right: only
+  the tag can tell), the wrong key, swapped records, compactions that
+  encrypt, decrypt and rekey; `tests/format.c` pins 11.0 bytes made apart
+  from hxql too; `tests/crash.c` and `tests/nomem.c` (`ON_FILE_ENCRYPTED`)
+  cover it. A record's reads decrypt through `pay_xor`, its whole checks
+  go through `rec_check` (CRC, then tag), and every write through
+  `write_record`: a new read or write of records uses them.
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`

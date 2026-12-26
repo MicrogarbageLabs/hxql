@@ -10,6 +10,7 @@
 
 #include "hxq_internal.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* ---- little-endian ----------------------------------------------------- */
@@ -239,7 +240,16 @@ HXTEST(header_versions)
     reseal(b);
     HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
 
-    hxq__put_u16(b + 8, 11); /* a newer major is refused */
+    hxq__put_u16(b + 8, 11); /* 11 (encrypted), which must say so */
+    reseal(b);
+    HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_CORRUPT);
+    hxq__put_u32(b + 12, 1);
+    reseal(b);
+    HXREQUIRE_EQ_INT(hxq__header_decode(b, &h), HXQ_OK);
+    HXCHECK_EQ_INT(h.flags, 1);
+    hxq__put_u32(b + 12, 0);
+
+    hxq__put_u16(b + 8, 12); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -924,6 +934,74 @@ HXTEST(a_database_with_a_clock_writes_it)
     clock_at = 0x0102030405060708ull;
     HXCHECK_EQ_INT(hxq_get(db, "key", 3, v, sizeof v, &n), HXQ_NOT_FOUND);
     hxq_close(db);
+}
+
+/* Format 11.0 (milestone 59): a new encrypted database under the key
+ * 00 01 .. 1f, its random source giving 00 01 02 ... in turn (the salt
+ * 00..0f, then the writer's nonce prefix 10..17), and PUT "key" = "abc":
+ * its header (flag 1), the KEY record, the marker of its creation, the
+ * PUT (at offset 152; nonce 10..17 01 00 00 00). These bytes were made
+ * again, apart from hxql, with HChaCha20 in Python and the AEAD of
+ * pyca/cryptography, and agreed; docs/FORMAT.md shows them. */
+static const char golden_encrypted[] =
+    /* header */
+    "4858514c444200010b0000000100000000000000000000000000000070055ded"
+    /* KEY record */
+    "060000003800000000000000000000001f8af3d84858514c4b45590000010203"
+    "0405060708090a0b0c0d0e0f6828258a4001cdc3eb21200d962b9d55ac27b5f6"
+    "2b9daa1a8e8f31980e045ec8"
+    /* marker */
+    "0300000018000000000000000000000017ef1b574858514c53594e436c000000"
+    "000000000000000000000000"
+    /* PUT */
+    "010003001f0000000000000000000000f829df654e13d4a7b588101112131415"
+    "16170100000011f40ff723b19f12144d4e3d2353a8b0"
+;
+
+static unsigned char counting_next;
+static int counting(void *ctx, void *buf, size_t n)
+{
+    unsigned char *p = (unsigned char *)buf;
+    (void)ctx;
+    while (n--)
+        *p++ = counting_next++;
+    return 0;
+}
+
+HXTEST(encrypted_golden)
+{
+    hxq_crypto c;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_storage ram;
+    uint8_t b[512], want[512], got[8];
+    uint64_t n = 0;
+    uint32_t gn = 0;
+    size_t i, wn = strlen(golden_encrypted) / 2;
+    int k;
+    for (i = 0; i < wn; i++) {
+        unsigned v;
+        sscanf(golden_encrypted + 2 * i, "%2x", &v);
+        want[i] = (uint8_t)v;
+    }
+    for (k = 0; k < 32; k++)
+        c.key[k] = (uint8_t)k;
+    c.random = counting;
+    c.random_ctx = NULL;
+    counting_next = 0;
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &ram;
+    o.crypto = &c;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put(db, "key", 3, "abc", 3), HXQ_OK);
+    HXREQUIRE_EQ_INT(ram.size(ram.ctx, &n), 0);
+    HXREQUIRE_EQ_UINT(n, wn);
+    HXREQUIRE_EQ_INT(ram.read(ram.ctx, 0, b, (size_t)n), 0);
+    HXCHECK(memcmp(b, want, wn) == 0);
+    HXCHECK_EQ_INT(hxq_get(db, "key", 3, got, sizeof got, &gn), HXQ_OK);
+    HXCHECK(gn == 3 && memcmp(got, "abc", 3) == 0);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 }
 
 HXTESTS_MAIN()

@@ -116,7 +116,9 @@ void hxq__header_encode_epoch(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
     memcpy(out, magic, sizeof magic);
     hxq__put_u16(out + 8, major);
     hxq__put_u16(out + 10, major == 4 ? HXQ_FORMAT_MINOR : 0); /* 4.1, or x.0 */
-    /* flags (12..15) stay 0; 4.1 and 5.0: the epoch (16..23); reserved
+    if (major >= HXQ_FORMAT_ENCRYPTED)
+        hxq__put_u32(out + 12, HXQ_HDR_ENCRYPTED);
+    /* flags (12..15) otherwise 0; 4.1 and 5.0: the epoch (16..23); reserved
      * (24..27) 0 */
     if (major >= 4)
         hxq__put_u64(out + 16, epoch);
@@ -144,6 +146,9 @@ hxq_status hxq__header_decode(const uint8_t in[HXQ_HEADER_SIZE], hxq_header *h)
         return HXQ_E_CORRUPT;
     if (h->major > HXQ_FORMAT_MAJOR_MAX)
         return HXQ_E_FORMAT;
+    /* 11.0 is encrypted, and says so (an older major's flags are ignored) */
+    if (h->major >= HXQ_FORMAT_ENCRYPTED && !(h->flags & HXQ_HDR_ENCRYPTED))
+        return HXQ_E_CORRUPT;
     return HXQ_OK;
 }
 
@@ -220,6 +225,14 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
     r->vlen = hxq__get_u32(in + 4);
     r->txn = hxq__get_u64(in + 8);
     r->crc = hxq__get_u32(in + 16);
+    /* 11.0: a PUT's, a DELETE's and a CHECKPOINT's value ends with a nonce
+     * and a tag (encrypted) */
+    r->seal = major >= HXQ_FORMAT_ENCRYPTED && (r->op == HXQ_OP_PUT || r->op == HXQ_OP_DELETE ||
+                                                r->op == HXQ_OP_CHECKPOINT)
+                  ? HXQ_SEAL
+                  : 0;
+    if (r->vlen < r->seal)
+        return HXQ_E_CORRUPT;
 
     /* 5.0: one flag, on a PUT, whose value starts with its length; 6.0:
      * another, whose value starts with its expiry (then the rest) */
@@ -228,8 +241,14 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
                         : major >= HXQ_FORMAT_COMPRESSED ? HXQ_REC_COMPRESSED
                                                          : 0;
         if ((r->flags & ~known) || r->op != HXQ_OP_PUT ||
-            r->vlen < hxq__flags_min_vlen(r->flags))
+            r->vlen - r->seal < hxq__flags_min_vlen(r->flags))
             return HXQ_E_CORRUPT;
+    }
+    if (r->op == HXQ_OP_KEY) {
+        if (major < HXQ_FORMAT_ENCRYPTED || r->klen != 0 || r->txn != 0 ||
+            r->vlen != HXQ_KEY_VALUE_SIZE || remaining < HXQ_KEY_SIZE)
+            return HXQ_E_CORRUPT;
+        return HXQ_OK;
     }
     if (r->op == HXQ_OP_SYNC) {
         if (major < 2 || r->klen != 0 || r->txn != 0 ||
@@ -239,7 +258,7 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
         return HXQ_OK; /* fixed size: the handle's limits do not apply */
     }
     if (r->op == HXQ_OP_CHECKPOINT) {
-        if (major < 4 || r->klen != 0 || r->txn != 0 || r->vlen < HXQ_CKPT_FIXED ||
+        if (major < 4 || r->klen != 0 || r->txn != 0 || r->vlen < HXQ_CKPT_FIXED + r->seal ||
             r->vlen > HXQ_MAX_VALUE_CAP ||
             (uint64_t)HXQ_RECORD_HEADER_SIZE + r->vlen > remaining)
             return HXQ_E_CORRUPT;
@@ -253,13 +272,13 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
     }
     if (r->op != HXQ_OP_PUT && r->op != HXQ_OP_DELETE)
         return HXQ_E_CORRUPT;
-    if (r->klen == 0 || r->vlen > HXQ_MAX_VALUE_CAP ||
-        (r->op == HXQ_OP_DELETE && r->vlen != 0))
+    if (r->klen == 0 || r->vlen - r->seal > HXQ_MAX_VALUE_CAP ||
+        (r->op == HXQ_OP_DELETE && r->vlen != r->seal))
         return HXQ_E_CORRUPT;
-    /* 64-bit sums: klen + vlen + 20 is at most 2^30 + 2^16 + 20 */
+    /* 64-bit sums: klen + vlen + 20 is at most 2^30 + 2^16 + 20 + 28 */
     if ((uint64_t)HXQ_RECORD_HEADER_SIZE + r->klen + r->vlen > remaining)
         return HXQ_E_CORRUPT;
-    if (r->klen > max_key || r->vlen > max_value)
+    if (r->klen > max_key || r->vlen - r->seal > max_value)
         return HXQ_E_TOO_LARGE;
     return HXQ_OK;
 }

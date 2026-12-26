@@ -867,8 +867,8 @@ hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out)
     if (!out)
         return HXQ_E_INVALID;
     *out = NULL;
-    if (!db)
-        return HXQ_E_INVALID;
+    if (!db || hxq__db_encrypted(db))
+        return HXQ_E_INVALID; /* (encrypted: not yet, milestone 60) */
     mem = hxq__db_mem(db);
     d = (hxq_docs *)hxq__alloc(mem, sizeof *d);
     if (!d)

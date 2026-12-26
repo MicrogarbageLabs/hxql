@@ -1,7 +1,7 @@
 /*
  * hxql.h - an embeddable key-value store: an append-only log on a storage
- * adapter, with an in-memory hash index. Pure C99, no dependencies, no
- * global mutable state, no threads.
+ * adapter, with an in-memory hash index. Pure C99, no dependencies (hxds
+ * and Monocypher are compiled in), no global mutable state, no threads.
  *
  * One hxq_db is single-writer, single-process: do not use one handle from
  * two threads at once (documented, not enforced). Files are locked: one
@@ -42,6 +42,8 @@ typedef enum hxq_status
     HXQ_E_STALE,     /* a change feed's position from before a compaction */
     HXQ_E_EXISTS,    /* a write would give two documents one value of a
                         unique index (hxq_index_create_unique) */
+    HXQ_E_KEY,       /* an encrypted database's key is wrong or missing, or
+                        a key was given for one that is not encrypted */
     HXQ_STATUS_COUNT_
 } hxq_status;
 
@@ -78,6 +80,32 @@ typedef enum hxq_status
 #define HXQ_DEFAULT_MAX_VALUE (1u << 24) /* 16 MiB */
 #define HXQ_MAX_VALUE_CAP     (1u << 30) /* 1 GiB */
 
+/*
+ * Encryption at rest (format 11.0, docs/FORMAT.md): with a key, a new
+ * database is created encrypted, and an encrypted one is opened (a wrong
+ * key, or none, is HXQ_E_KEY; so is a key for a database not encrypted).
+ * Keys and values, checkpoints included, are encrypted and authenticated
+ * with ChaCha20-Poly1305 under a key derived from `key` for each copy of
+ * the database; a changed byte is HXQ_E_CORRUPT, never other data. The
+ * record headers, their sizes and the sync markers are not hidden.
+ * `random` fills buf with n random bytes (0: done), for the salts and
+ * nonces a writer draws (hxq_random_os, below, where there is an OS); a
+ * read-only open needs none, and one that fails is HXQ_E_IO with nothing
+ * written. The handle copies all of it at the open, and wipes its copies
+ * at the close. Not yet with HXQ_OPEN_SHARED, snapshots, change feeds or
+ * documents (HXQ_E_INVALID; milestone 60).
+ */
+typedef struct hxq_crypto
+{
+    uint8_t key[32];
+    int (*random)(void *ctx, void *buf, size_t n);
+    void *random_ctx;
+} hxq_crypto;
+
+/* n random bytes from the operating system (/dev/urandom, or rand_s on
+ * Windows): a `random` for hxq_crypto. ctx is unused. 0, or -1. */
+int hxq_random_os(void *ctx, void *buf, size_t n);
+
 typedef struct hxq_options
 {
     const hxq_allocator *alloc;   /* NULL = malloc/realloc/free */
@@ -109,6 +137,8 @@ typedef struct hxq_options
                                      (hxq_purge_step; with documents,
                                      hxq_docs_purge_step); 0 (the
                                      default) = none */
+    const hxq_crypto *crypto;     /* encrypted (format 11.0, above); NULL =
+                                     not */
 } hxq_options;
 
 #define HXQ_CHECKPOINT_NEVER 0xFFFFFFFFu
@@ -377,6 +407,15 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
  * it; HXQ_E_READONLY on a read-only handle.
  */
 hxq_status hxq_compact(hxq_db *db);
+
+/*
+ * The next compaction (whole or in steps, onto the database's own storage
+ * or another) writes its copy encrypted under `to` (a new salt, so a new
+ * key for the copy), or not encrypted with NULL: it encrypts, decrypts or
+ * rekeys the database, which then goes on so (and needs `to` to be opened
+ * from then on). Copied now. HXQ_E_BUSY while a compaction is in progress.
+ */
+hxq_status hxq_compact_crypto(hxq_db *db, const hxq_crypto *to);
 
 /*
  * The same, into `dst`, an empty storage of yours (HXQ_E_INVALID if it is

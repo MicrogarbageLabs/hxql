@@ -53,6 +53,19 @@ typedef struct undo_entry
     uint32_t klen;
 } undo_entry;
 
+/* An encrypted log's cipher (format 11.0, Phase 25): its key, the salt
+ * it came from, and this writer's nonces: a prefix drawn when first wanted,
+ * then a count (0: draw a new prefix). A record's nonce is never all zero
+ * (the count starts at 1): nonce 0 is the KEY record's check. */
+typedef struct crypt
+{
+    int on;
+    uint8_t key[32];
+    uint8_t salt[HXQ_SALT_SIZE];
+    uint8_t prefix[8];
+    uint32_t ctr;
+} crypt;
+
 /* An incremental compaction in progress (docs/PLAN.md section 17). */
 typedef struct compaction
 {
@@ -66,6 +79,8 @@ typedef struct compaction
     uint64_t copied;  /* bytes of the old log read so far */
     uint64_t dropped; /* live keys left out because they had expired */
     uint16_t major;   /* the copy's format */
+    crypt cr;         /* the copy's cipher (cr.on: encrypted) */
+    hxq_crypto cfg;   /* ... its master key and random source */
 } compaction;
 
 struct hxq_db
@@ -133,6 +148,14 @@ struct hxq_db
     uint64_t gen;         /* one more at every append and cut: what the log holds moved */
     uint32_t nss;         /* namespace handles open: close is HXQ_E_BUSY */
     int section_copy;     /* the section is being written for a compaction's copy */
+    hxq_crypto cfg;       /* the master key and the random source (has_cfg) */
+    int has_cfg;
+    crypt cr;             /* the log's cipher (cr.on: encrypted, format 11.0) */
+    hxq_crypto next_cfg;  /* hxq_compact_crypto: the next compaction's, */
+    int next_set, next_on; /* asked for (next_set), encrypted or not */
+    uint64_t nonce_off, nonce_gen; /* the last record's nonce read, */
+    uint8_t nonce[HXQ_NONCE_SIZE]; /* while gen says the log is as it was */
+    int nonce_ok;
 };
 
 /*
@@ -217,12 +240,282 @@ static void roll_back(hxq_db *db, uint64_t to)
         db->purge_pos = to; /* (a purge goes on from a record's start) */
 }
 
+/* ---- encryption (format 11.0, Phase 25) ------------------------------------------- */
+
+/*
+ * An encrypted record's key and value are one message: encrypted from
+ * block 1 of ChaCha20 under the copy's key and the record's nonce, which
+ * follows them, with its tag after it. The tag covers the record's header
+ * (its first 16 bytes: op, flags, lengths, transaction id) and its offset,
+ * so a record moved, or its header changed, fails. A checkpoint's value
+ * after its first 16 bytes likewise. The CRC is over the bytes as stored.
+ */
+
+static const uint8_t key_magic[8] = { 'H', 'X', 'Q', 'L', 'K', 'E', 'Y', 0 };
+
+/* n random bytes from cfg's source: HXQ_E_IO if it fails, or there is none. */
+static hxq_status draw(const hxq_crypto *cfg, void *buf, size_t n)
+{
+    if (!cfg || !cfg->random || cfg->random(cfg->random_ctx, buf, n) != 0)
+        return HXQ_E_IO;
+    return HXQ_OK;
+}
+
+/* cr: the key of the copy with this salt, under master. */
+static void crypt_from(crypt *cr, const uint8_t master[32], const uint8_t salt[HXQ_SALT_SIZE])
+{
+    memset(cr, 0, sizeof *cr);
+    cr->on = 1;
+    memcpy(cr->salt, salt, HXQ_SALT_SIZE);
+    hxq__hchacha20(master, salt, cr->key);
+}
+
+/* A new copy's cipher: a salt drawn from cfg's source, under its key. */
+static hxq_status crypt_new(const hxq_crypto *cfg, crypt *cr)
+{
+    uint8_t salt[HXQ_SALT_SIZE];
+    hxq_status s = draw(cfg, salt, sizeof salt);
+    if (s == HXQ_OK)
+        crypt_from(cr, cfg->key, salt);
+    return s;
+}
+
+/* The next record's nonce: this writer's prefix (drawn the first time, and
+ * again when the count wraps), then the count. */
+static hxq_status next_nonce(const hxq_crypto *cfg, crypt *cr, uint8_t nonce[HXQ_NONCE_SIZE])
+{
+    if (cr->ctr == 0) {
+        hxq_status s = draw(cfg, cr->prefix, sizeof cr->prefix);
+        if (s != HXQ_OK)
+            return s;
+        cr->ctr = 1;
+    }
+    memcpy(nonce, cr->prefix, sizeof cr->prefix);
+    hxq__put_u32(nonce + 8, cr->ctr);
+    cr->ctr++; /* (0 after the last: a new prefix) */
+    return HXQ_OK;
+}
+
+/* The KEY record of cr's copy: its salt, and 16 zero bytes encrypted
+ * under nonce 0 with their tag, which only the right key gives. */
+static void key_record(const crypt *cr, uint8_t out[HXQ_KEY_SIZE])
+{
+    static const uint8_t zero_nonce[HXQ_NONCE_SIZE];
+    uint8_t *v = out + HXQ_RECORD_HEADER_SIZE;
+    hxq__aead a;
+    memset(out, 0, HXQ_KEY_SIZE);
+    out[0] = HXQ_OP_KEY;
+    hxq__put_u32(out + 4, HXQ_KEY_VALUE_SIZE);
+    memcpy(v, key_magic, sizeof key_magic);
+    memcpy(v + 8, cr->salt, HXQ_SALT_SIZE);
+    hxq__chacha20_xor(cr->key, zero_nonce, 0, v + 24, 16);
+    hxq__aead_init(&a, cr->key, zero_nonce, v, 24);
+    hxq__aead_ct(&a, v + 24, 16);
+    hxq__aead_tag(&a, v + 40);
+    hxq__put_u32(out + 16, hxq__crc32c(hxq__crc32c(0, out, 16), v, HXQ_KEY_VALUE_SIZE));
+}
+
+/* The associated data of an encrypted record: its header's first 16
+ * bytes, then its offset. */
+static void seal_aad(const uint8_t hdr[HXQ_RECORD_HEADER_SIZE], uint64_t off, uint8_t aad[24])
+{
+    memcpy(aad, hdr, 16);
+    hxq__put_u64(aad + 16, off);
+}
+
+/* The nonce of the encrypted record at off of the handle's log. */
+static hxq_status rec_nonce(hxq_db *db, uint64_t off, const hxq_record *r,
+                            uint8_t nonce[HXQ_NONCE_SIZE])
+{
+    hxq_status s;
+    if (db->nonce_ok && db->nonce_off == off && db->nonce_gen == db->gen) {
+        memcpy(nonce, db->nonce, HXQ_NONCE_SIZE);
+        return HXQ_OK;
+    }
+    s = st_read(db, off + HXQ_RECORD_HEADER_SIZE + r->klen + r->vlen - HXQ_SEAL, nonce,
+                HXQ_NONCE_SIZE);
+    if (s != HXQ_OK)
+        return s;
+    memcpy(db->nonce, nonce, HXQ_NONCE_SIZE);
+    db->nonce_off = off;
+    db->nonce_gen = db->gen;
+    db->nonce_ok = 1;
+    return HXQ_OK;
+}
+
+/* buf holds bytes [pos, pos + n) of the message (the key, then the value)
+ * of the record at off, as stored: decrypt it, if the record is sealed. */
+static hxq_status pay_xor(hxq_db *db, uint64_t off, const hxq_record *r, uint64_t pos, void *buf,
+                          size_t n)
+{
+    uint8_t nonce[HXQ_NONCE_SIZE];
+    hxq_status s;
+    if (!r->seal || !n)
+        return HXQ_OK;
+    s = rec_nonce(db, off, r, nonce);
+    if (s == HXQ_OK)
+        hxq__chacha20_xor(db->cr.key, nonce, pos, (uint8_t *)buf, n);
+    return s;
+}
+
+/* The tag of the sealed record at off (header hdr, r): HXQ_E_CORRUPT if
+ * it is not the one its key, value, header and offset give. */
+static hxq_status rec_tag(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                          const hxq_record *r)
+{
+    uint8_t nonce[HXQ_NONCE_SIZE], aad[24], buf[256], tag[HXQ_TAG_SIZE], want[HXQ_TAG_SIZE];
+    uint64_t at = off + HXQ_RECORD_HEADER_SIZE, left = (uint64_t)r->klen + r->vlen - r->seal;
+    hxq__aead a;
+    hxq_status s;
+    if (!r->seal)
+        return HXQ_OK;
+    s = rec_nonce(db, off, r, nonce);
+    if (s != HXQ_OK)
+        return s;
+    seal_aad(hdr, off, aad);
+    hxq__aead_init(&a, db->cr.key, nonce, aad, sizeof aad);
+    while (left) {
+        size_t k = left < sizeof buf ? (size_t)left : sizeof buf;
+        s = st_read(db, at, buf, k);
+        if (s != HXQ_OK)
+            return s;
+        hxq__aead_ct(&a, buf, k);
+        at += k;
+        left -= k;
+    }
+    hxq__aead_tag(&a, want);
+    s = st_read(db, at + HXQ_NONCE_SIZE, tag, sizeof tag);
+    if (s == HXQ_OK && !hxq__ct_eq(tag, want, sizeof tag))
+        s = HXQ_E_CORRUPT;
+    return s;
+}
+
+/* Where a record's bytes go: the handle's log, a compaction's copy. */
+typedef hxq_status (*put_fn)(void *ctx, const void *buf, size_t n);
+
+static hxq_status db_put(void *ctx, const void *buf, size_t n); /* (the handle's log) */
+
+/*
+ * The record op over key, then pre and val (its stored value), written
+ * through put as the record at `at`: as it is, or encrypted under cr (cfg
+ * the source of its nonces). Encrypted, it is made twice: once for its
+ * CRC and tag, once to write. HXQ_E_INVALID as hxq__record_encode_pre;
+ * HXQ_E_IO if the random source fails (nothing written).
+ */
+static hxq_status write_record(const hxq_crypto *cfg, crypt *cr, put_fn put, void *ctx,
+                               uint64_t at, uint8_t op, uint8_t flags, uint64_t txn,
+                               const void *key, uint32_t klen, const void *pre, uint32_t prelen,
+                               const void *val, uint32_t vlen)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE], nonce[HXQ_NONCE_SIZE], aad[24], tag[HXQ_TAG_SIZE];
+    uint8_t buf[256];
+    const uint8_t *seg[3];
+    uint32_t segn[3], crc;
+    int pass, k;
+    hxq__aead a;
+    hxq_status s =
+        hxq__record_encode_pre(hdr, op, flags, txn, key, klen, pre, prelen, val, vlen);
+    if (s != HXQ_OK)
+        return s;
+    if (!cr || !cr->on) {
+        s = put(ctx, hdr, sizeof hdr);
+        if (s == HXQ_OK)
+            s = put(ctx, key, klen);
+        if (s == HXQ_OK && prelen)
+            s = put(ctx, pre, prelen);
+        if (s == HXQ_OK && vlen)
+            s = put(ctx, val, vlen);
+        return s;
+    }
+    if ((uint64_t)prelen + vlen + HXQ_SEAL > HXQ_MAX_VALUE_CAP + (uint64_t)HXQ_SEAL)
+        return HXQ_E_INVALID;
+    s = next_nonce(cfg, cr, nonce);
+    if (s != HXQ_OK)
+        return s;
+    hxq__put_u32(hdr + 4, prelen + vlen + HXQ_SEAL);
+    seal_aad(hdr, at, aad);
+    seg[0] = (const uint8_t *)key;
+    segn[0] = klen;
+    seg[1] = (const uint8_t *)pre;
+    segn[1] = prelen;
+    seg[2] = (const uint8_t *)val;
+    segn[2] = vlen;
+    hxq__aead_init(&a, cr->key, nonce, aad, sizeof aad);
+    crc = hxq__crc32c(0, hdr, 16);
+    for (pass = 0; pass < 2; pass++) { /* 0: the CRC and the tag; 1: the bytes */
+        uint64_t pos = 0;
+        if (pass == 1) {
+            s = put(ctx, hdr, sizeof hdr);
+            if (s != HXQ_OK)
+                return s;
+        }
+        for (k = 0; k < 3; k++) {
+            uint32_t done = 0;
+            while (done < segn[k]) {
+                size_t m = segn[k] - done < sizeof buf ? segn[k] - done : sizeof buf;
+                memcpy(buf, seg[k] + done, m);
+                hxq__chacha20_xor(cr->key, nonce, pos, buf, m);
+                if (pass == 0) {
+                    hxq__aead_ct(&a, buf, m);
+                    crc = hxq__crc32c(crc, buf, m);
+                } else if ((s = put(ctx, buf, m)) != HXQ_OK) {
+                    return s;
+                }
+                done += (uint32_t)m;
+                pos += m;
+            }
+        }
+        if (pass == 0) {
+            hxq__aead_tag(&a, tag);
+            crc = hxq__crc32c(hxq__crc32c(crc, nonce, sizeof nonce), tag, sizeof tag);
+            hxq__put_u32(hdr + 16, crc);
+        }
+    }
+    s = put(ctx, nonce, sizeof nonce);
+    if (s == HXQ_OK)
+        s = put(ctx, tag, sizeof tag);
+    hxq__wipe(buf, sizeof buf);
+    return s;
+}
+
+/*
+ * The key bytes [pos, pos + n) of the record at off of a log on st (the
+ * handle's, or a compaction's copy), encrypted under cr if it is on: its
+ * header and nonce are read first. (A key read for the index: its record
+ * is checked whole when it is read.)
+ */
+static hxq_status log_key_read(const hxq_storage *st, const crypt *cr, uint64_t off,
+                               uint32_t pos, void *buf, uint32_t n)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE], nonce[HXQ_NONCE_SIZE];
+    uint32_t klen, vlen;
+    hxq_status s;
+    if (!cr->on)
+        return st_status(st->read(st->ctx, off + HXQ_RECORD_HEADER_SIZE + pos, buf, n));
+    s = st_status(st->read(st->ctx, off, hdr, sizeof hdr));
+    if (s != HXQ_OK)
+        return s;
+    klen = hxq__get_u16(hdr + 2);
+    vlen = hxq__get_u32(hdr + 4);
+    if (vlen < HXQ_SEAL || pos + (uint64_t)n > klen)
+        return HXQ_E_CORRUPT;
+    s = st_status(st->read(st->ctx, off + HXQ_RECORD_HEADER_SIZE + klen + vlen - HXQ_SEAL, nonce,
+                           sizeof nonce));
+    if (s == HXQ_OK)
+        s = st_status(st->read(st->ctx, off + HXQ_RECORD_HEADER_SIZE + pos, buf, n));
+    if (s == HXQ_OK)
+        hxq__chacha20_xor(cr->key, nonce, pos, (uint8_t *)buf, n);
+    return s;
+}
+
 /* The index reads keys back from the log: a key starts right after its
  * record header. */
 static hxq_status key_read(void *ctx, uint64_t off, uint32_t pos, void *buf,
                            uint32_t n)
 {
     hxq_db *db = (hxq_db *)ctx;
+    if (db->cr.on)
+        return log_key_read(&db->st, &db->cr, off, pos, buf, n);
     return st_read(db, off + HXQ_RECORD_HEADER_SIZE + pos, buf, n);
 }
 
@@ -349,6 +642,26 @@ static hxq_status read_header(hxq_db *db, uint64_t off,
                               db->opt.max_value_len, remaining, r);
 }
 
+/* Check the record at off (header hdr, r) whole: its CRC, then (sealed)
+ * its tag; with keybuf, its key (decrypted) into that. */
+static hxq_status rec_check(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                            const hxq_record *r, uint8_t *keybuf)
+{
+    uint64_t kat = off + HXQ_RECORD_HEADER_SIZE;
+    uint32_t crc = hxq__crc32c(0, hdr, 16);
+    hxq_status s = crc_span(db, kat, r->klen, keybuf, &crc);
+    if (s == HXQ_OK)
+        s = crc_span(db, kat + r->klen, r->vlen, NULL, &crc);
+    if (s != HXQ_OK)
+        return s;
+    if (crc != r->crc)
+        return HXQ_E_CORRUPT;
+    s = rec_tag(db, off, hdr, r);
+    if (s == HXQ_OK && keybuf)
+        s = pay_xor(db, off, r, 0, keybuf, r->klen);
+    return s;
+}
+
 /* ---- notes for the documents layer --------------------------------------------- */
 
 /* Room for `more` notes. */
@@ -443,29 +756,41 @@ static hxq_status ckpt_read(hxq_db *db, uint64_t off, const hxq_record *r,
 {
     uint8_t *sec = NULL;
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE], fixed[HXQ_CKPT_FIXED];
-    uint64_t at = off + HXQ_RECORD_HEADER_SIZE, count, left;
+    uint8_t nonce[HXQ_NONCE_SIZE], aad[24], tag[HXQ_TAG_SIZE], want[HXQ_TAG_SIZE];
+    uint64_t at = off + HXQ_RECORD_HEADER_SIZE, count, left, pos = 0;
     uint32_t crc, seclen;
+    hxq__aead a;
     hxq_status s;
 
-    if (r->op != HXQ_OP_CHECKPOINT || r->vlen < HXQ_CKPT_FIXED)
+    if (r->op != HXQ_OP_CHECKPOINT || r->vlen < HXQ_CKPT_FIXED + r->seal)
         return HXQ_E_CORRUPT;
     s = st_read(db, off, hdr, sizeof hdr);
     if (s == HXQ_OK)
         s = st_read(db, at, fixed, sizeof fixed);
+    if (s == HXQ_OK && r->seal) /* (encrypted: its body after the first 16 bytes) */
+        s = st_read(db, at + r->vlen - HXQ_SEAL, nonce, sizeof nonce);
     if (s != HXQ_OK)
         return s;
+    crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), fixed, sizeof fixed);
+    if (r->seal) {
+        seal_aad(hdr, off, aad);
+        hxq__aead_init(&a, db->cr.key, nonce, aad, sizeof aad);
+        hxq__aead_ct(&a, fixed + HXQ_CKPT_PLAIN, HXQ_CKPT_FIXED - HXQ_CKPT_PLAIN);
+        hxq__chacha20_xor(db->cr.key, nonce, 0, fixed + HXQ_CKPT_PLAIN,
+                          HXQ_CKPT_FIXED - HXQ_CKPT_PLAIN);
+        pos = HXQ_CKPT_FIXED - HXQ_CKPT_PLAIN;
+    }
     count = hxq__get_u64(fixed + 16);
     seclen = hxq__get_u32(fixed + 40);
     if (memcmp(fixed, ckpt_magic, sizeof ckpt_magic) != 0 ||
         hxq__get_u64(fixed + 8) != off || count > HXQ_MAX_VALUE_CAP / HXQ_CKPT_ENTRY ||
-        (uint64_t)HXQ_CKPT_FIXED + count * HXQ_CKPT_ENTRY + seclen != r->vlen)
+        (uint64_t)HXQ_CKPT_FIXED + count * HXQ_CKPT_ENTRY + seclen + r->seal != r->vlen)
         return HXQ_E_CORRUPT;
     if (into) {
         s = hxq__index_reserve(into, (size_t)count);
         if (s != HXQ_OK)
             return s;
     }
-    crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), fixed, sizeof fixed);
     at += HXQ_CKPT_FIXED;
     for (left = count * HXQ_CKPT_ENTRY; left;) {
         size_t n = left < CKPT_CHUNK ? (size_t)left : CKPT_CHUNK, i;
@@ -473,6 +798,11 @@ static hxq_status ckpt_read(hxq_db *db, uint64_t off, const hxq_record *r,
         if (s != HXQ_OK)
             return s;
         crc = hxq__crc32c(crc, db->scratch, n);
+        if (r->seal) {
+            hxq__aead_ct(&a, db->scratch, n);
+            hxq__chacha20_xor(db->cr.key, nonce, pos, db->scratch, n);
+            pos += n;
+        }
         for (i = 0; into && i < n; i += HXQ_CKPT_ENTRY) {
             const uint8_t *e = db->scratch + i;
             uint64_t eoff = hxq__get_u64(e + 8);
@@ -486,9 +816,28 @@ static hxq_status ckpt_read(hxq_db *db, uint64_t off, const hxq_record *r,
         at += n;
         left -= n;
     }
-    if (keep && seclen)
+    if (r->seal && seclen) /* (the section is decrypted: read it into memory) */
+        keep = 1;
+    if (keep && seclen) {
         sec = (uint8_t *)hxq__alloc(&db->mem, seclen); /* none: read it again */
+        if (!sec && r->seal)
+            return HXQ_E_NOMEM;
+    }
     s = crc_span(db, at, seclen, sec, &crc);
+    if (s == HXQ_OK && r->seal) {
+        if (sec) {
+            hxq__aead_ct(&a, sec, seclen);
+            hxq__chacha20_xor(db->cr.key, nonce, pos, sec, seclen);
+        }
+        s = crc_span(db, at + seclen, HXQ_SEAL, NULL, &crc);
+        if (s == HXQ_OK)
+            s = st_read(db, at + seclen + HXQ_NONCE_SIZE, tag, sizeof tag);
+        if (s == HXQ_OK) {
+            hxq__aead_tag(&a, want);
+            if (!hxq__ct_eq(tag, want, sizeof tag))
+                s = HXQ_E_CORRUPT;
+        }
+    }
     if (s == HXQ_OK && crc != r->crc)
         s = HXQ_E_CORRUPT;
     if (s == HXQ_OK && into && hxq__index_live_bytes(into) != hxq__get_u64(fixed + 24))
@@ -520,9 +869,32 @@ typedef struct ckpt_out
     uint8_t *buf;  /* CKPT_CHUNK bytes */
     size_t n;
     uint32_t crc;
-    int writing;   /* 0: only the CRC */
+    int writing;   /* 0: only the CRC (and the tag) */
     hxq_status s;
+    const crypt *cr; /* encrypted: under cr->key and nonce, from pos */
+    uint8_t nonce[HXQ_NONCE_SIZE];
+    uint64_t pos;
+    hxq__aead aead;
 } ckpt_out;
+
+/* Bytes of the checkpoint's body (after its first 16) through o: encrypted
+ * in place first, if it is; then CRC'd and MAC'd, or written. */
+static void ckpt_body(ckpt_out *o, uint8_t *p, size_t n)
+{
+    if (o->s != HXQ_OK || !n)
+        return;
+    if (o->cr) {
+        hxq__chacha20_xor(o->cr->key, o->nonce, o->pos, p, n);
+        o->pos += n;
+    }
+    if (o->writing) {
+        o->s = o->put(o->ctx, p, n);
+        return;
+    }
+    o->crc = hxq__crc32c(o->crc, p, n);
+    if (o->cr)
+        hxq__aead_ct(&o->aead, p, n);
+}
 
 static void ckpt_entry(const hxq_ientry *e, void *ctx)
 {
@@ -536,10 +908,7 @@ static void ckpt_entry(const hxq_ientry *e, void *ctx)
     hxq__put_u32(p + 18, e->vlen);
     o->n += HXQ_CKPT_ENTRY;
     if (o->n == CKPT_CHUNK) {
-        if (o->writing)
-            o->s = o->put(o->ctx, o->buf, o->n);
-        else
-            o->crc = hxq__crc32c(o->crc, o->buf, o->n);
+        ckpt_body(o, o->buf, o->n);
         o->n = 0;
     }
 }
@@ -547,18 +916,23 @@ static void ckpt_entry(const hxq_ientry *e, void *ctx)
 /*
  * Write a checkpoint of ix as the record at `at` through put: the CRC
  * first (a pass over the entries), then the bytes (a second pass, in the
- * same order). *size: the record's size. HXQ_E_TOO_LARGE if it would pass
- * the value cap (nothing written).
+ * same order). Encrypted under cr (when on; cfg: the nonce's source), its
+ * body after the first 16 bytes is sealed as a record's message is. *size:
+ * the record's size. HXQ_E_TOO_LARGE if it would pass the value cap
+ * (nothing written).
  */
 static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
                              uint64_t last_txn, ckpt_put_fn put, void *ctx,
-                             uint64_t *size, hxq__section_fn sfn, void *sctx)
+                             uint64_t *size, hxq__section_fn sfn, void *sctx,
+                             const hxq_crypto *cfg, crypt *cr)
 {
-    uint8_t hdr[HXQ_RECORD_HEADER_SIZE], fixed[HXQ_CKPT_FIXED];
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE], fixed[HXQ_CKPT_FIXED], body[HXQ_CKPT_FIXED];
+    uint8_t aad[24], tag[HXQ_TAG_SIZE];
     uint64_t count = hxq__index_count(ix);
     uint64_t vlen = HXQ_CKPT_FIXED + count * HXQ_CKPT_ENTRY;
     const uint8_t *sec = NULL;
     size_t seclen = 0;
+    int pass;
     ckpt_out o;
 
     if (vlen > HXQ_MAX_VALUE_CAP)
@@ -574,6 +948,14 @@ static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
             sec = NULL, seclen = 0;
         vlen += seclen;
     }
+    memset(&o, 0, sizeof o);
+    if (cr && cr->on) {
+        hxq_status s = next_nonce(cfg, cr, o.nonce);
+        if (s != HXQ_OK)
+            return s;
+        o.cr = cr;
+        vlen += HXQ_SEAL;
+    }
     memset(hdr, 0, sizeof hdr);
     hdr[0] = HXQ_OP_CHECKPOINT;
     hxq__put_u32(hdr + 4, (uint32_t)vlen);
@@ -584,28 +966,50 @@ static hxq_status ckpt_write(hxq_db *db, const hxq_index *ix, uint64_t at,
     hxq__put_u64(fixed + 32, last_txn);
     hxq__put_u32(fixed + 40, (uint32_t)seclen);
 
-    memset(&o, 0, sizeof o);
     o.db = db;
     o.put = put;
     o.ctx = ctx;
     o.buf = db->scratch;
     o.s = HXQ_OK;
-    o.crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), fixed, sizeof fixed);
-    hxq__index_each(ix, ckpt_entry, &o);
-    o.crc = hxq__crc32c(o.crc, o.buf, o.n);
-    o.crc = hxq__crc32c(o.crc, sec, seclen);
-    hxq__put_u32(hdr + 16, o.crc);
-
-    o.n = 0;
-    o.writing = 1;
-    o.s = put(ctx, hdr, sizeof hdr);
-    if (o.s == HXQ_OK)
-        o.s = put(ctx, fixed, sizeof fixed);
-    hxq__index_each(ix, ckpt_entry, &o);
-    if (o.s == HXQ_OK && o.n)
-        o.s = put(ctx, o.buf, o.n);
-    if (o.s == HXQ_OK && seclen)
-        o.s = put(ctx, sec, seclen);
+    if (o.cr) {
+        seal_aad(hdr, at, aad);
+        hxq__aead_init(&o.aead, cr->key, o.nonce, aad, sizeof aad);
+    }
+    for (pass = 0; pass < 2 && o.s == HXQ_OK; pass++) { /* the CRC and tag; the bytes */
+        size_t done;
+        o.writing = pass;
+        o.pos = 0;
+        o.n = 0;
+        if (pass == 0) {
+            o.crc = hxq__crc32c(hxq__crc32c(0, hdr, 16), fixed, HXQ_CKPT_PLAIN);
+        } else {
+            o.s = put(ctx, hdr, sizeof hdr);
+            if (o.s == HXQ_OK)
+                o.s = put(ctx, fixed, HXQ_CKPT_PLAIN);
+        }
+        memcpy(body, fixed, sizeof body);
+        ckpt_body(&o, body + HXQ_CKPT_PLAIN, HXQ_CKPT_FIXED - HXQ_CKPT_PLAIN);
+        hxq__index_each(ix, ckpt_entry, &o);
+        ckpt_body(&o, o.buf, o.n);
+        for (done = 0; done < seclen && o.s == HXQ_OK;) { /* (through the buffer: it
+                                                             may be encrypted) */
+            size_t k = seclen - done < CKPT_CHUNK ? seclen - done : CKPT_CHUNK;
+            memcpy(o.buf, sec + done, k);
+            ckpt_body(&o, o.buf, k);
+            done += k;
+        }
+        if (pass == 0) {
+            if (o.cr) {
+                hxq__aead_tag(&o.aead, tag);
+                o.crc = hxq__crc32c(hxq__crc32c(o.crc, o.nonce, sizeof o.nonce), tag, sizeof tag);
+            }
+            hxq__put_u32(hdr + 16, o.crc);
+        }
+    }
+    if (o.s == HXQ_OK && o.cr)
+        o.s = put(ctx, o.nonce, sizeof o.nonce);
+    if (o.s == HXQ_OK && o.cr)
+        o.s = put(ctx, tag, sizeof tag);
     *size = HXQ_RECORD_HEADER_SIZE + vlen;
     return o.s;
 }
@@ -702,14 +1106,15 @@ static hxq_status scan_record(hxq_db *db, uint64_t off, int apply,
         return HXQ_OK;
     }
 
-    crc = hxq__crc32c(0, hdr, 16);
-    s = crc_span(db, kat, r.klen, db->keybuf, &crc);
-    if (s == HXQ_OK)
-        s = crc_span(db, kat + r.klen, r.vlen, NULL, &crc);
+    if (r.op == HXQ_OP_KEY) { /* checked at the open; the first record only */
+        if (off != HXQ_HEADER_SIZE)
+            return HXQ_E_CORRUPT;
+        *next = off + HXQ_KEY_SIZE;
+        return HXQ_OK;
+    }
+    s = rec_check(db, off, hdr, &r, db->keybuf);
     if (s != HXQ_OK)
         return s;
-    if (crc != r.crc)
-        return HXQ_E_CORRUPT;
     *next = kat + r.klen + r.vlen;
     if (!apply) {
         if (db->counting && r.op == HXQ_OP_PUT)
@@ -1023,6 +1428,81 @@ static uint16_t new_major(const hxq_db *db)
                                                                       : HXQ_FORMAT_MAJOR;
 }
 
+static hxq_status append_marker(hxq_db *db);
+
+/* A new encrypted database: its header, the KEY record of a new salt, a
+ * marker, and a sync (so the KEY record is never an unsynced tail). */
+static hxq_status start_encrypted(hxq_db *db)
+{
+    uint8_t buf[HXQ_HEADER_SIZE + HXQ_KEY_SIZE];
+    hxq_status s = crypt_new(&db->cfg, &db->cr);
+    if (s != HXQ_OK)
+        return s;
+    hxq__header_encode_epoch(buf, HXQ_FORMAT_ENCRYPTED, db->epoch);
+    key_record(&db->cr, buf + HXQ_HEADER_SIZE);
+    s = st_append(db, buf, sizeof buf);
+    if (s == HXQ_OK) {
+        db->dirty = 1;
+        s = append_marker(db);
+    }
+    if (s == HXQ_OK)
+        s = st_status(db->st.sync(db->st.ctx));
+    return s;
+}
+
+/*
+ * An encrypted database's KEY record (at offset 32): its salt, and the
+ * check only the right master key gives. HXQ_E_KEY with no key or the
+ * wrong one. A KEY record that is damaged, or not there, before any
+ * marker is a creation cut short: a writer starts the database again (it
+ * held nothing), a reader sees it empty; after a marker, damage.
+ */
+static hxq_status key_check(hxq_db *db)
+{
+    uint8_t rec[HXQ_KEY_SIZE], want[HXQ_KEY_SIZE];
+    hxq_record r;
+    hxq_status s;
+    if (!db->has_cfg)
+        return HXQ_E_KEY;
+    s = db->end >= HXQ_HEADER_SIZE + HXQ_KEY_SIZE ? st_read(db, HXQ_HEADER_SIZE, rec, sizeof rec)
+                                                  : HXQ_E_CORRUPT;
+    if (s == HXQ_OK)
+        s = hxq__record_decode(rec, db->major, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
+                               db->end - HXQ_HEADER_SIZE, &r);
+    if (s == HXQ_OK && (r.op != HXQ_OP_KEY ||
+                        hxq__crc32c(hxq__crc32c(0, rec, 16), rec + HXQ_RECORD_HEADER_SIZE,
+                                    HXQ_KEY_VALUE_SIZE) != r.crc ||
+                        memcmp(rec + HXQ_RECORD_HEADER_SIZE, key_magic, sizeof key_magic) != 0))
+        s = HXQ_E_CORRUPT;
+    if (s == HXQ_E_CORRUPT) {
+        uint64_t mend = 0, ck = 0;
+        hxq_status m = last_marker(db, HXQ_HEADER_SIZE, db->end, &mend, &ck);
+        if (m != HXQ_OK)
+            return m;
+        if (mend)
+            return HXQ_E_CORRUPT; /* synced data without its key */
+        if (db->readonly) {
+            db->end = HXQ_HEADER_SIZE; /* (nothing was synced: empty) */
+            return HXQ_OK;
+        }
+        if (db->st.truncate(db->st.ctx, 0) != 0)
+            return HXQ_E_IO;
+        db->recovered = db->end;
+        db->end = 0;
+        db->gen++;
+        return start_encrypted(db);
+    }
+    if (s != HXQ_OK)
+        return s;
+    crypt_from(&db->cr, db->cfg.key, rec + HXQ_RECORD_HEADER_SIZE + 8);
+    key_record(&db->cr, want);
+    if (!hxq__ct_eq(want, rec, sizeof rec)) {
+        hxq__wipe(&db->cr, sizeof db->cr);
+        return HXQ_E_KEY;
+    }
+    return HXQ_OK;
+}
+
 static hxq_status blank_header(hxq_db *db, int *blank)
 {
     uint8_t got[HXQ_HEADER_SIZE], want[HXQ_HEADER_SIZE];
@@ -1031,7 +1511,7 @@ static hxq_status blank_header(hxq_db *db, int *blank)
     *blank = 0;
     if (s != HXQ_OK)
         return s;
-    hxq__header_encode(want, new_major(db));
+    hxq__header_encode(want, db->has_cfg ? HXQ_FORMAT_ENCRYPTED : new_major(db));
     if (n == HXQ_HEADER_SIZE && memcmp(got, want, n) == 0)
         return HXQ_OK;
     for (i = 0; i < n; i++)
@@ -1069,6 +1549,10 @@ static hxq_status open_storage(const char *path, const hxq_options *o,
 static void db_free(hxq_db *db)
 {
     hxq_mem mem = db->mem;
+    hxq__wipe(&db->cfg, sizeof db->cfg); /* (keys) */
+    hxq__wipe(&db->next_cfg, sizeof db->next_cfg);
+    hxq__wipe(&db->cr, sizeof db->cr);
+    hxq__wipe(db->nonce, sizeof db->nonce);
     hxq__ord_free(db->ord);
     hxq__free(&mem, db->lz, HXQ_LZ_TABLE * sizeof *db->lz);
     if (db->ix) {
@@ -1116,6 +1600,11 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
     db->opt.alloc = NULL;   /* copied into mem; the caller's need not live on */
     db->opt.storage = NULL;
     db->readonly = (opt.flags & HXQ_OPEN_READONLY) != 0;
+    if (opt.crypto) { /* copied: the caller's need not live on */
+        db->cfg = *opt.crypto;
+        db->has_cfg = 1;
+        db->opt.crypto = NULL;
+    }
     db->ckpt_min = opt.checkpoint_bytes ? opt.checkpoint_bytes : CKPT_DEFAULT_BYTES;
     db->ckpt_end = HXQ_HEADER_SIZE;
     db->shared = (opt.flags & HXQ_OPEN_SHARED) != 0;
@@ -1162,9 +1651,11 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
 
     if (s == HXQ_OK && db->end == 0) {
         uint8_t hdr[HXQ_HEADER_SIZE];
-        db->major = new_major(db);
+        db->major = db->has_cfg ? HXQ_FORMAT_ENCRYPTED : new_major(db);
         if (db->readonly)
             s = HXQ_E_CORRUPT;
+        else if (db->has_cfg) /* the header, the KEY record, a marker: synced */
+            s = start_encrypted(db);
         else {
             hxq__header_encode(hdr, db->major);
             s = st_append(db, hdr, sizeof hdr);
@@ -1184,6 +1675,10 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
             db->major = h.major;
             db->epoch = h.epoch;
         }
+        if (s == HXQ_OK && db->major >= HXQ_FORMAT_ENCRYPTED)
+            s = key_check(db); /* the key, before anything is read */
+        else if (s == HXQ_OK && db->has_cfg)
+            s = HXQ_E_KEY; /* a key for a database that is not encrypted */
         if (s == HXQ_OK && db->shared && db->major < 2)
             s = HXQ_E_FORMAT; /* no markers to stop at */
         if (s == HXQ_OK && db->shared) { /* see up to the last marker */
@@ -1269,7 +1764,8 @@ static hxq_status ckpt_now(hxq_db *db)
 {
     uint64_t at = db->end, size, prev = db->ckpt;
     hxq_status s = ckpt_write(db, db->ix, at, db->last_txn, db_put, db, &size,
-                              db->docs == 1 ? db->section : NULL, db->section_ctx);
+                              db->docs == 1 ? db->section : NULL, db->section_ctx, &db->cfg,
+                              &db->cr);
     if (s != HXQ_OK) {
         roll_back(db, at);
         return s;
@@ -1377,19 +1873,10 @@ static hxq_status append_record_pre(hxq_db *db, uint8_t op, uint8_t flags, const
                                     uint32_t klen, const void *pre, uint32_t prelen,
                                     const void *val, uint32_t vlen, uint64_t *off)
 {
-    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
-    hxq_status s =
-        hxq__record_encode_pre(hdr, op, flags, db->txn, key, klen, pre, prelen, val, vlen);
-    if (s != HXQ_OK)
-        return s;
+    hxq_status s;
     *off = db->end;
-    s = st_append(db, hdr, sizeof hdr);
-    if (s == HXQ_OK)
-        s = st_append(db, key, klen);
-    if (s == HXQ_OK && prelen)
-        s = st_append(db, pre, prelen);
-    if (s == HXQ_OK && vlen)
-        s = st_append(db, val, vlen);
+    s = write_record(&db->cfg, &db->cr, db_put, db, db->end, op, flags, db->txn, key, klen, pre,
+                     prelen, val, vlen);
     if (s != HXQ_OK)
         roll_back(db, *off);
     return s;
@@ -1749,6 +2236,8 @@ hxq_status hxq__purge_walk(hxq_db *db, uint64_t budget, uint64_t *purged, int *d
         if (r.op == HXQ_OP_PUT && (r.flags & HXQ_REC_EXPIRES)) {
             s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, db->purge_key, r.klen);
             if (s == HXQ_OK)
+                s = pay_xor(db, off, &r, 0, db->purge_key, r.klen);
+            if (s == HXQ_OK)
                 s = hxq__index_find(db->ix, db->purge_key, r.klen, &live);
             if (s == HXQ_OK && !doc && is_doc_key(db->purge_key, r.klen))
                 live = 0; /* a document: the documents layer's to purge */
@@ -1937,6 +2426,8 @@ static hxq_status record_expiry(hxq_db *db, uint64_t off, const hxq_record *r, u
         return HXQ_OK;
     s = st_read(db, off + HXQ_RECORD_HEADER_SIZE + r->klen, b, sizeof b);
     if (s == HXQ_OK)
+        s = pay_xor(db, off, r, r->klen, b, sizeof b);
+    if (s == HXQ_OK)
         *at = hxq__get_u64(b);
     return s;
 }
@@ -1947,17 +2438,13 @@ static hxq_status hide_expired(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_R
                                const hxq_record *r)
 {
     uint64_t at;
-    uint32_t crc;
     hxq_status s;
     if (!db->opt.clock || !(r->flags & HXQ_REC_EXPIRES))
         return HXQ_OK;
     s = record_expiry(db, off, r, &at);
     if (s != HXQ_OK || db->opt.clock(db->opt.clock_ctx) < at)
         return s;
-    crc = hxq__crc32c(0, hdr, 16);
-    s = crc_span(db, off + HXQ_RECORD_HEADER_SIZE, r->klen + r->vlen, NULL, &crc);
-    if (s == HXQ_OK && crc != r->crc)
-        s = HXQ_E_CORRUPT;
+    s = rec_check(db, off, hdr, r, NULL);
     return s == HXQ_OK ? HXQ_NOT_FOUND : s;
 }
 
@@ -2023,10 +2510,12 @@ static hxq_status value_len(hxq_db *db, uint64_t off, const hxq_record *r, uint3
     uint8_t b[4];
     hxq_status s;
     if (!(r->flags & HXQ_REC_COMPRESSED)) {
-        *len = r->vlen - vskip(r);
+        *len = r->vlen - r->seal - vskip(r);
         return HXQ_OK;
     }
     s = st_read(db, off + HXQ_RECORD_HEADER_SIZE + r->klen + vskip(r), b, sizeof b);
+    if (s == HXQ_OK)
+        s = pay_xor(db, off, r, r->klen + vskip(r), b, sizeof b);
     if (s != HXQ_OK)
         return s;
     *len = hxq__get_u32(b);
@@ -2040,6 +2529,9 @@ typedef struct lz_pull
     hxq_db *db;
     uint64_t at;
     uint32_t *crc;
+    uint64_t off;        /* the record, and where its stream is in its */
+    const hxq_record *r; /* message, for an encrypted one */
+    uint64_t pos;
 } lz_pull;
 
 static hxq_status lz_fill(void *ctx, uint8_t *buf, size_t n)
@@ -2049,8 +2541,10 @@ static hxq_status lz_fill(void *ctx, uint8_t *buf, size_t n)
     if (s != HXQ_OK)
         return s;
     *p->crc = hxq__crc32c(*p->crc, buf, n);
+    s = pay_xor(p->db, p->off, p->r, p->pos, buf, n);
     p->at += n;
-    return HXQ_OK;
+    p->pos += n;
+    return s;
 }
 
 /* Read the value into buf (its length as put: value_len), checking the
@@ -2061,7 +2555,7 @@ static hxq_status read_value(hxq_db *db, uint64_t off,
                              const hxq_record *r, void *buf)
 {
     uint64_t kat = off + HXQ_RECORD_HEADER_SIZE;
-    uint32_t crc = hxq__crc32c(0, hdr, 16), skip = vskip(r);
+    uint32_t crc = hxq__crc32c(0, hdr, 16), skip = vskip(r), own = r->vlen - r->seal;
     hxq_status s = crc_span(db, kat, r->klen, NULL, &crc);
     if (s == HXQ_OK && skip)
         s = crc_span(db, kat + r->klen, skip, NULL, &crc); /* the expiry */
@@ -2072,6 +2566,8 @@ static hxq_status read_value(hxq_db *db, uint64_t off,
         hxq__lz_src src;
         lz_pull pull;
         s = crc_span(db, kat + r->klen, 4, b, &crc);
+        if (s == HXQ_OK)
+            s = pay_xor(db, off, r, r->klen + skip, b, sizeof b);
         if (s != HXQ_OK)
             return s;
         len = hxq__get_u32(b);
@@ -2080,16 +2576,25 @@ static hxq_status read_value(hxq_db *db, uint64_t off,
         pull.db = db;
         pull.at = kat + r->klen + 4;
         pull.crc = &crc;
+        pull.off = off;
+        pull.r = r;
+        pull.pos = (uint64_t)r->klen + skip + 4;
         memset(&src, 0, sizeof src);
         src.fill = lz_fill;
         src.ctx = &pull;
-        src.left = r->vlen - skip - 4;
+        src.left = own - skip - 4;
         s = hxq__lz_decode(&src, (uint8_t *)buf, len);
-    } else if (s == HXQ_OK && r->vlen > skip) {
-        s = crc_span(db, kat + r->klen, r->vlen - skip, (uint8_t *)buf, &crc);
+    } else if (s == HXQ_OK && own > skip) {
+        s = crc_span(db, kat + r->klen, own - skip, (uint8_t *)buf, &crc);
+        if (s == HXQ_OK)
+            s = pay_xor(db, off, r, r->klen + skip, buf, own - skip);
     }
+    if (s == HXQ_OK && r->seal) /* the nonce and the tag */
+        s = crc_span(db, off + HXQ_RECORD_HEADER_SIZE + r->klen + own, r->seal, NULL, &crc);
     if (s == HXQ_OK && crc != r->crc)
         s = HXQ_E_CORRUPT;
+    if (s == HXQ_OK)
+        s = rec_tag(db, off, hdr, r);
     return s;
 }
 
@@ -2607,25 +3112,19 @@ static hxq_status ord_node(hxq_iter *it)
 {
     hxq_db *db = it->db;
     hxq_ordered *o = db->ord;
-    uint64_t off, kat;
-    uint32_t c = it->at, crc;
+    uint64_t off;
+    uint32_t c = it->at;
     hxq_status s;
     it->at = it->reverse ? hxq__ord_prev(o, c) : hxq__ord_next(o, c);
     off = hxq__ord_off(o, c);
-    kat = off + HXQ_RECORD_HEADER_SIZE;
     s = read_header(db, off, it->hdr, &it->r);
     if (s != HXQ_OK)
         return s;
     if (it->r.op != HXQ_OP_PUT)
         return HXQ_E_CORRUPT;
-    crc = hxq__crc32c(0, it->hdr, 16);
-    s = crc_span(db, kat, it->r.klen, it->key, &crc);
-    if (s == HXQ_OK)
-        s = crc_span(db, kat + it->r.klen, it->r.vlen, NULL, &crc);
+    s = rec_check(db, off, it->hdr, &it->r, it->key);
     if (s != HXQ_OK)
         return s;
-    if (crc != it->r.crc)
-        return HXQ_E_CORRUPT;
     if (!it->reverse ? it->hi && key_cmp(it->key, it->r.klen, it->hi, it->hilen) >= 0
                      : it->lo && key_cmp(it->key, it->r.klen, it->lo, it->lolen) < 0) {
         it->at = HXDS_TREE_NIL; /* past the range's end */
@@ -2659,21 +3158,15 @@ static hxq_status iter_step(hxq_iter *it)
         return ord_step(it);
     while (it->pos < end) {
         uint64_t off = it->pos, kat = off + HXQ_RECORD_HEADER_SIZE, live;
-        uint32_t crc;
         hxq_status s = read_header(db, off, it->hdr, &it->r);
         if (s != HXQ_OK)
             return s;
         it->pos = kat + it->r.klen + it->r.vlen;
         if (it->r.op != HXQ_OP_PUT)
             continue;
-        crc = hxq__crc32c(0, it->hdr, 16);
-        s = crc_span(db, kat, it->r.klen, it->key, &crc);
-        if (s == HXQ_OK)
-            s = crc_span(db, kat + it->r.klen, it->r.vlen, NULL, &crc);
+        s = rec_check(db, off, it->hdr, &it->r, it->key);
         if (s != HXQ_OK)
             return s;
-        if (crc != it->r.crc)
-            return HXQ_E_CORRUPT;
         s = it->snap ? snap_find(it->snap, it->key, it->r.klen, &live)
                      : hxq__index_find(db->ix, it->key, it->r.klen, &live);
         if (s == HXQ_NOT_FOUND || (s == HXQ_OK && live != off))
@@ -2893,8 +3386,8 @@ hxq_status hxq_snapshot(hxq_db *db, hxq_snap **out)
     if (!out)
         return HXQ_E_INVALID;
     *out = NULL;
-    if (!db)
-        return HXQ_E_INVALID;
+    if (!db || db->cr.on)
+        return HXQ_E_INVALID; /* (encrypted: not yet, milestone 60) */
     if (db->failed)
         return HXQ_E_IO;
     if (db->txn)
@@ -3349,6 +3842,13 @@ static hxq_status key_read_from(void *ctx, uint64_t off, uint32_t pos,
     return st_status(st->read(st->ctx, off + HXQ_RECORD_HEADER_SIZE + pos, buf, n));
 }
 
+/* Key reads of a compaction's copy, encrypted (ctx: the handle). */
+static hxq_status cp_key_read(void *ctx, uint64_t off, uint32_t pos, void *buf, uint32_t n)
+{
+    hxq_db *db = (hxq_db *)ctx;
+    return log_key_read(&db->cp.dst, &db->cp.cr, off, pos, buf, n);
+}
+
 /* Append to dst, which must put it at *at; *at moves past it. */
 static hxq_status dst_append(hxq_storage *dst, const void *buf, size_t n,
                              uint64_t *at)
@@ -3430,7 +3930,7 @@ static hxq_status dst_put(void *ctx, const void *buf, size_t n)
 }
 
 /* A new index for the copy, reading keys from dst. */
-static hxq_status new_index(hxq_db *db, hxq_storage *dst, hxq_index **out)
+static hxq_status new_index(hxq_db *db, hxq__key_read_fn read, void *ctx, hxq_index **out)
 {
     hxq_index *nix = (hxq_index *)hxq__alloc(&db->mem, sizeof *nix);
     size_t n = hxq__index_count(db->ix);
@@ -3439,7 +3939,7 @@ static hxq_status new_index(hxq_db *db, hxq_storage *dst, hxq_index **out)
     if (!nix)
         return HXQ_E_NOMEM;
     s = hxq__index_init(nix, &db->mem, n > 0x40000000u ? 0x40000000u : (uint32_t)n,
-                        NULL, key_read_from, dst);
+                        NULL, read, ctx);
     if (s == HXQ_OK)
         s = hxq__index_reserve(nix, n);
     if (s != HXQ_OK) {
@@ -3460,13 +3960,13 @@ static void drop_index(hxq_db *db, hxq_index *ix)
 /* With HXQ_OPEN_ORDERED, the copy's ordered index, built before the copy
  * becomes the database (so HXQ_E_NOMEM fails the compaction, changing
  * nothing); else none. */
-static hxq_status new_ord(hxq_db *db, const hxq_index *nix, hxq_storage *dst,
+static hxq_status new_ord(hxq_db *db, const hxq_index *nix, hxq__key_read_fn read, void *ctx,
                           hxq_ordered **out)
 {
     *out = NULL;
     if (!(db->opt.flags & HXQ_OPEN_ORDERED))
         return HXQ_OK;
-    return ord_build_from(db, nix, key_read_from, dst, 0, out);
+    return ord_build_from(db, nix, read, ctx, 0, out);
 }
 
 /* The copy is the database now: its indexes read from the handle's storage. */
@@ -3484,6 +3984,16 @@ static void take_index(hxq_db *db, hxq_index *nix, hxq_ordered *nord, uint64_t e
     db->ix = nix;
     db->end = end;
     db->major = db->cp.major ? db->cp.major : HXQ_FORMAT_MAJOR;
+    hxq__wipe(&db->cr, sizeof db->cr); /* the copy's cipher (and key) from now on */
+    db->cr = db->cp.cr;
+    db->nonce_ok = 0;
+    if (db->next_set) {
+        hxq__wipe(&db->cfg, sizeof db->cfg);
+        db->cfg = db->next_cfg;
+        db->has_cfg = db->next_on;
+        hxq__wipe(&db->next_cfg, sizeof db->next_cfg);
+        db->next_set = db->next_on = 0;
+    }
     db->dirty = 0;
     db->epoch++;     /* the copy's header has it */
     db->synced = end; /* the copy ends with its checkpoint's marker, synced */
@@ -3534,7 +4044,7 @@ static void cp_abort(hxq_db *db)
         c->dst.close(c->dst.ctx);
     else
         c->dst.truncate(c->dst.ctx, 0); /* best effort: give it back empty */
-    memset(c, 0, sizeof *c);
+    hxq__wipe(c, sizeof *c);
 }
 
 /* Start one into dst (how: ST_RAM, ST_FILE: the handle owns it; ST_CUSTOM:
@@ -3550,7 +4060,18 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
     memset(c, 0, sizeof *c);
     c->dst = *dst;
     c->how = how;
-    s = new_index(db, &c->dst, &c->nix);
+    /* the copy's cipher: hxq_compact_crypto's, else the database's (a new
+     * salt either way) */
+    c->cfg = db->next_set ? db->next_cfg : db->cfg;
+    if (db->next_set ? db->next_on : db->cr.on) {
+        s = crypt_new(&c->cfg, &c->cr);
+        if (s != HXQ_OK) {
+            hxq__wipe(c, sizeof *c);
+            return s;
+        }
+    }
+    s = c->cr.on ? new_index(db, cp_key_read, db, &c->nix)
+                 : new_index(db, key_read_from, &c->dst, &c->nix);
     if (s == HXQ_OK) {
         /* compound indexes: 10.0 (9.0 stays so without them); a clock:
          * 8.0; saved indexes: 7.0;
@@ -3568,13 +4089,20 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
                    : db->major >= HXQ_FORMAT_EXPIRY ? HXQ_FORMAT_EXPIRY
                    : db->opt.compress_min           ? HXQ_FORMAT_COMPRESSED
                                                     : HXQ_FORMAT_MAJOR;
+        if (c->cr.on) /* encrypted: 11.0 (10.0 and more), its KEY record first */
+            c->major = HXQ_FORMAT_ENCRYPTED;
         hxq__header_encode_epoch(hdr, c->major, db->epoch + 1); /* a new epoch */
         s = dst_append(&c->dst, hdr, sizeof hdr, &c->at);
+        if (s == HXQ_OK && c->cr.on) {
+            uint8_t key[HXQ_KEY_SIZE];
+            key_record(&c->cr, key);
+            s = dst_append(&c->dst, key, sizeof key, &c->at);
+        }
         if (s != HXQ_OK)
             drop_index(db, c->nix);
     }
     if (s != HXQ_OK) {
-        memset(c, 0, sizeof *c);
+        hxq__wipe(c, sizeof *c);
         return s;
     }
     c->on = 1;
@@ -3595,7 +4123,7 @@ static hxq_status cp_rewrite(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_REC
                              const hxq_record *r, int squeeze, uint32_t *svlen)
 {
     compaction *c = &db->cp;
-    uint8_t h2[HXQ_RECORD_HEADER_SIZE], *plain, *packed = NULL, flags = 0;
+    uint8_t *plain, *packed = NULL, flags = 0;
     uint8_t pre[HXQ_EXPIRY_SIZE]; /* an expiry, kept */
     uint32_t prelen = 0;
     size_t pcap = 0, packed_cap = 0;
@@ -3639,20 +4167,64 @@ static hxq_status cp_rewrite(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_REC
             flags |= HXQ_REC_COMPRESSED;
         }
     }
-    if (s == HXQ_OK)
-        s = hxq__record_encode_pre(h2, HXQ_OP_PUT, flags, 0, db->keybuf, r->klen, pre, prelen,
-                                   val, vl);
-    if (s == HXQ_OK)
-        s = dst_append(&c->dst, h2, sizeof h2, &c->at);
-    if (s == HXQ_OK)
-        s = dst_append(&c->dst, db->keybuf, r->klen, &c->at);
-    if (s == HXQ_OK && prelen)
-        s = dst_append(&c->dst, pre, prelen, &c->at);
-    if (s == HXQ_OK && vl)
-        s = dst_append(&c->dst, val, vl, &c->at);
+    if (s == HXQ_OK) {
+        dst_sink sink;
+        sink.dst = &c->dst;
+        sink.at = &c->at;
+        s = write_record(&c->cfg, &c->cr, dst_put, &sink, c->at, HXQ_OP_PUT, flags, 0,
+                         db->keybuf, r->klen, pre, prelen, val, vl);
+    }
     hxq__free(&db->mem, plain, pcap);
     hxq__free(&db->mem, packed, packed_cap);
-    *svlen = prelen + vl;
+    *svlen = prelen + vl + (c->cr.on ? HXQ_SEAL : 0);
+    return s;
+}
+
+/* A DELETE of the key in db->keybuf onto the copy (as its kind: encrypted
+ * or not). */
+static hxq_status cp_delete(hxq_db *db, uint32_t klen)
+{
+    compaction *c = &db->cp;
+    dst_sink sink;
+    sink.dst = &c->dst;
+    sink.at = &c->at;
+    return write_record(&c->cfg, &c->cr, dst_put, &sink, c->at, HXQ_OP_DELETE, 0, 0, db->keybuf,
+                        klen, NULL, 0, NULL, 0);
+}
+
+/*
+ * The live PUT at `off` onto the copy as it is stored (compressed or not,
+ * with its expiry), but sealed as the copy's records are: decrypted from
+ * the old log, if it is encrypted; encrypted under the copy's key, if it
+ * is. The record is checked whole first (CRC, tag), and its stored value
+ * read into memory taken before anything is appended. *svlen: the new
+ * record's vlen.
+ */
+static hxq_status cp_reseal(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                            const hxq_record *r, uint32_t *svlen)
+{
+    compaction *c = &db->cp;
+    uint32_t own = r->vlen - r->seal;
+    size_t cap = own ? own : 1;
+    uint8_t *val;
+    dst_sink sink;
+    hxq_status s = rec_check(db, off, hdr, r, NULL);
+    if (s != HXQ_OK)
+        return s;
+    val = (uint8_t *)hxq__alloc(&db->mem, cap);
+    if (!val)
+        return HXQ_E_NOMEM;
+    s = st_read(db, off + HXQ_RECORD_HEADER_SIZE + r->klen, val, own);
+    if (s == HXQ_OK)
+        s = pay_xor(db, off, r, r->klen, val, own);
+    sink.dst = &c->dst;
+    sink.at = &c->at;
+    if (s == HXQ_OK)
+        s = write_record(&c->cfg, &c->cr, dst_put, &sink, c->at, HXQ_OP_PUT, r->flags, 0,
+                         db->keybuf, r->klen, NULL, 0, val, own);
+    hxq__wipe(val, own);
+    hxq__free(&db->mem, val, cap);
+    *svlen = own + (c->cr.on ? HXQ_SEAL : 0);
     return s;
 }
 
@@ -3682,6 +4254,8 @@ static hxq_status cp_record(hxq_db *db, uint64_t *size)
         return HXQ_OK; /* COMMIT, CHECKPOINT, an old DELETE */
     s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, db->keybuf, r.klen);
     if (s == HXQ_OK)
+        s = pay_xor(db, off, &r, 0, db->keybuf, r.klen); /* (its record is checked when copied) */
+    if (s == HXQ_OK)
         s = hxq__index_find(db->ix, db->keybuf, r.klen, &live);
     if (s != HXQ_OK && s != HXQ_NOT_FOUND)
         return s;
@@ -3690,8 +4264,8 @@ static hxq_status cp_record(hxq_db *db, uint64_t *size)
          * that compresses squeezes plain values, one that does not
          * decompresses */
         int squeeze = c->major >= HXQ_FORMAT_COMPRESSED && db->lz &&
-                      !(r.flags & HXQ_REC_COMPRESSED) && r.vlen >= db->opt.compress_min &&
-                      r.vlen >= 16;
+                      !(r.flags & HXQ_REC_COMPRESSED) &&
+                      r.vlen - r.seal >= db->opt.compress_min && r.vlen - r.seal >= 16;
         int unsqueeze = c->major < HXQ_FORMAT_COMPRESSED && (r.flags & HXQ_REC_COMPRESSED);
         uint32_t sv = r.vlen;
         if (s == HXQ_NOT_FOUND || live != off)
@@ -3704,12 +4278,7 @@ static hxq_status cp_record(hxq_db *db, uint64_t *size)
                 return HXQ_OK;
             if (s == HXQ_OK) { /* the copy has an older value (copied before
                                   this was written): a delete for it */
-                uint8_t h2[HXQ_RECORD_HEADER_SIZE];
-                s = hxq__record_encode(h2, HXQ_OP_DELETE, db->keybuf, r.klen, NULL, 0);
-                if (s == HXQ_OK)
-                    s = dst_append(&c->dst, h2, sizeof h2, &c->at);
-                if (s == HXQ_OK)
-                    s = dst_append(&c->dst, db->keybuf, r.klen, &c->at);
+                s = cp_delete(db, r.klen);
                 if (s != HXQ_OK)
                     return s == HXQ_E_NOMEM && cp_cut(db, rec) != HXQ_OK ? HXQ_E_IO : s;
                 s = hxq__index_delete(c->nix, db->keybuf, r.klen);
@@ -3720,8 +4289,9 @@ static hxq_status cp_record(hxq_db *db, uint64_t *size)
             return s;
         s = hxq__index_reserve(c->nix, hxq__index_count(c->nix) + 1);
         if (s == HXQ_OK)
-            s = squeeze || unsqueeze ? cp_rewrite(db, off, hdr, &r, squeeze, &sv)
-                                     : copy_record(db, off, hdr, &r, &c->dst, &c->at);
+            s = squeeze || unsqueeze  ? cp_rewrite(db, off, hdr, &r, squeeze, &sv)
+                : db->cr.on || c->cr.on ? cp_reseal(db, off, hdr, &r, &sv)
+                                        : copy_record(db, off, hdr, &r, &c->dst, &c->at);
         if (s != HXQ_OK)
             return s == HXQ_E_NOMEM && cp_cut(db, rec) != HXQ_OK ? HXQ_E_IO : s;
         return hxq__index_put(c->nix, db->keybuf, r.klen, rec, sv);
@@ -3732,7 +4302,9 @@ static hxq_status cp_record(hxq_db *db, uint64_t *size)
     s = hxq__index_find(c->nix, db->keybuf, r.klen, NULL);
     if (s == HXQ_NOT_FOUND)
         return HXQ_OK; /* the copy never had it */
-    if (s == HXQ_OK && (s = copy_record(db, off, hdr, &r, &c->dst, &c->at)) != HXQ_OK)
+    if (s == HXQ_OK && (s = db->cr.on || c->cr.on ? cp_delete(db, r.klen)
+                                                  : copy_record(db, off, hdr, &r, &c->dst, &c->at)) !=
+                           HXQ_OK)
         return s == HXQ_E_NOMEM && cp_cut(db, rec) != HXQ_OK ? HXQ_E_IO : s;
     if (s == HXQ_OK)
         s = hxq__index_delete(c->nix, db->keybuf, r.klen);
@@ -3749,7 +4321,8 @@ static hxq_status cp_finish(hxq_db *db)
     uint8_t buf[HXQ_SYNC_MAX_SIZE];
     uint64_t ck = 0, cksize = 0, at0 = c->at;
     int switched = 0;
-    hxq_status s = new_ord(db, c->nix, &c->dst, &nord);
+    hxq_status s = c->cr.on ? new_ord(db, c->nix, cp_key_read, db, &nord)
+                            : new_ord(db, c->nix, key_read_from, &c->dst, &nord);
     if (s == HXQ_E_NOMEM)
         return s;
     if (s == HXQ_OK) { /* a checkpoint of the copy at its end */
@@ -3759,7 +4332,7 @@ static hxq_status cp_finish(hxq_db *db)
         sink.at = &c->at;
         db->section_copy = 1; /* (the section saves no index: offsets differ) */
         s = ckpt_write(db, c->nix, at, db->last_txn, dst_put, &sink, &cksize,
-                       db->docs == 1 ? db->section : NULL, db->section_ctx);
+                       db->docs == 1 ? db->section : NULL, db->section_ctx, &c->cfg, &c->cr);
         db->section_copy = 0;
         if (s == HXQ_OK) {
             ck = at;
@@ -3950,6 +4523,22 @@ hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst)
     return hxq__compact_to_raw(db, dst);
 }
 
+hxq_status hxq_compact_crypto(hxq_db *db, const hxq_crypto *to)
+{
+    if (!db)
+        return HXQ_E_INVALID;
+    if (db->readonly)
+        return HXQ_E_READONLY;
+    if (db->cp.on)
+        return HXQ_E_BUSY; /* (its copy is of the kind it began with) */
+    hxq__wipe(&db->next_cfg, sizeof db->next_cfg);
+    if (to)
+        db->next_cfg = *to;
+    db->next_set = 1;
+    db->next_on = to != NULL;
+    return HXQ_OK;
+}
+
 hxq_status hxq_compact_begin(hxq_db *db)
 {
     if (db && db->docs)
@@ -4019,7 +4608,7 @@ hxq_status hxq_snap_copy_begin(hxq_snap *sn, const hxq_storage *dst)
     if (size != 0)
         return HXQ_E_INVALID;
     sn->copy.dst = *dst;
-    s = new_index(db, &sn->copy.dst, &sn->copy.nix);
+    s = new_index(db, key_read_from, &sn->copy.dst, &sn->copy.nix);
     if (s != HXQ_OK) {
         memset(&sn->copy, 0, sizeof sn->copy);
         return s;
@@ -4129,7 +4718,7 @@ static hxq_status snap_copy_finish(hxq_snap *sn)
         /* not the store's documents section, which describes now: the
          * snapshot's, when a document snapshot gives one */
         s = ckpt_write(db, sn->copy.nix, ck, db->last_txn, dst_put, &sink, &cksize,
-                       sn->copy.sec, sn->copy.sec_ctx);
+                       sn->copy.sec, sn->copy.sec_ctx, NULL, NULL);
         if (s == HXQ_E_TOO_LARGE) { /* nothing written: opens scan */
             s = HXQ_OK;
             ck = 0;
@@ -4291,7 +4880,6 @@ hxq_status hxq__db_record_key(hxq_db *db, uint64_t off, int *op, uint8_t *key,
 {
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
-    uint32_t crc;
     hxq_status s;
     if (db->failed)
         return HXQ_E_IO;
@@ -4302,12 +4890,7 @@ hxq_status hxq__db_record_key(hxq_db *db, uint64_t off, int *op, uint8_t *key,
         return s;
     if (r.op != HXQ_OP_PUT && r.op != HXQ_OP_DELETE)
         return HXQ_E_CORRUPT;
-    crc = hxq__crc32c(0, hdr, 16);
-    s = crc_span(db, off + HXQ_RECORD_HEADER_SIZE, r.klen, key, &crc);
-    if (s == HXQ_OK)
-        s = crc_span(db, off + HXQ_RECORD_HEADER_SIZE + r.klen, r.vlen, NULL, &crc);
-    if (s == HXQ_OK && crc != r.crc)
-        s = HXQ_E_CORRUPT;
+    s = rec_check(db, off, hdr, &r, key);
     *op = r.op;
     *klen = r.klen;
     return s;
@@ -4379,6 +4962,8 @@ static hxq_status read_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t *klen
         return HXQ_E_TOO_LARGE;
     if (key)
         s = st_read(db, kat, key, r.klen);
+    if (s == HXQ_OK && key)
+        s = pay_xor(db, off, &r, 0, key, r.klen);
     if (s == HXQ_OK)
         s = read_value(db, off, hdr, &r, val); /* (the key's CRC too) */
     if (s == HXQ_OK && live)
@@ -4433,6 +5018,8 @@ hxq_status hxq__db_copy_offset(hxq_db *db, uint64_t off, uint8_t *key, uint32_t 
         s = HXQ_E_CORRUPT;
     if (s == HXQ_OK)
         s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, key, r.klen);
+    if (s == HXQ_OK)
+        s = pay_xor(db, off, &r, 0, key, r.klen);
     if (s != HXQ_OK)
         return s;
     *klen = r.klen;
@@ -4449,6 +5036,11 @@ hxq_status hxq__db_copy_offset(hxq_db *db, uint64_t off, uint8_t *key, uint32_t 
 uint16_t hxq__db_major(const hxq_db *db)
 {
     return db->major;
+}
+
+int hxq__db_encrypted(const hxq_db *db)
+{
+    return db->cr.on;
 }
 
 hxq_status hxq__db_expiry(hxq_db *db, uint64_t off, const hxq_record *r, uint64_t *at)

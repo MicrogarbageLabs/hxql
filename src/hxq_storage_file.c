@@ -41,6 +41,8 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+#  define _CRT_RAND_S /* rand_s: the system's random numbers */
+#  include <stdlib.h>
 #  include <windows.h>
 typedef HANDLE fd_t;
 #else
@@ -770,4 +772,45 @@ void hxq__file_remove_leftover(const hxq_storage *st)
     const file *f = (const file *)st->ctx;
     if (!f->readonly && f->locked)
         os_remove_tmp(f);
+}
+
+/* ---- random bytes, for encrypted databases (Phase 25) ---------------------------- */
+
+int hxq_random_os(void *ctx, void *buf, size_t n)
+{
+    uint8_t *p = (uint8_t *)buf;
+    (void)ctx;
+    if (!buf && n)
+        return -1;
+#ifdef _WIN32
+    while (n) {
+        unsigned int v;
+        size_t k = n < sizeof v ? n : sizeof v;
+        if (rand_s(&v) != 0)
+            return -1;
+        memcpy(p, &v, k);
+        p += k;
+        n -= k;
+    }
+    return 0;
+#else
+    {
+        int fd = open("/dev/urandom", O_RDONLY);
+        if (fd < 0)
+            return -1;
+        while (n) {
+            ssize_t got = read(fd, p, n);
+            if (got < 0 && errno == EINTR)
+                continue;
+            if (got <= 0) {
+                close(fd);
+                return -1;
+            }
+            p += got;
+            n -= (size_t)got;
+        }
+        close(fd);
+        return 0;
+    }
+#endif
 }

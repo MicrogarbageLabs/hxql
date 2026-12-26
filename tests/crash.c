@@ -582,6 +582,222 @@ HXTEST(power_cuts_lose_only_unsynced_writes, .timeout_ms = 120000)
     free(hurt_buf);
 }
 
+/* ---- encrypted databases through power cuts (milestone 59) ---------------------------- */
+
+static int crash_rand(void *ctx, void *buf, size_t n)
+{
+    uint8_t *p = (uint8_t *)buf;
+    (void)ctx;
+    while (n--)
+        *p++ = (uint8_t)rnd();
+    return 0;
+}
+
+static int enc_trials_encrypted_late, enc_cut_mid_compaction, enc_damaged, enc_kept_unsynced;
+
+/*
+ * As trial, without readers and feeds (not yet encrypted: milestone 60):
+ * writes, transactions, syncs and checkpoints on an encrypted database, or
+ * on a plain one that a compaction encrypts along the way (at once, or in
+ * steps); then the power goes. Reopened with the key the image needs, it
+ * is some prefix of the writes from the last sync on; damage to synced
+ * bytes is refused.
+ */
+static void enc_trial(uint32_t seed)
+{
+    hxq_storage st;
+    hxq_options o;
+    hxq_db *db = NULL;
+    static slot model[NK];
+    hxq_crypto key;
+    char k[256];
+    int nw = 0, synced = 0, steps, i, j, found = -1, in_txn = 0, txn_from = 0;
+    int enc_cur, enc_next = 0, readonly;
+    medium *cur, *inc_next = NULL;
+
+    rng = seed;
+    for (i = 0; i < 32; i++)
+        key.key[i] = (uint8_t)(seed >> (i % 4 * 8)) ^ (uint8_t)i;
+    key.random = crash_rand;
+    key.random_ctx = NULL;
+    live_m.size = live_m.durable = 0;
+    live_m.marker_at = -1;
+    cur = &live_m;
+    enc_cur = rnd() % 4 != 0; /* else plain, encrypted by a compaction later */
+    st = storage_of(&live_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.crypto = enc_cur ? &key : NULL;
+    o.compress_min = rnd() % 3 == 0 ? 32 : 0;
+    if (rnd() % 3 == 0)
+        o.checkpoint_bytes = 1;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    allowed[0] = 1;
+    steps = 1 + (int)(rnd() % 40);
+    for (i = 0; i < steps && nw < MAXW; i++) {
+        uint32_t r = rnd() % 10, t = rnd() % 8;
+        write_op *w = &writes[nw];
+        if (t == 0 && !in_txn) {
+            HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+            in_txn = 1;
+            txn_from = nw;
+            continue;
+        }
+        if (t == 0 && in_txn) {
+            HXREQUIRE_EQ_INT(hxq_commit(db), HXQ_OK);
+            in_txn = 0;
+            allowed[nw] = 1;
+            continue;
+        }
+        if (t == 1 && in_txn && rnd() % 2) {
+            HXREQUIRE_EQ_INT(hxq_rollback(db), HXQ_OK);
+            in_txn = 0;
+            nw = txn_from;
+            continue;
+        }
+        if (inc_next && t >= 5 && !in_txn) {
+            int done = 0;
+            HXREQUIRE_EQ_INT(hxq_compact_step(db, 1 + rnd() % 400, &done), HXQ_OK);
+            if (done) {
+                cur = inc_next;
+                inc_next = NULL;
+                enc_cur = enc_next;
+                synced = nw;
+            }
+            continue;
+        }
+        if (r < 2 && in_txn)
+            continue;
+        if (r == 0 && rnd() % 3 == 0 && !inc_next) { /* a compaction (encrypting a plain one) */
+            medium *next = cur == &live_m ? &alt_m : &live_m;
+            hxq_storage dst;
+            next->size = next->durable = 0;
+            next->marker_at = -1;
+            dst = storage_of(next);
+            enc_next = enc_cur;
+            if (!enc_cur) {
+                HXREQUIRE_EQ_INT(hxq_compact_crypto(db, &key), HXQ_OK);
+                enc_next = 1;
+                enc_trials_encrypted_late++;
+            }
+            if (rnd() % 2) {
+                HXREQUIRE_EQ_INT(hxq_compact_begin_to(db, &dst), HXQ_OK);
+                inc_next = next;
+                continue;
+            }
+            HXREQUIRE_EQ_INT(hxq_compact_to(db, &dst), HXQ_OK);
+            cur = next;
+            enc_cur = enc_next;
+            synced = nw;
+            continue;
+        }
+        if (r < 2) {
+            if (rnd() % 3 == 0)
+                HXREQUIRE_EQ_INT(hxq_checkpoint(db), HXQ_OK);
+            else
+                HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            synced = nw;
+            continue;
+        }
+        w->key = (int)(rnd() % NK);
+        if (r < 4) {
+            hxq_status s;
+            uint32_t kl = key_of(w->key, k);
+            replay(writes, nw, model);
+            s = hxq_delete(db, k, kl);
+            HXREQUIRE_EQ_INT(s, model[w->key].present ? HXQ_OK : HXQ_NOT_FOUND);
+            if (s != HXQ_OK)
+                continue;
+            w->del = 1;
+            w->len = 0;
+        } else {
+            uint32_t kl = key_of(w->key, k);
+            w->del = 0;
+            w->len = rnd() % (MV + 1);
+            for (j = 0; j < (int)w->len; j++)
+                w->v[j] = rnd() % 2 ? (uint8_t)rnd() : (uint8_t)'a';
+            HXREQUIRE_EQ_INT(hxq_put(db, k, kl, w->v, w->len), HXQ_OK);
+        }
+        nw++;
+        allowed[nw] = !in_txn;
+    }
+    if (inc_next)
+        enc_cut_mid_compaction++;
+    crash(cur, &crashed_m);
+    hxq_close(db);
+
+    /* synced bytes damaged: refused (the key record's damage too) */
+    if (crashed_m.marker_at > 0) {
+        size_t at = rnd() % (size_t)crashed_m.marker_at;
+        hurt_m = crashed_m;
+        hurt_m.data = hurt_buf;
+        memcpy(hurt_m.data, crashed_m.data, crashed_m.size);
+        hurt_m.data[at] ^= (uint8_t)(1u << (rnd() % 8));
+        st = storage_of(&hurt_m);
+        hxq_options_init(&o);
+        o.storage = &st;
+        o.crypto = enc_cur ? &key : NULL;
+        o.flags = HXQ_OPEN_READONLY | HXQ_OPEN_CHECK_ALL;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_E_CORRUPT);
+        enc_damaged++;
+    }
+
+    readonly = (int)(rnd() % 2);
+    st = storage_of(&crashed_m);
+    hxq_options_init(&o);
+    o.storage = &st;
+    o.crypto = enc_cur ? &key : NULL;
+    o.flags = (readonly ? HXQ_OPEN_READONLY : 0) | (rnd() % 3 == 0 ? HXQ_OPEN_CHECK_ALL : 0);
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq__db_major(db) >= HXQ_FORMAT_ENCRYPTED, enc_cur);
+    for (j = nw; j >= synced; j--) {
+        if (!allowed[j])
+            continue;
+        replay(writes, j, model);
+        if (db_matches(db, model)) {
+            found = j;
+            break;
+        }
+    }
+    if (found < 0)
+        hxtests_note("seed %u: no prefix in [%d, %d] matches", seed, synced, nw);
+    HXREQUIRE(found >= 0);
+    enc_kept_unsynced += found > synced;
+    if (!readonly) {
+        HXREQUIRE_EQ_INT(hxq_put(db, "after", 5, "crash", 5), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_exists(db, "after", 5), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_delete(db, "after", 5), HXQ_OK);
+        HXREQUIRE(db_matches(db, model));
+    }
+    hxq_close(db);
+}
+
+HXTEST(encrypted_through_power_cuts, .timeout_ms = 120000)
+{
+    uint32_t seed;
+    live_m.data = (uint8_t *)malloc(CAP);
+    alt_m.data = (uint8_t *)malloc(CAP);
+    crashed_m.data = (uint8_t *)malloc(CAP);
+    hurt_buf = (uint8_t *)malloc(CAP);
+    HXREQUIRE(live_m.data && alt_m.data && crashed_m.data && hurt_buf);
+    for (seed = 1; seed <= 2000; seed++)
+        enc_trial(seed * 2246822519u);
+    hxtests_note("2000 power cuts on encrypted databases: %d with damage to synced bytes, "
+                 "%d keeping writes no sync covered",
+                 enc_damaged, enc_kept_unsynced);
+    hxtests_note("%d plain databases encrypted by a compaction, %d cut in the middle of a "
+                 "compaction in steps",
+                 enc_trials_encrypted_late, enc_cut_mid_compaction);
+    HXCHECK(enc_damaged > 500 && enc_kept_unsynced > 0);
+    HXCHECK(enc_trials_encrypted_late > 100 && enc_cut_mid_compaction > 20);
+    free(live_m.data);
+    free(alt_m.data);
+    free(crashed_m.data);
+    free(hurt_buf);
+}
+
 #ifdef HXQ_ENABLE_DOCS
 /* ---- documents through power cuts ---------------------------------------------------- */
 

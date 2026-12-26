@@ -1,4 +1,4 @@
-# hxql on-disk format, version 10.0
+# hxql on-disk format, version 11.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -34,11 +34,16 @@ Documents, below); 9.0 is 8.0 and more. Version 10.0 lets one path of an
 index step into arrays with `[*]` (a **multikey index**, with an entry
 for each value a document has there), which every reader before 10.0
 refuses as a bad path (Metadata, and Saved indexes, under Documents,
-below); 10.0 is 9.0 and more. Everything else is unchanged.
+below); 10.0 is 9.0 and more. Version 11.0 is **encrypted**: the keys,
+values and checkpoints of an 11.0 stream are encrypted and authenticated
+(Encrypted streams, below), which every reader before 11.0 would take for
+the data itself; 11.0 is 10.0 and more, and only an encrypted stream is
+11.0. Everything else is unchanged.
 hxql writes new databases as 4.1, as 5.0 when it is asked to compress
 values, as 7.0 when it is asked to save indexes, as 8.0 when it is given
-a clock (it wrote 6.0 then before 8.0 existed), or as 10.0 when it is
-asked for compound indexes (it wrote 9.0 then before 10.0 existed). It
+a clock (it wrote 6.0 then before 8.0 existed), as 10.0 when it is
+asked for compound indexes (it wrote 9.0 then before 10.0 existed), or as
+11.0 when it is given a key. It
 still reads and writes every older file as what it is: 1.0 without
 markers, only 3.0 and later with transactions, 1.0 to 3.0 without
 checkpoints or epochs, only 5.0 and later with compressed values, only
@@ -80,9 +85,9 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too; 9 for one whose indexes may have several paths; 10 for one whose indexes may have a path with `[*]` (1, 2 or 3 for an older file) |
-| 10 | 2 | format minor | 1 for 4.1; 0 for 5.0, 6.0, 7.0, 8.0 and any older file |
-| 12 | 4 | flags | 0 |
+| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too; 9 for one whose indexes may have several paths; 10 for one whose indexes may have a path with `[*]`; 11 for one that is encrypted (1, 2 or 3 for an older file) |
+| 10 | 2 | format minor | 1 for 4.1; 0 for 5.0 and later majors, and any older file |
+| 12 | 4 | flags | 0; 11.0: 1 (bit 0: encrypted) |
 | 16 | 8 | epoch (4.1 and later) | 0 for a new database; reserved, 0, before 4.1 |
 | 24 | 4 | reserved | 0 |
 | 28 | 4 | CRC32C of bytes 0..27 | |
@@ -91,11 +96,12 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1 to 10, the format is unknown:
+3. If the major is anything other than 1 to 11, the format is unknown:
    refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
    newer major this way: a 2.0 reader would otherwise apply the writes of
    transactions that never committed.
-4. Accept any minor, and ignore the flags and the reserved bytes. A later
+4. 11.0: flag bit 0 must be set (else the stream is corrupt). Otherwise
+   accept any minor, and ignore the flags and the reserved bytes. A later
    minor version may only add things that an x.0 reader of the same major
    can safely skip. Anything else needs a new major.
 5. 4.1 and later: the epoch is bytes 16..23 (u64); a 4.0 file has epoch 0. A
@@ -111,10 +117,10 @@ for writing.
 
 | offset | size | field |
 |---:|---:|---|
-| 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0 and later), `5` CHECKPOINT (4.0) |
+| 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0 and later), `5` CHECKPOINT (4.0), `6` KEY (11.0) |
 | 1 | 1 | record flags: 0; on a PUT, bit 0 (1) from 5.0: its value is compressed; bit 1 (2) from 6.0: it expires |
 | 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC, a COMMIT or a CHECKPOINT) |
-| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; at least 44 for a CHECKPOINT) |
+| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; at least 44 for a CHECKPOINT; 11.0: 28 more for a PUT, a DELETE and a CHECKPOINT, and 56 for a KEY) |
 | 8 | 8 | transaction id: 0 for a single write; from 3.0, nonzero puts a PUT or DELETE in that transaction (1.0 and 2.0 readers ignore the field, and their writers write 0) |
 | 16 | 4 | CRC32C over header bytes 0..15, then the key, then the value |
 | 20 | `klen` | key |
@@ -128,8 +134,12 @@ A reader checks the following from the 20-byte header alone, before reading
 anything after it. Any one of them failing means the stream is corrupt:
 
 * op is not 1 or 2, or 3 in a 2.0 file or later, or 4 in a 3.0 file or
-  later, or 5 in a 4.0 file. Ops 6 and above are reserved; adding one needs
-  a new major version.
+  later, or 5 in a 4.0 file, or 6 in an 11.0 file. Ops 7 and above are
+  reserved; adding one needs a new major version.
+* 11.0: a PUT, DELETE or CHECKPOINT with `vlen` under 28 (its seal: a
+  DELETE's `vlen` is exactly 28; the minimums and limits below apply to
+  `vlen - 28`), or a KEY with `klen`, transaction id or `vlen` other than
+  0, 0 and 56
 * record flags are not 0, except on a PUT: in 5.0, flags 1 with `vlen` of
   at least 4; from 6.0, flags 1, 2 or 3, with `vlen` of at least 4, 8 or 12
   (the prefixes the flags say the value starts with)
@@ -249,6 +259,98 @@ CRC32C `0x4AEEEADE`):
 08 07 06 05 04 03 02 01                            expires: 0x0102030405060708
 61 62 63                                           "abc"
 ```
+
+## Encrypted streams (11.0)
+
+An 11.0 stream is encrypted with **ChaCha20-Poly1305** (RFC 8439) under
+a key of its own: **HChaCha20**(the master key, the stream's 16-byte
+salt). The master key is 32 bytes the writer and readers are given; a
+copy of a database (a compaction's, a snapshot's) draws a new salt, so it
+has a key of its own. Integers are little-endian as everywhere.
+
+**The KEY record** is the first record, at offset 32: op 6, flags 0,
+`klen` 0, transaction id 0, `vlen` 56, and its value:
+
+| offset in the value | size | field |
+|---:|---:|---|
+| 0 | 8 | `48 58 51 4C 4B 45 59 00` (`"HXQLKEY\0"`) |
+| 8 | 16 | the salt |
+| 24 | 16 | 16 zero bytes, encrypted (as below) under the stream's key and nonce 0 |
+| 40 | 16 | their tag, with the value's first 24 bytes as the associated data |
+
+A reader derives the stream's key from the master key and the salt, and
+makes the record again: if it differs (its CRC holding), the master key
+is the wrong one (hxql: `HXQ_E_KEY`). hxql writes the header, the KEY
+record and a SYNC marker, and syncs, before anything else; a KEY record
+damaged before any marker is a creation cut short, which a writer starts
+again (it held no data) and a reader sees empty.
+
+**A sealed record** (a PUT or a DELETE): its key field holds the key and
+its value field the stored value (the 6.0 expiry and the 5.0 compressed
+stream inside it, as without encryption), as one message, encrypted; then
+the record's **nonce** (12 bytes) and the message's **tag** (16 bytes):
+
+```
+| header (20) | key (klen, encrypted) | value (vlen - 28, encrypted) | nonce (12) | tag (16) |
+```
+
+* The message is XORed with ChaCha20's stream under the stream's key and
+  the nonce, from block 1 (counter 1); block 0 gives the Poly1305 key, as
+  RFC 8439's AEAD does.
+* The **associated data** is the record header's first 16 bytes (op,
+  flags, `klen`, `vlen` with the 28, transaction id) followed by the
+  record's offset in the stream (u64): a record moved, or its header
+  changed, has another tag. The tag is RFC 8439's: Poly1305 over the
+  associated data, zeros to a multiple of 16, the ciphertext, zeros to a
+  multiple of 16, the two lengths as u64.
+* The CRC covers the record as stored (ciphertext, nonce and tag). A
+  reader checks the tag wherever it checks the CRC; a tag that differs is
+  damage (`HXQ_E_CORRUPT`), however good the CRC.
+* **A nonce is never used twice under one key**: hxql draws 8 random bytes
+  for each writer of a stream (each open that writes, each compaction's
+  copy), and counts records from 1 after them (drawing again when the
+  count wraps); nonce 0 is the KEY record's. Any rule that never repeats
+  a nonce under a stream's key is fine.
+
+**A CHECKPOINT**'s value keeps its first 16 bytes (the magic, its offset)
+as they are; the rest (from the entry count to the end of the section) is
+the message, sealed as a record's, its nonce and tag after it (`vlen` 28
+more). The entries' hashes are the plain keys', as in 4.0.
+
+**Not encrypted**: the file header, every record's header (so the stream
+shows how many records there are, of which kinds, and how long), SYNC
+markers (which a reader must find by searching bytes) and COMMITs. A
+writer that can change the stream can also cut it back to an earlier
+synced state: each record is authentic, the stream's length is not.
+
+For example, the stream a new database is under the master key `00 01 ..
+1f`, its random source giving `00 01 02 ...` in turn (the salt `00..0f`,
+then the writer's prefix `10..17`), after `PUT "key" = "abc"`:
+
+```
+48 58 51 4c 44 42 00 01 0b 00 00 00 01 00 00 00 
+00 00 00 00 00 00 00 00 00 00 00 00 70 05 5d ed 
+                                                 header: major 11, flags 1
+06 00 00 00 38 00 00 00 00 00 00 00 00 00 00 00 
+1f 8a f3 d8 48 58 51 4c 4b 45 59 00 00 01 02 03 
+04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 68 28 25 8a 
+40 01 cd c3 eb 21 20 0d 96 2b 9d 55 ac 27 b5 f6 
+2b 9d aa 1a 8e 8f 31 98 0e 04 5e c8             
+                                                 KEY: salt 00..0f, check, tag
+03 00 00 00 18 00 00 00 00 00 00 00 00 00 00 00 
+17 ef 1b 57 48 58 51 4c 53 59 4e 43 6c 00 00 00 
+00 00 00 00 00 00 00 00 00 00 00 00             
+                                                 SYNC at 108
+01 00 03 00 1f 00 00 00 00 00 00 00 00 00 00 00 
+f8 29 df 65 4e 13 d4 a7 b5 88 10 11 12 13 14 15 
+16 17 01 00 00 00 11 f4 0f f7 23 b1 9f 12 14 4d 
+4e 3d 23 53 a8 b0                               
+                                                 PUT at 152: klen 3, vlen 31; "key" "abc"
+                                                 encrypted, nonce 10..17 01000000, tag
+```
+
+`tests/format.c` pins these bytes, which were also made apart from hxql
+(HChaCha20 in Python, the AEAD of pyca/cryptography).
 
 ## Sync markers (2.0 and later)
 
@@ -724,3 +826,8 @@ naming it, and replaces the old stream with it. A file database does
 that by writing `<path>.compact` and renaming it over `<path>`, so a crash
 leaves one stream or the other; a leftover `<path>.compact` is not part of
 the database, and hxql deletes it on a writable open.
+An 11.0 stream's copy is 11.0 again, under a new salt (its records
+decrypted and sealed again under the copy's key, compressed ones as they
+were); asked to (`hxq_compact_crypto`), a compaction encrypts a stream
+(the copy 11.0, under the master key it is given), changes its master
+key, or decrypts it (the copy 10.0: what 11.0 is without encryption).

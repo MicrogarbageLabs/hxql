@@ -25,7 +25,8 @@ INC    := -Iinclude -I$(HXDS)/include -I$(HXDS)/src
 B      := build
 CORE   := src/hxq_core.c src/hxq_format.c src/hxq_index.c src/hxq_storage_flash.c \
           src/hxq_storage_ram.c src/hxq_storage_file.c src/hxq_db.c src/hxq_ordered.c \
-          src/hxq_feed.c src/hxq_lz.c src/hxq_ns.c
+          src/hxq_feed.c src/hxq_crypto.c src/hxq_lz.c src/hxq_ns.c \
+          third_party/monocypher/monocypher.c
 # The documents layer (Phase 3): DOCS=1 (the default here) builds it in with
 # -DHXQ_ENABLE_DOCS; DOCS=0 is the KV store alone. Its sources compile to
 # nothing without the define, so compiling src/*.c by hand works either way.
@@ -46,8 +47,8 @@ $(B):
 	mkdir -p $(B)
 
 # ---- the library ------------------------------------------------------------------------
-LIBOBJ := $(CORE:src/%.c=$(B)/lib/%.o) $(HXDS_NAMES:%=$(B)/lib/hxds/%.o)
-$(B)/lib/%.o: src/%.c
+LIBOBJ := $(CORE:%.c=$(B)/lib/%.o) $(HXDS_NAMES:%=$(B)/lib/hxds/%.o)
+$(B)/lib/%.o: %.c
 	@mkdir -p $(@D)
 	$(CC) $(WARN) $(CFLAGS) $(INC) -MD -MP -c $< -o $@
 $(B)/lib/hxds/%.o: $(HXDS)/src/%.c
@@ -72,7 +73,7 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
-TEST_SUITES := core format lz compress index storage flash kv txn shared ckpt ordered feed replica compact snapshot expire ns tool nomem crash lockfcntl
+TEST_SUITES := core format lz crypto encrypt compress index storage flash kv txn shared ckpt ordered feed replica compact snapshot expire ns tool nomem crash lockfcntl
 ifeq ($(DOCS),1)
 TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt docsnap docexpire agg expr unique
 endif
@@ -80,6 +81,8 @@ endif
 SRC_core   := tests/core.c $(CORE)
 SRC_format := tests/format.c $(CORE)
 SRC_lz     := tests/lz.c $(CORE)
+SRC_crypto := tests/crypto.c $(CORE)
+SRC_encrypt := tests/encrypt.c $(CORE)
 SRC_compress := tests/compress.c $(CORE)
 SRC_index  := tests/index.c $(CORE)
 SRC_storage := tests/storage.c $(CORE)
@@ -157,7 +160,7 @@ WIN_CC ?= x86_64-w64-mingw32-gcc
 WINE   ?= wine
 WT     := $(B)/win
 WIN_HXDS := $(HXDS_NAMES:%=$(HXDS)/src/%.c)
-$(WT)/run_tests_%.exe: tests/%.c $(CORE) $(WIN_HXDS) $(wildcard include/*.h src/*.h tests/*.h tools/*)
+$(WT)/run_tests_%.exe: tests/%.c $(CORE) $(WIN_HXDS) $(wildcard include/*.h src/*.h tests/*.h tools/* third_party/monocypher/*.h)
 	@mkdir -p $(@D)
 	$(WIN_CC) $(TWARN) -O1 -g $(TINC) $(DEFS_$*) tests/$*.c $(WIN_EXTRA_$*) $(CORE) $(WIN_HXDS) -o $@
 WIN_EXTRA_tool := tools/hxql.c

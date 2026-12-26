@@ -51,6 +51,41 @@ uint64_t hxq__get_u64(const uint8_t *p);
  * the concatenation. */
 uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 
+/* ---- the cipher (hxq_crypto.c, Phase 25): RFC 8439 on Monocypher ------------- */
+
+#include "../third_party/monocypher/monocypher.h" /* (its names: hxq__mc_) */
+
+void hxq__chacha20_block(const uint8_t key[32], uint32_t counter, const uint8_t nonce[12],
+                         uint8_t out[64]);
+/* XOR ChaCha20's stream into buf, from byte pos of the stream that starts
+ * at block 1 (block 0 is the AEAD's MAC key). */
+void hxq__chacha20_xor(const uint8_t key[32], const uint8_t nonce[12], uint64_t pos,
+                       uint8_t *buf, size_t n);
+void hxq__hchacha20(const uint8_t key[32], const uint8_t nonce[16], uint8_t out[32]);
+
+typedef hxq__mc_poly1305_ctx hxq__poly;
+
+void hxq__poly_init(hxq__poly *p, const uint8_t key[32]);
+void hxq__poly_update(hxq__poly *p, const uint8_t *m, size_t n);
+void hxq__poly_finish(hxq__poly *p, uint8_t tag[16]);
+
+/* The AEAD's tag in pieces: init with the associated data, then the
+ * ciphertext in any chunks, then the tag. */
+typedef struct hxq__aead
+{
+    hxq__poly poly;
+    size_t aadlen;
+    uint64_t ctlen;
+} hxq__aead;
+
+void hxq__aead_init(hxq__aead *a, const uint8_t key[32], const uint8_t nonce[12],
+                    const uint8_t *aad, size_t aadlen);
+void hxq__aead_ct(hxq__aead *a, const uint8_t *ct, size_t n);
+void hxq__aead_tag(hxq__aead *a, uint8_t tag[16]);
+
+int hxq__ct_eq(const void *a, const void *b, size_t n); /* in constant time */
+void hxq__wipe(void *p, size_t n);                     /* not optimised away */
+
 #define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 10 are read */
 #define HXQ_FORMAT_COMPRESSED 5 /* 5.0: a database that compresses values */
 #define HXQ_FORMAT_EXPIRY 6     /* 6.0: a database with a clock: keys may expire */
@@ -58,7 +93,9 @@ uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 #define HXQ_FORMAT_DOC_EXPIRY 8 /* 8.0: 7.0, and documents may expire */
 #define HXQ_FORMAT_INDEXES 9    /* 9.0: 8.0, and indexes of several paths, or unique */
 #define HXQ_FORMAT_MULTIKEY 10  /* 10.0: 9.0, and indexes of a [*] path */
-#define HXQ_FORMAT_MAJOR_MAX 10
+#define HXQ_FORMAT_ENCRYPTED 11 /* 11.0: 10.0, encrypted (header flag 1) */
+#define HXQ_FORMAT_MAJOR_MAX 11
+#define HXQ_HDR_ENCRYPTED 0x1u  /* header flags (11.0): the records are encrypted */
 #define HXQ_REC_COMPRESSED 0x01 /* record flags (5.0): a PUT's value is compressed:
                                    u32 its length, then the stream (hxq_lz.c) */
 #define HXQ_REC_EXPIRES 0x02    /* (6.0): a PUT's stored value starts with its
@@ -74,6 +111,21 @@ uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n);
 #define HXQ_OP_SYNC 3   /* major 2: a sync marker, klen 0, vlen 16 */
 #define HXQ_OP_COMMIT 4 /* major 3: a transaction's end, klen 0, vlen 8 */
 #define HXQ_OP_CHECKPOINT 5 /* major 4: the key index at that point */
+#define HXQ_OP_KEY 6        /* major 11: the copy's salt and its key's check,
+                               the first record, at offset 32 */
+
+/* 11.0: an encrypted record's value ends with its nonce and its tag (the
+ * key and the value before them are encrypted, from block 1 of ChaCha20
+ * under the copy's key and that nonce); a checkpoint's value after its
+ * first 16 bytes likewise. The KEY record's value: "HXQLKEY\0", the salt,
+ * 16 zero bytes encrypted under nonce 0, and their tag. */
+#define HXQ_NONCE_SIZE 12
+#define HXQ_TAG_SIZE 16
+#define HXQ_SEAL (HXQ_NONCE_SIZE + HXQ_TAG_SIZE)
+#define HXQ_SALT_SIZE 16
+#define HXQ_KEY_VALUE_SIZE (8 + HXQ_SALT_SIZE + 16 + HXQ_TAG_SIZE)
+#define HXQ_KEY_SIZE (HXQ_RECORD_HEADER_SIZE + HXQ_KEY_VALUE_SIZE)
+#define HXQ_CKPT_PLAIN 16 /* a checkpoint's magic and offset, not encrypted */
 
 #define HXQ_SYNC_VALUE_SIZE 16 /* "HXQLSYNC" + the marker's own offset */
 #define HXQ_SYNC_SIZE (HXQ_RECORD_HEADER_SIZE + HXQ_SYNC_VALUE_SIZE)
@@ -114,9 +166,11 @@ hxq_status hxq__header_decode(const uint8_t in[HXQ_HEADER_SIZE], hxq_header *h);
 typedef struct hxq_record
 {
     uint8_t op, flags;
-    uint32_t klen, vlen;
+    uint32_t klen, vlen; /* as stored: an encrypted one's vlen counts its seal */
     uint64_t txn;
     uint32_t crc;
+    uint32_t seal;       /* 11.0: HXQ_SEAL for a PUT, a DELETE or a CHECKPOINT
+                            (vlen - seal: the value's own length), else 0 */
 } hxq_record;
 
 /* Fill a record header for op over key/val, CRC included. HXQ_E_INVALID
@@ -532,6 +586,8 @@ hxq_status hxq__db_feed_view(hxq_db *db, uint64_t *epoch, uint64_t *synced);
  * compaction and a refresh onto a compacted file are HXQ_E_BUSY. */
 hxq_status hxq__db_feeds(hxq_db *db, int delta);
 uint16_t hxq__db_major(const hxq_db *db);
+/* Is the log encrypted (format 11.0)? */
+int hxq__db_encrypted(const hxq_db *db);
 /* Is the store's section being written into a compaction's copy (whose
  * record offsets are not this log's)? */
 int hxq__db_section_is_copy(const hxq_db *db);

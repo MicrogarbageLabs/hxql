@@ -25,6 +25,7 @@ static const char *const status_names[HXQ_STATUS_COUNT_] = {
     "syntax error",
     "stale position (the log was compacted)",
     "exists (a unique index has that value)",
+    "wrong key (or a key missing, or given for a database not encrypted)",
 };
 
 const char *hxq_status_str(hxq_status s)
@@ -55,6 +56,8 @@ hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out)
                     HXQ_OPEN_CHECK_ALL | HXQ_OPEN_ORDERED | HXQ_OPEN_SAVE_INDEXES |
                     HXQ_OPEN_COMPOUND_INDEXES))
         return HXQ_E_INVALID;
+    if (r.crypto && (r.flags & HXQ_OPEN_SHARED))
+        return HXQ_E_INVALID; /* (not yet: milestone 60) */
     if (r.flags & HXQ_OPEN_SHARED) {
         if (r.flags & HXQ_OPEN_CREATE)
             return HXQ_E_INVALID;

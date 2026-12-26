@@ -109,8 +109,8 @@ hxq_status hxq_feed_open(hxq_db *db, const hxq_pos *from, hxq_feed **out)
     if (!out)
         return HXQ_E_INVALID;
     *out = NULL;
-    if (!db)
-        return HXQ_E_INVALID;
+    if (!db || hxq__db_encrypted(db))
+        return HXQ_E_INVALID; /* (encrypted: not yet, milestone 60) */
     s = hxq__db_feed_view(db, &epoch, &synced);
     if (s != HXQ_OK)
         return s;

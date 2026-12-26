@@ -31,7 +31,22 @@
 
 #define NK 40 /* keys */
 
-typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED, ON_FLASH, ON_RAM_COMPRESSED } where;
+typedef enum { ON_RAM, ON_FILE, ON_CUSTOM, ON_RAM_SYNCED, ON_FLASH, ON_RAM_COMPRESSED,
+               ON_FILE_ENCRYPTED } where;
+/* ON_FILE_ENCRYPTED (milestone 59): a file, encrypted (compressed values
+ * encrypted are tests/encrypt.c's);
+ * without the feed, replicas, snapshots and shared readers (not yet
+ * encrypted: milestone 60), and with a compaction that rekeys it. */
+static int nomem_random(void *ctx, void *buf, size_t n)
+{
+    static uint8_t next;
+    uint8_t *p = (uint8_t *)buf;
+    (void)ctx;
+    while (n--)
+        *p++ = next += 37;
+    return 0;
+}
+static hxq_crypto nomem_key = { { 1, 2, 3, 4, 5, 6, 7, 8 }, nomem_random, NULL };
 /* ON_RAM_COMPRESSED: compress_min 16 and a clock (format 8.0): the
  * encoder's table at open, each put's buffer for its compressed value,
  * and odd keys put with an expiry (one the clock never reaches). */
@@ -135,8 +150,10 @@ static hxq_status open_db(run *r, uint32_t flags, hxq_db **db)
             o.clock = never_clock;
         return hxq_open(NULL, &o, db);
     }
-    if (r->w == ON_FILE) {
+    if (r->w == ON_FILE || r->w == ON_FILE_ENCRYPTED) {
         o.flags = flags;
+        if (r->w == ON_FILE_ENCRYPTED)
+            o.crypto = &nomem_key;
         return hxq_open(r->path, &o, db);
     }
     if (!r->has_custom && r->w == ON_FLASH) { /* the mount allocates */
@@ -672,18 +689,24 @@ static void script(run *r)
     iterate(r, db, 0);
     compact(r, db);
     compact_in_steps(r, db);
+    if (r->w == ON_FILE_ENCRYPTED) { /* a new salt: a new key for the copy */
+        HXREQUIRE_EQ_INT(hxq_compact_crypto(db, &nomem_key), HXQ_OK);
+        compact(r, db);
+    }
     put(r, db, 4, "after the compaction's checkpoint");
     ok_or_nomem(r, hxq_checkpoint(db), HXQ_OK); /* RAM: it may not fit */
     agree(r, db);
     ok_or_nomem(r, hxq_sync(db), HXQ_OK); /* a RAM marker may not fit */
     agree(r, db);
-    feed_all(r, db);
-    replicate_all(r, db);
-    snapshot_through_writes(r, db);
+    if (r->w != ON_FILE_ENCRYPTED) {
+        feed_all(r, db);
+        replicate_all(r, db);
+        snapshot_through_writes(r, db);
+    }
     namespace_steps(r, db);
     ok_or_nomem(r, hxq_close(db), HXQ_OK); /* gone either way */
 
-    if (r->w != ON_FILE)
+    if (r->w != ON_FILE && r->w != ON_FILE_ENCRYPTED)
         return; /* the RAM and custom storages went with the handle */
 
     /* Reopen: the rebuild grows the index from 4 buckets again. */
@@ -704,7 +727,8 @@ static void script(run *r)
     iterate_ordered(r, db, 1);
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
 
-    shared_reader(r);
+    if (r->w != ON_FILE_ENCRYPTED)
+        shared_reader(r);
 }
 
 /* One run with allocation `fail` failing; returns 1 if it never came. */
@@ -716,7 +740,7 @@ static int run_once(where w, long fail, int once)
     r.a = counting_allocator(&r.c, fail);
     r.c.fail_once = once;
     r.w = w;
-    if (w == ON_FILE) {
+    if (w == ON_FILE || w == ON_FILE_ENCRYPTED) {
         snprintf(path_buf, sizeof path_buf, "%s/nomem.db", hxtests_dir());
         remove(path_buf);
         r.path = path_buf;
@@ -741,7 +765,7 @@ static int run_once(where w, long fail, int once)
     }
 
     /* Whatever failed, the file holds exactly the successful writes. */
-    if (w == ON_FILE) {
+    if (w == ON_FILE || w == ON_FILE_ENCRYPTED) {
         hxq_db *db = NULL;
         hxq_status s;
         r.a = counting_allocator(&r.c, -1);
@@ -777,6 +801,17 @@ HXTEST(script_without_failures)
     run_once(ON_RAM_SYNCED, -1, 0);
     run_once(ON_FLASH, -1, 0);
     run_once(ON_RAM_COMPRESSED, -1, 0);
+    run_once(ON_FILE_ENCRYPTED, -1, 0);
+}
+
+HXTEST(file_encrypted_each_allocation_fails_once, .timeout_ms = 240000)
+{
+    sweep(ON_FILE_ENCRYPTED, 1);
+}
+
+HXTEST(file_encrypted_allocations_fail_from_each_point, .timeout_ms = 240000)
+{
+    sweep(ON_FILE_ENCRYPTED, 0);
 }
 
 HXTEST(ram_compressed_each_allocation_fails_once, .timeout_ms = 60000)
