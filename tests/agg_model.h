@@ -23,15 +23,28 @@
 
 #define MAXG 2
 #define MAXA 3
-#define AG_MAXC (MAXG + MAXA)
+#define MAXH 4 /* hidden aggregates: those of items over the rows (milestone 58) */
+#define MAXI 2 /* items over the rows */
+#define AG_MAXC (MAXG + MAXA + MAXH + MAXI)
 #define MAXROWS (NDOC + 1)
 
 static int ag_ngrp, ag_grp[MAXG];
-static int ag_nagg, ag_kind[MAXA], ag_path[MAXA]; /* path -1: count(*) */
+static int ag_nagg, ag_kind[MAXA + MAXH], ag_path[MAXA + MAXH]; /* path -1: count(*) */
 static int ag_nord, ag_ocol[2], ag_odesc[2];
 static char ag_name[AG_MAXC][24]; /* each row field's name */
 static char ag_key[AG_MAXC][28];  /* ... as an order key (quoted when it must be) */
 static const char *const ag_word[6] = { "count", "sum", "min", "max", "avg", "count" };
+/*
+ * Milestone 58, with ag_exprs (off: every older round draws as it did):
+ * a group by an expression (ag_gx[k] >= 0, named hK), an aggregate of an
+ * expression (ag_ax[k] >= 0, named xK), items over the rows (ag_ix[j],
+ * named yK, of row fields and of aggregates of their own: ag_nhid hidden
+ * ones after the ag_nagg), an order by an expression of row fields
+ * (ag_ox[k] >= 0), and having comparing expressions of them. The model's
+ * columns: the groups, the aggregates (hidden ones too), the items.
+ */
+static int ag_exprs;
+static int ag_gx[MAXG], ag_ax[MAXA + MAXH], ag_nhid, ag_nitem, ag_ix[MAXI], ag_ox[2];
 /* The next query's shape (then back to 0): 0 any; 1 min or max alone, of
  * paths[ag_shape_path]; 2 count(*) alone, once or more (milestone 50's
  * plans answer those from an index's end, or the collection's count); 3
@@ -54,10 +67,120 @@ typedef struct mrow
     uint8_t col[AG_MAXC][48];
     size_t coln[AG_MAXC];
     int miss[AG_MAXC];
-    int grank[MAXG];
+    qv cv[AG_MAXC]; /* each column's value */
+    qv gv[MAXG];    /* the group's values */
+    qv ov[2];       /* order keys that are expressions */
 } mrow;
 
 static mrow ag_rows[MAXROWS];
+
+/* The model's column of item j (after the groups and every aggregate). */
+static int ag_icol(int j)
+{
+    return ag_ngrp + ag_nagg + ag_nhid + j;
+}
+
+/* The row whose columns expressions over the rows read. */
+static const mrow *ag_cur;
+
+static qv ag_colv(int c)
+{
+    return ag_cur->cv[c];
+}
+
+static const char *ag_colname(int c)
+{
+    return ag_key[c];
+}
+
+/* Can a row expression name column c? Groups, aggregates named xK, and
+ * (not in an item: mode 0) items; never a hidden aggregate. */
+static int ag_col_ok(int c, int mode)
+{
+    if (c < ag_ngrp)
+        return 1;
+    if (c < ag_ngrp + ag_nagg)
+        return ag_name[c][0] == 'x';
+    return mode == 0 && c >= ag_icol(0) && c < ag_icol(ag_nitem);
+}
+
+/* A random expression over the rows, built in both: its model node through
+ * *x. mode 1 (an item): its aggregates are hidden ones of its own. */
+static hxq_qn gen_rx(hxq_query *q, int depth, int mode, int *x)
+{
+    mx *e = &mxs[*x = nmx++];
+    int r = (int)(rnd() % 10), p;
+    memset(e, 0, sizeof *e);
+    if (depth == 0 || r < 4) {
+        int c = (int)(rnd() % (uint32_t)AG_MAXC);
+        if (mode == 1 && ag_nhid < MAXH && rnd() % 3 == 0) { /* an aggregate */
+            int k = ag_nagg + ag_nhid++, a = -1;
+            hxq_qn arg = -1;
+            e->kind = X_AGG;
+            e->op = ag_kind[k] = (int)(rnd() % 6);
+            ag_path[k] = -1;
+            ag_ax[k] = -1;
+            if (!(e->op == 0 && rnd() % 2)) {
+                if (rnd() % 2) {
+                    mx *pe = &mxs[a = nmx++];
+                    memset(pe, 0, sizeof *pe);
+                    pe->kind = X_PATH;
+                    pe->path = ag_path[k] = (int)(rnd() % NPATH);
+                    arg = hxq_x_path(q, paths[pe->path]);
+                } else {
+                    arg = gen_x(q, 1, 0, &a);
+                    ag_ax[k] = a;
+                }
+            }
+            mxs[*x].kid[0] = a;
+            mxs[*x].path = ag_ngrp + k;
+            return hxq_x_agg(q, (hxq_agg)mxs[*x].op, arg);
+        }
+        if (rnd() % 3 && ag_col_ok(c, mode)) {
+            e->kind = X_COL;
+            e->path = c;
+            return hxq_x_path(q, ag_key[c]);
+        }
+        e->kind = X_LIT;
+        e->lit = (int)(rnd() % NOPERAND);
+        {
+            hxq_value v = operand_for(q, e->lit, &p);
+            e->param = p ? nbind : 0;
+            return hxq_x_value(q, v);
+        }
+    }
+    if (r < 7) {
+        int a, b;
+        hxq_qn ka, kb;
+        e->kind = X_ARITH;
+        e->op = (int)(rnd() % 5);
+        ka = gen_rx(q, depth - 1, mode, &a);
+        kb = gen_rx(q, depth - 1, mode, &b);
+        mxs[*x].kid[0] = a;
+        mxs[*x].kid[1] = b;
+        return hxq_x_arith(q, (hxq_arith)mxs[*x].op, ka, kb);
+    }
+    if (r < 8) {
+        int a;
+        hxq_qn ka;
+        e->kind = X_NEG;
+        ka = gen_rx(q, depth - 1, mode, &a);
+        mxs[*x].kid[0] = a;
+        return hxq_x_neg(q, ka);
+    }
+    {
+        int a, k;
+        hxq_qn ks[2];
+        e->kind = X_FN;
+        e->op = (int)(rnd() % 9);
+        e->nk = e->op == HXQ_FN_COALESCE ? 2 : 1;
+        for (k = 0; k < mxs[*x].nk; k++) {
+            ks[k] = gen_rx(q, depth - 1, mode, &a);
+            mxs[*x].kid[k] = a;
+        }
+        return hxq_x_fn(q, (hxq_fn)mxs[*x].op, ks, (uint32_t)mxs[*x].nk);
+    }
+}
 
 static hxq_mem *qm_mem(void)
 {
@@ -74,12 +197,27 @@ static hxq_qn gen_having(hxq_query *q, int depth, int *h)
     int r = (int)(rnd() % 10), i, p, c;
     memset(x, 0, sizeof *x);
     memset(hparam[*h], 0, sizeof hparam[*h]);
+    if ((depth == 0 || r < 5) && ag_exprs && rnd() % 2) { /* expressions of row fields */
+        int a, b;
+        hxq_qn ka, kb;
+        x->kind = M_CMPX;
+        x->op = (int)(rnd() % 6);
+        ka = gen_rx(q, 2, 0, &a);
+        kb = gen_rx(q, 2, 0, &b);
+        hn[*h].xl = a;
+        hn[*h].xr = b;
+        return hxq_q_cmpx(q, ka, (hxq_op)hn[*h].op, kb);
+    }
     if (depth == 0 || r < 5) {
         c = (int)(rnd() % (uint32_t)(ag_ngrp + ag_nagg));
+        if (ag_exprs && ag_nitem && rnd() % 3 == 0) /* an item's field */
+            c = ag_icol((int)(rnd() % (uint32_t)ag_nitem));
         x->path = c;
         if (c < ag_ngrp)
             snprintf(hpath[*h], sizeof hpath[*h], "%s",
-                     ag_gsel[c] == 2 && rnd() % 2 ? ag_name[c] : paths[ag_grp[c]]);
+                     ag_gsel[c] == 2 && rnd() % 2 ? ag_name[c]
+                     : ag_gx[c] >= 0              ? ag_key[c]
+                                                  : paths[ag_grp[c]]);
         else
             snprintf(hpath[*h], sizeof hpath[*h], "%s", ag_key[c]);
         r = (int)(rnd() % 8);
@@ -151,6 +289,11 @@ static void render_having(int i, char *out, size_t cap, size_t *at)
     case M_EXISTS:
         HPUT("exists(%s)", hpath[i]);
         return;
+    case M_CMPX:
+        render_x(x->xl, 1, out, cap, at);
+        HPUT(" %s ", op_ql[x->op]);
+        render_x(x->xr, 0, out, cap, at);
+        return;
     case M_IN:
         HPUT("%s in [", hpath[i]);
         for (k = 0; k < x->nv; k++) {
@@ -195,6 +338,15 @@ static int m_having(int i, const mrow *row)
         return 0;
     case M_NOT:
         return !m_having(x->kid[0], row);
+    case M_CMPX: {
+        qv a, b;
+        int any;
+        ag_cur = row;
+        a = m_xeval(x->xl, NULL);
+        b = m_xeval(x->xr, NULL);
+        any = b.cls && qv_holds(x->op, &a, &b);
+        return x->op == HXQ_NE ? !any : any;
+    }
     default:
         break;
     }
@@ -233,6 +385,9 @@ static int m_having(int i, const mrow *row)
 static void gen_agg(hxq_query *q)
 {
     int k, j;
+    hxq_qn axn[MAXA], ixn[MAXI];
+    qm_colv = ag_colv;
+    qm_colname = ag_colname;
     do {
         ag_ngrp = (int)(rnd() % (MAXG + 1));
         ag_nagg = (int)(rnd() % (MAXA + 1));
@@ -241,7 +396,21 @@ static void gen_agg(hxq_query *q)
         ag_ngrp = 0;
         ag_nagg = ag_shape != 2 ? 1 : 1 + (int)(rnd() % MAXA);
     }
+    ag_nhid = ag_nitem = 0;
+    for (k = 0; k < MAXG; k++)
+        ag_gx[k] = -1;
+    for (k = 0; k < MAXA + MAXH; k++)
+        ag_ax[k] = -1;
+    ag_ox[0] = ag_ox[1] = -1;
     for (k = 0; k < ag_ngrp; k++) {
+        if (ag_exprs && rnd() % 3 == 0) { /* by an expression, named hK */
+            hxq_qn e = gen_x(q, 2, 0, &ag_gx[k]);
+            ag_grp[k] = -1;
+            snprintf(ag_name[k], sizeof ag_name[k], "h%d", k);
+            snprintf(ag_key[k], sizeof ag_key[k], "h%d", k);
+            HXREQUIRE_EQ_INT(hxq_query_groupx(q, e, ag_name[k]), HXQ_OK);
+            continue;
+        }
         do
             ag_grp[k] = (int)(rnd() % NPATH);
         while (k == 1 && ag_grp[1] == ag_grp[0]);
@@ -250,6 +419,8 @@ static void gen_agg(hxq_query *q)
         HXREQUIRE_EQ_INT(hxq_query_group(q, paths[ag_grp[k]]), HXQ_OK);
     }
     for (k = 0; k < ag_ngrp; k++) { /* plain items naming group paths */
+        char own[24]; /* the group's own text: its path, or its name */
+        snprintf(own, sizeof own, "%s", ag_name[k]);
         ag_gsel[k] = ag_shape ? 0 : (int)(rnd() % 3);
         if (ag_gsel[k] == 2) {
             snprintf(ag_name[k], sizeof ag_name[k], "g%d", k);
@@ -257,13 +428,13 @@ static void gen_agg(hxq_query *q)
                 snprintf(ag_key[k], sizeof ag_key[k], "g%d", k);
         }
         if (ag_gsel[k])
-            HXREQUIRE_EQ_INT(hxq_query_field(q, paths[ag_grp[k]],
-                                             ag_gsel[k] == 2 ? ag_name[k] : NULL),
+            HXREQUIRE_EQ_INT(hxq_query_field(q, own, ag_gsel[k] == 2 ? ag_name[k] : NULL),
                              HXQ_OK);
     }
     for (k = 0; k < ag_nagg; k++) {
         char *nm = ag_name[ag_ngrp + k];
         int alias, dup;
+        axn[k] = -1;
         do {
             ag_kind[k] = (int)(rnd() % 6);
             ag_path[k] = ag_kind[k] == 0 && rnd() % 2 ? -1 : (int)(rnd() % NPATH);
@@ -277,7 +448,12 @@ static void gen_agg(hxq_query *q)
                 ag_kind[k] = HXQ_AGG_COUNT_DISTINCT;
                 ag_path[k] = ag_shape_path;
             }
-            alias = rnd() % 3 == 0;
+            ag_ax[k] = -1;
+            if (ag_exprs && !ag_shape && ag_path[k] >= 0 && rnd() % 3 == 0) {
+                axn[k] = gen_x(q, 2, 0, &ag_ax[k]); /* of an expression: named xK */
+                ag_path[k] = -1;
+            }
+            alias = ag_ax[k] >= 0 || rnd() % 3 == 0;
             if (alias)
                 snprintf(nm, 24, "x%d", k);
             else if (ag_path[k] < 0)
@@ -291,15 +467,41 @@ static void gen_agg(hxq_query *q)
                 dup |= strcmp(ag_name[j], nm) == 0;
         } while (dup);
         snprintf(ag_key[ag_ngrp + k], sizeof ag_key[0], alias ? "%s" : "\"%s\"", nm);
-        HXREQUIRE_EQ_INT(hxq_query_agg(q, (hxq_agg)ag_kind[k],
-                                       ag_path[k] < 0 ? NULL : paths[ag_path[k]],
-                                       alias ? nm : NULL),
-                         HXQ_OK);
+        if (ag_ax[k] >= 0)
+            HXREQUIRE_EQ_INT(hxq_query_selectx(q, hxq_x_agg(q, (hxq_agg)ag_kind[k], axn[k]), nm),
+                             HXQ_OK);
+        else
+            HXREQUIRE_EQ_INT(hxq_query_agg(q, (hxq_agg)ag_kind[k],
+                                           ag_path[k] < 0 ? NULL : paths[ag_path[k]],
+                                           alias ? nm : NULL),
+                             HXQ_OK);
+    }
+    if (ag_exprs && !ag_shape) { /* items over the rows, named yK */
+        ag_nitem = (int)(rnd() % (MAXI + 1));
+        for (j = 0; j < ag_nitem; j++)
+            do /* (a row field alone is a plain item, which names a group) */
+                ixn[j] = gen_rx(q, 2, 1, &ag_ix[j]);
+            while (mxs[ag_ix[j]].kind == X_COL);
+        for (j = 0; j < ag_nitem; j++) { /* (their columns follow every aggregate) */
+            snprintf(ag_name[ag_icol(j)], sizeof ag_name[0], "y%d", j);
+            snprintf(ag_key[ag_icol(j)], sizeof ag_key[0], "y%d", j);
+            HXREQUIRE_EQ_INT(hxq_query_selectx(q, ixn[j], ag_name[ag_icol(j)]), HXQ_OK);
+        }
+        for (k = 0; k < ag_nhid; k++)
+            ag_name[ag_ngrp + ag_nagg + k][0] = 0;
     }
     ag_nord = (int)(rnd() % 3);
     for (k = 0; k < ag_nord; k++) {
         ag_ocol[k] = (int)(rnd() % (uint32_t)(ag_ngrp + ag_nagg));
         ag_odesc[k] = (int)(rnd() % 2);
+        ag_ox[k] = -1;
+        if (ag_exprs && !ag_shape && rnd() % 3 == 0) { /* by an expression of row fields */
+            hxq_qn e = gen_rx(q, 2, 0, &ag_ox[k]);
+            HXREQUIRE_EQ_INT(hxq_query_orderx(q, e, ag_odesc[k]), HXQ_OK);
+            continue;
+        }
+        if (ag_exprs && ag_nitem && rnd() % 3 == 0)
+            ag_ocol[k] = ag_icol((int)(rnd() % (uint32_t)ag_nitem));
         HXREQUIRE_EQ_INT(hxq_query_order(q, ag_key[ag_ocol[k]], ag_odesc[k]), HXQ_OK);
     }
     ag_hroot = -1;
@@ -326,21 +528,35 @@ static void render_agg(char *out, size_t cap, size_t *at)
         }
         switch ((part + first) % 3) {
         case 0:
-            for (k = 0; k < ag_ngrp; k++)
-                APUT("%s%s", k ? ", " : rnd() % 2 ? " group by " : "\nGROUP  BY ",
-                     paths[ag_grp[k]]);
+            for (k = 0; k < ag_ngrp; k++) {
+                APUT("%s", k ? ", " : rnd() % 2 ? " group by " : "\nGROUP  BY ");
+                if (ag_gx[k] >= 0) {
+                    render_x(ag_gx[k], 1, out, cap, at);
+                    APUT(" as h%d", k);
+                } else {
+                    APUT("%s", paths[ag_grp[k]]);
+                }
+            }
             break;
         case 1:
-            for (k = 0; k < ag_ngrp; k++) /* plain items: group paths */
+            for (k = 0; k < ag_ngrp; k++) /* plain items: group paths (or names) */
                 if (ag_gsel[k]) {
-                    APUT("%s%s", items++ ? ", " : " select ", paths[ag_grp[k]]);
+                    if (ag_gx[k] >= 0)
+                        APUT("%sh%d", items++ ? ", " : " select ", k);
+                    else
+                        APUT("%s%s", items++ ? ", " : " select ", paths[ag_grp[k]]);
                     if (ag_gsel[k] == 2)
                         APUT(" as %s", ag_name[k]);
                 }
             for (k = 0; k < ag_nagg; k++) {
                 const char *nm = ag_name[ag_ngrp + k];
                 APUT("%s", items++ ? ", " : rnd() % 2 ? " select " : " Select\t");
-                if (ag_path[k] < 0)
+                if (ag_ax[k] >= 0) {
+                    APUT("%s(%s", ag_word[ag_kind[k]],
+                         ag_kind[k] == HXQ_AGG_COUNT_DISTINCT ? "distinct " : "");
+                    render_x(ag_ax[k], 1, out, cap, at);
+                    APUT(")");
+                } else if (ag_path[k] < 0)
                     APUT("%s(*)", rnd() % 2 ? "count" : "COUNT");
                 else
                     APUT(ag_kind[k] == HXQ_AGG_COUNT_DISTINCT
@@ -350,11 +566,21 @@ static void render_agg(char *out, size_t cap, size_t *at)
                 if (nm[0] == 'x')
                     APUT(" as %s", nm);
             }
+            for (k = 0; k < ag_nitem; k++) {
+                APUT("%s", items++ ? ", " : " select ");
+                render_x(ag_ix[k], 1, out, cap, at);
+                APUT(" as y%d", k);
+            }
             break;
         default:
-            for (k = 0; k < ag_nord; k++)
-                APUT("%s%s%s", k ? ", " : " order by ", ag_key[ag_ocol[k]],
-                     ag_odesc[k] ? " desc" : "");
+            for (k = 0; k < ag_nord; k++) {
+                APUT("%s", k ? ", " : " order by ");
+                if (ag_ox[k] >= 0)
+                    render_x(ag_ox[k], 1, out, cap, at);
+                else
+                    APUT("%s", ag_key[ag_ocol[k]]);
+                APUT("%s", ag_odesc[k] ? " desc" : "");
+            }
             break;
         }
     }
@@ -383,17 +609,6 @@ static void canon_pool(int k, uint8_t *out, size_t *n)
     hxq__buf_free(&b);
 }
 
-static void put_dbl(uint8_t *out, size_t *n, double d)
-{
-    uint64_t u;
-    int i;
-    memcpy(&u, &d, 8);
-    out[0] = 0xFB;
-    for (i = 0; i < 8; i++)
-        out[1 + i] = (uint8_t)(u >> (8 * (7 - i)));
-    *n = 9;
-}
-
 static void put_uint_head(uint8_t *out, size_t *n, int major, uint64_t v)
 {
     hxq_buf b;
@@ -402,6 +617,26 @@ static void put_uint_head(uint8_t *out, size_t *n, int major, uint64_t v)
     memcpy(out, b.p, b.n);
     *n = b.n;
     hxq__buf_free(&b);
+}
+
+/* A value's canonical bytes (as rows show it). */
+static void qv_bytes(const qv *v, uint8_t *out, size_t *n)
+{
+    if (v->pool >= 0) {
+        canon_pool(v->pool, out, n);
+    } else if (v->cls == 3) { /* (the model's numbers are written as rows write them) */
+        if (v->num.t == 'f')
+            *n = hxq__cbor_float_bytes(v->num.f, out);
+        else if (v->num.t == 'u' || v->num.i >= 0)
+            put_uint_head(out, n, 0, v->num.t == 'u' ? v->num.u : (uint64_t)v->num.i);
+        else
+            put_uint_head(out, n, 1, (uint64_t)(-(v->num.i + 1)));
+    } else { /* computed text */
+        size_t h;
+        put_uint_head(out, &h, 3, v->tn);
+        memcpy(out + h, v->text, v->tn);
+        *n = h + v->tn;
+    }
 }
 
 static int col_cmp(const mrow *a, const mrow *b, int c)
@@ -416,82 +651,122 @@ static int row_order(const void *pa, const void *pb)
     const mrow *a = (const mrow *)pa, *b = (const mrow *)pb;
     int k, c;
     for (k = 0; k < ag_nord; k++) {
-        c = col_cmp(a, b, ag_ocol[k]);
+        c = ag_ox[k] >= 0 ? qv_order(&a->ov[k], &b->ov[k]) : col_cmp(a, b, ag_ocol[k]);
         if (ag_odesc[k])
             c = -c;
         if (c)
             return c;
     }
     for (k = 0; k < ag_ngrp; k++)
-        if (a->grank[k] != b->grank[k])
-            return a->grank[k] < b->grank[k] ? -1 : 1;
+        if ((c = qv_order(&a->gv[k], &b->gv[k])) != 0)
+            return c;
     return 0;
+}
+
+/* A count as a value. */
+static qv qv_count(uint64_t v)
+{
+    exr n;
+    memset(&n, 0, sizeof n);
+    n.t = 'i';
+    n.i = (int64_t)v;
+    return qv_num(n);
 }
 
 /* The model's rows for filter m (all for m < 0) over ms: ag_rows[0..n). */
 static int m_agg(const mdoc *ms, int m)
 {
-    static hxq_xsum xs[MAXROWS][MAXA];
-    static uint64_t cnt[MAXROWS][MAXA];
-    static int best[MAXROWS][MAXA];
-    static unsigned char seen[MAXROWS][MAXA][256]; /* count(distinct): ranks met */
-    int ng = 0, i, k, g, j;
+    enum { NA = MAXA + MAXH };
+    static hxq_xsum xs[MAXROWS][NA];
+    static uint64_t cnt[MAXROWS][NA];
+    static qv best[MAXROWS][NA];
+    static struct /* count(distinct): the canonical values met */
+    {
+        int g, k;
+        uint8_t b[48];
+        size_t n;
+    } dv[NDOC * NA];
+    int nd = 0, ng = 0, na = ag_nagg + ag_nhid, nc = ag_icol(ag_nitem), i, k, g, j;
+    qm_colv = ag_colv;
     if (ag_ngrp == 0) {
         ng = 1;
         memset(&ag_rows[0], 0, sizeof ag_rows[0]);
     }
     for (g = 0; g < MAXROWS; g++)
-        for (k = 0; k < MAXA; k++) {
+        for (k = 0; k < NA; k++) {
             hxq__xsum_init(&xs[g][k]);
             cnt[g][k] = 0;
-            best[g][k] = -1;
-            memset(seen[g][k], 0, sizeof seen[g][k]);
+            best[g][k] = qv_missing();
         }
     for (i = 0; i < NDOC; i++) {
         const mdoc *d = &ms[i];
-        int r[MAXG];
+        qv r[MAXG];
         if (!qm_live(d) || (m >= 0 && !m_eval(m, d)))
             continue;
         for (k = 0; k < ag_ngrp; k++)
-            r[k] = d->f[ag_grp[k]] < 0 ? -1 : pool[d->f[ag_grp[k]]].rank;
+            r[k] = ag_gx[k] >= 0              ? m_xeval(ag_gx[k], d)
+                   : d->f[ag_grp[k]] >= 0     ? qv_pool(d->f[ag_grp[k]])
+                                              : qv_missing();
         for (g = 0; g < ng; g++) {
-            for (k = 0; k < ag_ngrp && ag_rows[g].grank[k] == r[k]; k++)
+            for (k = 0; k < ag_ngrp && qv_order(&ag_rows[g].gv[k], &r[k]) == 0; k++)
                 ;
             if (k == ag_ngrp)
                 break;
         }
         if (g == ng) {
             memset(&ag_rows[g], 0, sizeof ag_rows[g]);
-            for (k = 0; k < ag_ngrp; k++) {
-                ag_rows[g].grank[k] = r[k];
-                ag_rows[g].miss[k] = r[k] < 0;
-                if (r[k] >= 0)
-                    canon_pool(d->f[ag_grp[k]], ag_rows[g].col[k], &ag_rows[g].coln[k]);
-            }
+            for (k = 0; k < ag_ngrp; k++)
+                ag_rows[g].gv[k] = r[k];
             ng++;
         }
-        for (k = 0; k < ag_nagg; k++) {
-            int f = ag_path[k] < 0 ? -2 : d->f[ag_path[k]];
-            if (f == -1)
-                continue;
-            if (ag_kind[k] == 0)
+        for (k = 0; k < na; k++) {
+            qv v;
+            if (ag_ax[k] < 0 && ag_path[k] < 0) { /* count(*) */
                 cnt[g][k]++;
-            else if (ag_kind[k] == HXQ_AGG_COUNT_DISTINCT) {
-                HXREQUIRE(pool[f].rank >= 0 && pool[f].rank < 256);
-                if (!seen[g][k][pool[f].rank]++)
-                    cnt[g][k]++;
+                continue;
             }
-            else if (ag_kind[k] == 1 || ag_kind[k] == 4) {
-                wbuf w;
+            v = ag_ax[k] >= 0               ? m_xeval(ag_ax[k], d)
+                : d->f[ag_path[k]] >= 0     ? qv_pool(d->f[ag_path[k]])
+                                            : qv_missing();
+            if (!v.cls)
+                continue;
+            if (ag_kind[k] == HXQ_AGG_COUNT) {
+                cnt[g][k]++;
+            } else if (ag_kind[k] == HXQ_AGG_COUNT_DISTINCT) {
+                uint8_t b[48];
+                size_t n;
+                qv_bytes(&v, b, &n);
+                for (j = 0; j < nd; j++)
+                    if (dv[j].g == g && dv[j].k == k && dv[j].n == n && memcmp(dv[j].b, b, n) == 0)
+                        break;
+                if (j == nd) {
+                    dv[nd].g = g;
+                    dv[nd].k = k;
+                    memcpy(dv[nd].b, b, n);
+                    dv[nd++].n = n;
+                    cnt[g][k]++;
+                }
+            } else if (ag_kind[k] == HXQ_AGG_SUM || ag_kind[k] == HXQ_AGG_AVG) {
+                uint8_t b[48];
+                size_t n;
                 hxq_status s;
-                w.n = 0;
-                w_value(&w, f);
-                s = hxq__xsum_add(qm_mem(), &xs[g][k], w.b, w.n);
-                HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
-            } else if (best[g][k] < 0 ||
-                       (ag_kind[k] == 2 ? pool[f].rank < pool[best[g][k]].rank
-                                        : pool[f].rank > pool[best[g][k]].rank)) {
-                best[g][k] = f;
+                if (v.cls != 3)
+                    continue;
+                if (v.pool >= 0) { /* a document's own value: a double stays one */
+                    wbuf w;
+                    w.n = 0;
+                    w_value(&w, v.pool);
+                    memcpy(b, w.b, w.n);
+                    n = w.n;
+                } else {
+                    qv_bytes(&v, b, &n);
+                }
+                s = hxq__xsum_add(qm_mem(), &xs[g][k], b, n);
+                HXREQUIRE(s == HXQ_OK);
+            } else if (!best[g][k].cls ||
+                       (ag_kind[k] == HXQ_AGG_MIN ? qv_order(&v, &best[g][k]) < 0
+                                                  : qv_order(&v, &best[g][k]) > 0)) {
+                best[g][k] = v;
             }
         }
     }
@@ -499,54 +774,62 @@ static int m_agg(const mdoc *ms, int m)
         mrow *row = &ag_rows[g];
         hxq_buf t, out;
         int present = 0;
-        for (k = 0; k < ag_nagg; k++) {
-            int c = ag_ngrp + k;
-            uint8_t *o = row->col[c];
-            size_t *on = &row->coln[c];
-            row->miss[c] = 0;
+        for (k = 0; k < ag_ngrp; k++)
+            row->cv[k] = row->gv[k];
+        for (k = 0; k < na; k++) {
+            qv *v = &row->cv[ag_ngrp + k];
             if (ag_kind[k] == 0 || ag_kind[k] == HXQ_AGG_COUNT_DISTINCT) {
-                put_uint_head(o, on, 0, cnt[g][k]);
-            } else if (ag_kind[k] == 1) {
+                *v = qv_count(cnt[g][k]);
+            } else if (ag_kind[k] == HXQ_AGG_SUM) {
                 int64_t si;
                 uint64_t ui;
-                double d;
-                int kind = hxq__xsum_result(&xs[g][k], &si, &ui, &d);
-                if (kind == 0)
-                    put_uint_head(o, on, si < 0 ? 1 : 0,
-                                  si < 0 ? (uint64_t)(-(si + 1)) : (uint64_t)si);
-                else if (kind == 1)
-                    put_uint_head(o, on, 0, ui);
-                else
-                    put_dbl(o, on, d);
-            } else if (ag_kind[k] == 4) {
-                if (xs[g][k].n)
-                    put_dbl(o, on, hxq__xsum_mean(&xs[g][k]));
-                else
-                    o[0] = 0xF6, *on = 1;
-            } else if (best[g][k] >= 0) {
-                canon_pool(best[g][k], o, on);
+                exr n;
+                int kind;
+                memset(&n, 0, sizeof n);
+                kind = hxq__xsum_result(&xs[g][k], &si, &ui, &n.f);
+                if (kind == 0) {
+                    n.t = 'i';
+                    n.i = si;
+                } else if (kind == 1) {
+                    n.t = 'u';
+                    n.u = ui;
+                } else {
+                    n.t = 'f'; /* a double, even when integral */
+                }
+                *v = qv_num(n);
+            } else if (ag_kind[k] == HXQ_AGG_AVG) {
+                exr n;
+                memset(&n, 0, sizeof n);
+                n.t = 'f';
+                if (xs[g][k].n) {
+                    n.f = hxq__xsum_mean(&xs[g][k]);
+                    *v = qv_num(n);
+                } else {
+                    *v = qv_pool(0);
+                }
             } else {
-                o[0] = 0xF6, *on = 1;
+                *v = best[g][k].cls ? best[g][k] : qv_pool(0);
             }
             hxq__xsum_free(qm_mem(), &xs[g][k]);
         }
-        /* the row: a canonical map; doubles made short in the columns too,
-         * so the order compares what the row has */
-        for (j = 0; j < ag_ngrp + ag_nagg; j++) {
-            if (row->miss[j])
-                continue;
-            hxq__buf_init(&out, qm_mem());
-            HXREQUIRE_EQ_INT(hxq__cbor_canon(qm_mem(), row->col[j], row->coln[j], 8, &out, NULL),
-                             HXQ_OK);
-            memcpy(row->col[j], out.p, out.n);
-            row->coln[j] = out.n;
-            hxq__buf_free(&out);
-            present++;
+        ag_cur = row; /* the items, of the groups and aggregates */
+        for (j = 0; j < ag_nitem; j++)
+            row->cv[ag_icol(j)] = m_xeval(ag_ix[j], NULL);
+        for (k = 0; k < ag_nord; k++)
+            if (ag_ox[k] >= 0)
+                row->ov[k] = m_xeval(ag_ox[k], NULL);
+        for (j = 0; j < nc; j++) {
+            row->miss[j] = !row->cv[j].cls;
+            if (!row->miss[j])
+                qv_bytes(&row->cv[j], row->col[j], &row->coln[j]);
         }
+        /* the row: a canonical map of the fields shown */
+        for (j = 0; j < nc; j++)
+            present += !row->miss[j] && ag_name[j][0];
         hxq__buf_init(&t, qm_mem());
         hxq__cbor_put_head(&t, 5, (uint64_t)present);
-        for (j = 0; j < ag_ngrp + ag_nagg; j++) {
-            if (row->miss[j])
+        for (j = 0; j < nc; j++) {
+            if (row->miss[j] || !ag_name[j][0])
                 continue;
             hxq__cbor_put_head(&t, 3, strlen(ag_name[j]));
             hxq__buf_put(&t, ag_name[j], strlen(ag_name[j]));

@@ -6,7 +6,7 @@ source files of [hxds](../hxds) (its avlhash and AVL tree, compiled in), no glob
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** twenty-three phases are done.
+**Status:** twenty-four phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -83,6 +83,11 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     (`tags[*] = "x"`, `items[*].price > 100`), and multikey indexes
     (format 10.0) with an entry for each element, alone or among other
     paths ([examples/doc_tags.c](examples/doc_tags.c)).
+21. **Expressions**: arithmetic and functions (`abs`, `floor`, `round`,
+    `length`, `lower`, `coalesce`, ...) in filters, orders and rows:
+    `end > start`, `price * qty >= 100`, `sum(price * qty)`, `group by
+    floor(t / 3600) as hour`, `max(temp) - min(temp) as spread`; exact,
+    rounded once ([examples/doc_hourly.c](examples/doc_hourly.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -231,6 +236,18 @@ one.
   path reads from the index's end, `count(distinct p)` alone reads it a
   run of equal values at a time, and `count(*)` of everything, without a
   clock, is the collection's count.
+* **Compute in queries.** `end > start`, `price * qty >= 100 order by
+  price * qty desc`, `lower(name) = "ann"`: either side of a comparison
+  and an order key may be an expression (`+ - * / %` and `abs`, `floor`,
+  `ceil`, `round`, `trunc`, `length`, `lower`, `upper`, `coalesce`;
+  `hxq_x_*` and `hxq_q_cmpx` in C). Arithmetic is exact, then rounded
+  once: an integer when the result is one that fits, else the nearest
+  double, so `1` and `1.0` give the same results. A missing or non-number
+  operand, and `x / 0`, give no value, and a comparison with none is
+  false. `t > 3600 * 24` still uses an index on `t`. In rows:
+  `sum(price * qty) as revenue`, `group by floor(t / 3600) as hour`,
+  `max(temp) - min(temp) as spread`, `having spread > 2`, and computed
+  fields in a projection (`select price * qty as total`).
 * **Or for a few fields.** `age >= 30 select name, address.city as city`
   gives each matching document (with its id) as just those fields, in
   the query's order and on its index (`hxq_query_field` in C).
@@ -383,6 +400,7 @@ hxql my.db index-create people age
 hxql my.db find people 'age >= 30 order by age desc limit 10'
 hxql my.db find people 'group by city select count(*), avg(age)'   # rows
 hxql my.db find people 'age > 30 select name, city'                 # fields
+hxql my.db find orders 'price * qty > 100 select price * qty as total'  # computed
 hxql my.db collections               # names, counts, indexes
 hxql --ttl 60 my.db doc-insert readings '{"t": 21.5}'   # gone in a minute (8.0)
 hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0),

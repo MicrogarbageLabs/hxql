@@ -1364,6 +1364,7 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
 
 #define MAXITEMS 3
 static int np_items, item_path[MAXITEMS], item_alias[MAXITEMS];
+static int item_x[MAXITEMS]; /* >= 0: an item computed by that expression, named cK */
 
 /* The row the model gives model[k] for the items: a canonical map. */
 static void expect_row(int k, uint8_t *out, size_t *n)
@@ -1372,11 +1373,25 @@ static void expect_row(int k, uint8_t *out, size_t *n)
     int i, present = 0;
     hxq__buf_init(&t, qm_mem());
     for (i = 0; i < np_items; i++)
-        present += model[k].f[item_path[i]] >= 0;
+        present += item_x[i] >= 0 ? m_xeval(item_x[i], &model[k]).cls != 0
+                                  : model[k].f[item_path[i]] >= 0;
     hxq__cbor_put_head(&t, 5, (uint64_t)present);
     for (i = 0; i < np_items; i++) {
         char nm[16];
         wbuf w;
+        if (item_x[i] >= 0) { /* computed: in the canonical form */
+            qv v = m_xeval(item_x[i], &model[k]);
+            uint8_t vb[48];
+            size_t vn;
+            if (!v.cls)
+                continue;
+            snprintf(nm, sizeof nm, "c%d", i);
+            hxq__cbor_put_head(&t, 3, strlen(nm));
+            hxq__buf_put(&t, nm, strlen(nm));
+            qv_bytes(&v, vb, &vn);
+            hxq__buf_put(&t, vb, vn);
+            continue;
+        }
         if (model[k].f[item_path[i]] < 0)
             continue;
         if (item_alias[i])
@@ -1464,11 +1479,14 @@ static void ids_only(const char *in, char *out)
 HXTEST(random_projections_against_a_model, .timeout_ms = 300000)
 {
     static char text[16384], plain_text[16384], a[64000], b[64000], c[64000], ids[64000];
-    int round, t, i, queries = 0, rowsn = 0, on_index = 0;
-    for (round = 0; round < 4; round++) {
+    int round, t, i, queries = 0, rowsn = 0, on_index = 0, computed = 0;
+    for (round = 0; round < 6; round++) {
+        /* 4 and 5: computed items, expressions in filters and orders
+         * (milestone 58; 5 expires) */
         hxq_db *db1, *db2;
         hxq_docs *d[2];
-        expiring = round >= 2;
+        expiring = round == 2 || round == 3 || round == 5;
+        qm_exprs = round >= 4;
         qm_now = 200;
         db1 = open_ram_flags(round == 1 ? HXQ_OPEN_ORDERED : 0);
         db2 = open_ram_flags(round == 1 ? HXQ_OPEN_ORDERED : 0);
@@ -1484,7 +1502,7 @@ HXTEST(random_projections_against_a_model, .timeout_ms = 300000)
             size_t at = 0, sel_at, pat = 0;
             int m = -1, has_limit = 0, sel_pos = (int)(rnd() % 3);
             uint64_t limit = 0, offset = 0;
-            char sel[128];
+            char sel[4096];
             size_t sn = 0;
             if (t % 30 == 29)
                 clock_moves();
@@ -1527,7 +1545,23 @@ HXTEST(random_projections_against_a_model, .timeout_ms = 300000)
                         dup |= item_path[j] == item_path[i];
                 } while (dup);
                 item_alias[i] = rnd() % 3 == 0;
-                if (item_alias[i]) {
+                item_x[i] = -1;
+                if (qm_exprs && rnd() % 2) { /* computed */
+                    hxq_qn e;
+                    char nm[8];
+                    int binds_were = nbind;
+                    nbind = 63; /* (no parameters: the query without items has none) */
+                    do /* (a path alone is a plain item) */
+                        e = gen_x(q1, 2, 0, &item_x[i]);
+                    while (mxs[item_x[i]].kind == X_PATH);
+                    nbind = binds_were;
+                    snprintf(nm, sizeof nm, "c%d", i);
+                    HXREQUIRE_EQ_INT(hxq_query_selectx(q1, e, nm), HXQ_OK);
+                    sn += (size_t)snprintf(sel + sn, sizeof sel - sn, "%s", i ? ", " : " select ");
+                    render_x(item_x[i], 1, sel, sizeof sel, &sn);
+                    sn += (size_t)snprintf(sel + sn, sizeof sel - sn, " as %s", nm);
+                    computed++;
+                } else if (item_alias[i]) {
                     char nm[8];
                     snprintf(nm, sizeof nm, "p%d", i);
                     HXREQUIRE_EQ_INT(hxq_query_field(q1, paths[item_path[i]], nm), HXQ_OK);
@@ -1546,11 +1580,22 @@ HXTEST(random_projections_against_a_model, .timeout_ms = 300000)
             for (i = 0; i < nord; i++) {
                 ord_path[i] = (int)(rnd() % NPATH);
                 ord_desc[i] = (int)(rnd() % 2);
-                HXREQUIRE_EQ_INT(hxq_query_order(q1, paths[ord_path[i]], ord_desc[i]), HXQ_OK);
-                at += (size_t)snprintf(text + at, sizeof text - at, "%s%s%s",
-                                       i ? ", " : " order by ", paths[ord_path[i]],
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s", i ? ", " : " order by ");
+                if (qm_exprs && rnd() % 3 == 0) { /* by an expression */
+                    int x;
+                    hxq_qn e = gen_x(q1, 2, 0, &x);
+                    HXREQUIRE_EQ_INT(hxq_query_orderx(q1, e, ord_desc[i]), HXQ_OK);
+                    render_x(x, 1, text, sizeof text, &at);
+                } else {
+                    HXREQUIRE_EQ_INT(hxq_query_order(q1, paths[ord_path[i]], ord_desc[i]),
+                                     HXQ_OK);
+                    at += (size_t)snprintf(text + at, sizeof text - at, "%s", paths[ord_path[i]]);
+                }
+                at += (size_t)snprintf(text + at, sizeof text - at, "%s",
                                        ord_desc[i] ? " desc" : "");
             }
+            for (i = 1; i <= nbind; i++) /* (the items' and orders' parameters too) */
+                HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
             if (sel_pos == 1)
                 at += (size_t)snprintf(text + at, sizeof text - at, "%s", sel);
             if (rnd() % 2) {
@@ -1642,8 +1687,10 @@ HXTEST(random_projections_against_a_model, .timeout_ms = 300000)
         hxq_close(db2);
     }
     expiring = 0;
-    hxtests_note("%d projections, %d rows, %d on an index", queries, rowsn, on_index);
-    HXCHECK(queries == 1200 && rowsn > 5000 && on_index > 200);
+    qm_exprs = 0;
+    hxtests_note("%d projections, %d rows, %d on an index, %d computed items", queries, rowsn,
+                 on_index, computed);
+    HXCHECK(queries == 1800 && rowsn > 5000 && on_index > 200 && computed > 400);
 }
 
 /* ---- aggregates (milestone 49) --------------------------------------------------------------- */
@@ -1732,16 +1779,21 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
     static char text[16384];
     int round, t, i, queries = 0, rows = 0, multi = 0, on_index = 0;
     int plans[8] = { 0 }, havings = 0, named = 0, distinct = 0, wide[8] = { 0 };
-    for (round = 0; round < 9; round++) {
+    int xgroups = 0, xaggs = 0, items = 0, hidden = 0, xorders = 0, xhavings = 0;
+    for (round = 0; round < 12; round++) {
         /* 6 to 8: compound indexes, and = before the path of min, max or
-         * count(distinct p) */
+         * count(distinct p); 9 to 11: expressions in rows (milestone 58)
+         * and in filters (10 expires, on the ordered index; 11 on compound
+         * indexes) */
         hxq_db *db1, *db2;
         hxq_docs *d[2];
-        int compound = round >= 6 ? round - 6 : -1;
-        expiring = round == 4 || round == 5 || round == 8;
+        int compound = round >= 6 && round < 9 ? round - 6 : round == 11 ? 0 : -1;
+        int ordered = round == 3 || round == 10;
+        expiring = round == 4 || round == 5 || round == 8 || round == 10;
+        ag_exprs = qm_exprs = round >= 9;
         qm_now = 200;
-        db1 = open_ram_flags(round == 3 ? HXQ_OPEN_ORDERED : 0);
-        db2 = open_ram_flags((round == 3 ? HXQ_OPEN_ORDERED : 0) |
+        db1 = open_ram_flags(ordered ? HXQ_OPEN_ORDERED : 0);
+        db2 = open_ram_flags((ordered ? HXQ_OPEN_ORDERED : 0) |
                              (compound >= 0 ? HXQ_OPEN_COMPOUND_INDEXES : 0));
         d[0] = docs_of(db1);
         d[1] = docs_of(db2);
@@ -1847,7 +1899,22 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
                 HXREQUIRE(mode >= 3 && mode <= 7);
                 plans[mode]++;
                 wide[mode] += ixp && strchr(ixp, ',') != NULL;
+                /* the aggregate plans: for plain paths only */
+                if (ag_ngrp && ag_gx[0] >= 0)
+                    HXCHECK(mode != 5);
+                if (ag_nagg && ag_ax[0] >= 0)
+                    HXCHECK(mode != 4 && mode != 6 && mode != 7);
             }
+            for (i = 0; i < ag_ngrp; i++)
+                xgroups += ag_gx[i] >= 0;
+            for (i = 0; i < ag_nagg; i++)
+                xaggs += ag_ax[i] >= 0;
+            items += ag_nitem;
+            hidden += ag_nhid;
+            for (i = 0; i < ag_nord; i++)
+                xorders += ag_ox[i] >= 0;
+            for (i = 0; i < nhn; i++)
+                xhavings += hn[i].kind == M_CMPX;
             hxq_cursor_close(cur);
             queries++;
             rows += n;
@@ -1866,8 +1933,14 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
         hxq_close(db2);
     }
     expiring = 0;
+    ag_exprs = qm_exprs = 0;
     hxtests_note("%d aggregate queries, %d rows, %d with several groups, %d on an index",
                  queries, rows, multi, on_index);
+    hxtests_note("expressions: %d groups, %d aggregates, %d items over the rows (with %d "
+                 "aggregates of their own), %d order keys, %d having comparisons",
+                 xgroups, xaggs, items, hidden, xorders, xhavings);
+    HXCHECK(xgroups > 150 && xaggs > 150 && items > 300 && hidden > 150 && xorders > 100 &&
+            xhavings > 50);
     hxtests_note("plans: %d read everything, %d an index's end, %d rows in an index's order, "
                  "%d the collection's count, %d distinct values a run at a time", plans[3],
                  plans[4], plans[5], plans[6], plans[7]);
@@ -1875,7 +1948,7 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
                  "order, %d distinct values a run at a time", wide[3], wide[4], wide[5], wide[7]);
     hxtests_note("%d count(distinct p)", distinct);
     hxtests_note("%d with having, %d group paths named by an item", havings, named);
-    HXCHECK(queries == 2700 && multi > 450 && on_index > 100 && havings > 300 && named > 300);
+    HXCHECK(queries == 3600 && multi > 450 && on_index > 100 && havings > 300 && named > 300);
     HXCHECK(plans[4] > 50 && plans[5] > 200 && plans[6] > 30 && plans[7] > 50);
     HXCHECK(wide[4] > 30 && wide[5] > 30 && wide[7] > 30);
     HXCHECK(distinct > 400);
@@ -1885,6 +1958,7 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
 
 static char exp_sorted[512], exp_plain[512], exp_scan[512], exp_rows[2048], exp_rows2[2048];
 static char exp_plans[3][1024], exp_m51[2][2048], exp_star[512], exp_expr[2][512];
+static char exp_rowx[2][2048];
 
 /* An aggregate cursor's rows, as JSON (hxq_doc_json), one after another;
  * a next or a conversion that ran out of memory is retried as drain does. */
@@ -2214,6 +2288,36 @@ static int qscript(long fail, int once, int record)
             HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
         }
     }
+    { /* expressions in rows (milestone 58): a group by one, aggregates of
+       * one, an item over the rows with aggregates of its own, having and
+       * the order on expressions; a projection's computed items */
+        static const char *const texts[2] = {
+            "group by a % 3 as k select count(*) as n, sum(n.x * 2) as s, "
+            "max(pad) - min(a) as w, coalesce(lower(max(b)), \"-\") as top "
+            "having n > 1 and s + n >= 4 order by s * -1, k",
+            "a >= 3 select upper(b) as u, n.x + a as v, length(pad) as l order by v desc, l "
+            "limit 7"
+        };
+        static char rows[2048];
+        int k;
+        for (k = 0; k < 2; k++) {
+            hxq_query *q3 = NULL;
+            STEP(hxq_query_parse(d, texts[k], strlen(texts[k]), &q3, NULL, NULL));
+            if (s != HXQ_OK)
+                continue;
+            STEP(hxq_query_open(d, "c", q3, &cur));
+            if (s == HXQ_OK) {
+                if (drain_rows(d, cur, rows, sizeof rows, once, &nomems)) {
+                    if (record)
+                        snprintf(exp_rowx[k], sizeof exp_rowx[k], "%s", rows);
+                    else if (once || c.failures == 0)
+                        HXCHECK_EQ_STR(rows, exp_rowx[k]);
+                }
+                hxq_cursor_close(cur);
+            }
+            HXCHECK_EQ_INT(hxq_query_free(q3), HXQ_OK);
+        }
+    }
 #undef STEP
     (void)spoiled;
     c.paused = 1;
@@ -2239,6 +2343,9 @@ HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
     hxtests_note("rows: %s", exp_rows2);
     hxtests_note("on the index: %s; %s; %s", exp_plans[0], exp_plans[1], exp_plans[2]);
     hxtests_note("expressions: %s; %s", exp_expr[0], exp_expr[1]);
+    hxtests_note("in rows: %s", exp_rowx[0]);
+    hxtests_note("computed items: %s", exp_rowx[1]);
+    HXCHECK(strlen(exp_rowx[0]) > 0 && strlen(exp_rowx[1]) > 0);
     HXCHECK(strlen(exp_expr[0]) > 0 && strlen(exp_expr[1]) > 0);
     HXCHECK(strlen(exp_rows) > 100 && strlen(exp_rows2) > 50);
     HXCHECK_EQ_STR(exp_plans[1], "{\"max(a)\":4};");

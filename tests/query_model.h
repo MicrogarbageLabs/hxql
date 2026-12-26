@@ -367,8 +367,11 @@ static hxq_value operand_for(hxq_query *q, int k, int *use_param)
 
 /* An expression: a path (paths[path]), an operand (pool lit, or parameter
  * param), arithmetic (op hxq_arith, kids 0 and 1), a negation (kid 0), a
- * function (op hxq_fn, nk kids). */
-enum { X_PATH, X_LIT, X_ARITH, X_NEG, X_FN };
+ * function (op hxq_fn, nk kids); over a row (milestone 58, tests/
+ * agg_model.h), a row field (column path) or an aggregate (op hxq_agg,
+ * of kid 0, -1: count(*); its column path), whose values and names
+ * qm_colv and qm_colname give. */
+enum { X_PATH, X_LIT, X_ARITH, X_NEG, X_FN, X_COL, X_AGG };
 typedef struct mx
 {
     int kind, op, path, lit, param, nk;
@@ -433,6 +436,9 @@ static hxq_qn gen_x(hxq_query *q, int depth, int konst, int *x)
     }
 }
 
+static const char *(*qm_colname)(int col);
+static const char *const xagg_ql[6] = { "count", "sum", "min", "max", "avg", "count" };
+
 static const char *const fn_ql[9] = { "abs",    "FLOOR", "ceil",  "Round",   "trunc",
                                       "length", "lower", "UPPER", "coalesce" };
 static const char *const arith_ql[5] = { "+", "-", "*", "/", "%" };
@@ -456,6 +462,18 @@ static void render_x(int x, int cstart, char *out, size_t cap, size_t *at)
     switch (e->kind) {
     case X_PATH:
         PUT("%s", paths[e->path]);
+        return;
+    case X_COL:
+        PUT("%s", qm_colname(e->path));
+        return;
+    case X_AGG:
+        if (e->kid[0] < 0) {
+            PUT("count(*)");
+            return;
+        }
+        PUT("%s(%s", xagg_ql[e->op], e->op == HXQ_AGG_COUNT_DISTINCT ? "distinct " : "");
+        render_x(e->kid[0], 1, out, cap, at);
+        PUT(")");
         return;
     case X_LIT:
         if (e->param)
@@ -550,6 +568,8 @@ static const char *qv_text(const qv *v, size_t *n)
     return v->text;
 }
 
+static qv (*qm_colv)(int col);
+
 static qv m_xeval(int x, const mdoc *doc)
 {
     const mx *e = &mxs[x];
@@ -558,6 +578,9 @@ static qv m_xeval(int x, const mdoc *doc)
     switch (e->kind) {
     case X_PATH:
         return doc->f[e->path] >= 0 ? qv_pool(doc->f[e->path]) : qv_missing();
+    case X_COL:
+    case X_AGG:
+        return qm_colv(e->path);
     case X_LIT:
         return qv_pool(e->lit);
     case X_NEG:

@@ -665,6 +665,60 @@ HXTEST(aggregates_on_an_index)
     hxtests_note("%d queries with rows, %d from an end", nrows, ends);
 }
 
+/* Expressions in rows (milestone 58): a group or an aggregate of an
+ * expression never takes an aggregate's index plan (an end, rows in the
+ * index's order, a run at a time); an item over the rows, of aggregates of
+ * plain paths, changes no plan. Each a full read's rows. */
+HXTEST(row_expression_plans)
+{
+    static const struct
+    {
+        const char *q;
+        int mode;
+    } cases[] = {
+        { "group by a select count(*) as n", 5 },
+        { "group by a + 0 as g select count(*) as n", 3 },
+        { "group by a as g select count(*) as n", 3 },          /* (a path, named: one) */
+        { "group by a select count(*) as n, n * 2 as m", 5 },
+        { "group by a select max(c) - min(c) as span limit 2", 5 },
+        { "select max(a) * 2 as m", 4 },
+        { "select max(a) as top, top - 1 as below", 4 },
+        { "select max(a + 0) as m", 3 },
+        { "select min(-a) as m", 3 },
+        { "select count(*) * 2 as d", 6 },
+        { "select count(distinct a % 3) as k", 3 },
+        { "select count(distinct a) as k, k + 1 as k1", 7 },
+        { "a < 3 group by b select sum(c * 2) as s order by s desc", 3 },
+        { "group by b select avg(c) as m having m > 9 order by m * -1", 3 },
+    };
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    static char plain[8192];
+    size_t k;
+    int i;
+    for (i = 0; i < 20; i++) {
+        char id[16], json[64];
+        snprintf(id, sizeof id, "%02d", i);
+        snprintf(json, sizeof json, "{\"a\":%d,\"b\":\"%c\",\"c\":%d}", i % 7, 'p' + i % 3, i);
+        putj(d, "t", id, json);
+        putj(d, "u", id, json);
+    }
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "a"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "t", "b"), HXQ_OK);
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        int mode = -1, nr;
+        snprintf(plain, sizeof plain, "%s", rows(d, "u", cases[k].q, &mode, &nr));
+        HXCHECK_EQ_STR(rows(d, "t", cases[k].q, &mode, &nr), plain);
+        if (mode != cases[k].mode) {
+            hxtests_note("%s: mode %d", cases[k].q, mode);
+            HXCHECK(0);
+        }
+        HXCHECK(plain[0] != '<' && plain[0] != 0);
+    }
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* Rows in the index's order hold one run's groups at a time, and a limit
  * stops the reading: the memory and the reads of a query by both plans. */
 HXTEST(rows_in_the_index_order_hold_one_run)

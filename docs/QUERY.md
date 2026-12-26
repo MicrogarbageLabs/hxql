@@ -93,14 +93,16 @@ query      = blanks [ filter ] { clause }                      (each clause at m
 clause     = "order" "by" key { "," key }
            | "limit" count
            | "offset" count
-           | "group" "by" path { "," path }
+           | "group" "by" group { "," group }
            | "select" item { "," item }
            | "having" filter
 key        = expr [ "asc" | "desc" ]
-item       = agg [ "as" name ] | path [ "as" name ]
+group      = path | expr "as" name                           (a path too, named)
+item       = path [ "as" name ] | agg [ "as" name ]          (agg of a path, or *)
+           | expr "as" name                                  (agg an operand in it)
 agg        = "count" "(" "*" ")"
-           | "count" "(" "distinct" path ")"
-           | ( "count" | "sum" | "min" | "max" | "avg" ) "(" path ")"
+           | "count" "(" "distinct" expr ")"
+           | ( "count" | "sum" | "min" | "max" | "avg" ) "(" expr ")"
 name       = one path segment: a name, or quoted
 
 filter     = and-expr { "or" and-expr }
@@ -296,10 +298,13 @@ the path is); a value or parameter, itself.
 * **Orders**: `order by e` orders by `e`'s value as by a path's, missing
   first.
 
-Expressions go in filters and in a query's `order by`; in `having`, in an
-aggregate query's `order by` and in `select` they are not (yet): `having`
-compares a field with a value ("having compares a field with a value"),
-and an aggregate query's order key names a field of the rows.
+Expressions go in filters and orders, and in rows (below: "Projections"
+and "Aggregates"). An item or group that is not a plain path, `count(*)`
+or an aggregate of a plain path needs a name (`name it with as`), so a
+row's names never depend on how an expression was spaced. **A computed
+item is written in the canonical form** (below, "Canonical values"), as a
+group's value is: `coalesce(x, 0)` shows `1.0` as `1`, so no row depends
+on how a value was encoded.
 
 ### Expired documents
 
@@ -331,15 +336,17 @@ unordered results.
 
 ### Projections
 
-A query with `select` items that are all plain paths, and no `group by`,
-is a **projection**: it selects, orders and slices documents exactly as
-it would without the `select` (its `order by` names document paths, and
-it uses indexes as that query does), and gives each document as a
-**row** of its items: a map (in the deterministic encoding) with each
-item's name (its text as written, `n.x` or `"a"`, or its `as` name) and
-the document's value at the path, as the document has it (not in the
-canonical form below: the row is one document's), absent when the path
-is missing there. A cursor gives each row with its document's id. Two
+A query with `select` items that are plain paths or expressions without
+aggregates, and no `group by`, is a **projection**: it selects, orders
+and slices documents exactly as it would without the `select` (its
+`order by` names document paths, and it uses indexes as that query
+does), and gives each document as a **row** of its items: a map (in the
+deterministic encoding) with each item's name (its text as written, `n.x`
+or `"a"`, or its `as` name) and the document's value at the path, as the
+document has it (not in the canonical form below: the row is one
+document's), absent when the path is missing there. An expression item
+(`select price * qty as total`) is that expression's value for the
+document, in the canonical form, absent when it is missing. A cursor gives each row with its document's id. Two
 items with one name are an error (`name used twice`); a path's field
 stays one flat field (`a.b`, not `a` holding `b`).
 
@@ -376,6 +383,33 @@ path: use an aggregate`), and gives that group's field its name:
 `count(*)`. The field is in the row with or without the item. A group
 path's own text stays taken: no other field may be named so. Plain
 items and aggregates without `group by` are the same error.
+
+**Expressions in rows.**
+
+* **An aggregate of an expression**, `sum(price * qty) as revenue`,
+  `count(distinct lower(name)) as names`, is the aggregate's result over
+  each document's value of the expression (where it is missing, as where
+  a path is). Its argument's first operand is read as a path, as an
+  aggregate's path was.
+* **A group by an expression**, `group by floor(t / 3600) as hour`: the
+  documents whose values of it are equal are one group (as for a path),
+  those where it is missing one more; the row's field is its name, by
+  which a plain item (`select hour as h`) and expressions over the rows
+  name it. A plain path may be named this way too (`group by sensor as
+  s`): its field is `s`, and the path does not name it.
+* **An item over the rows** is an expression of aggregates and of the
+  row's fields: `max(temp) - min(temp) as spread`, `sum(x) / count(*) as
+  m`, `hour * 3600 as start`. An aggregate in it is computed as any (and
+  is no field of the rows); its paths outside aggregates name the row's
+  group fields (a group path by path, a group expression or a plain item
+  by its name) or another aggregate's name (`select count(*) as n, n * 2
+  as m`), not another computed item (`not a group path: use an
+  aggregate`). An aggregate inside an aggregate is an error, and so is
+  one outside `select`.
+* **`having` and the rows' `order by`** take expressions whose paths name
+  fields of the rows, computed items too: `having spread > 5`, `order by
+  revenue / n desc`. A path that names none is an error ("not a field of
+  the rows").
 
 **Canonical values.** A group's value, and a `min` or `max`, is written
 in one form for all the values equal to it, so that a row never depends
@@ -415,7 +449,8 @@ n >= 3`. It is an error in a query that is not an aggregate query
 **Order, limit, offset** apply to the rows. `order by` names a field of
 the rows: a group path (the same path, however written), or a name in
 `select` written as one name (an aggregate's, `order by mean`, `order by
-"count(*)"`, or a plain item's for its group); anything else is an error
+"count(*)"`, a computed item's, a group expression's, or a plain item's
+for its group), or is an expression of them; anything else is an error
 ("not a field of the rows"). A
 missing field comes first, as for documents. Rows that tie, and every
 row of a query without `order by`, go by their group values (in
@@ -534,7 +569,9 @@ of a class).
 
 An aggregate query chooses the same way (its `order by` orders the
 rows, not the documents), except that, before that, an index can answer
-it more directly:
+it more directly, for aggregates and groups of plain paths (one of an
+expression never; an item over the rows, computed from each row, changes
+nothing: `select max(t) * 2 as m` reads the end of an index on `t`):
 
 * `min(p)` or `max(p)` alone, on an index where `p` is a path that
   every path before it has an `=` (`=`, not `in`), with no condition
@@ -601,6 +638,11 @@ identical results (the tests check this on random queries):
 | `select count(*), sum(x) as t`      | `hxq_query_agg(q, HXQ_AGG_COUNT, NULL, NULL); hxq_query_agg(q, HXQ_AGG_SUM, "x", "t")` |
 | `count(distinct x)`                 | `hxq_query_agg(q, HXQ_AGG_COUNT_DISTINCT, "x", NULL)`      |
 | `select a, b.c as c`                | `hxq_query_field(q, "a", NULL); hxq_query_field(q, "b.c", "c")` |
+| `select a * 2 as d`                 | `hxq_query_selectx(q, hxq_x_arith(q, HXQ_MUL, ...), "d")` |
+| `select sum(p * q) as r`            | `hxq_query_selectx(q, hxq_x_agg(q, HXQ_AGG_SUM, hxq_x_arith(...)), "r")` |
+| `max(t) - min(t) as w`              | `hxq_query_selectx(q, hxq_x_arith(q, HXQ_SUB, hxq_x_agg(q, HXQ_AGG_MAX, t), hxq_x_agg(q, HXQ_AGG_MIN, t)), "w")` |
+| `count(*)` in an expression         | `hxq_x_agg(q, HXQ_AGG_COUNT, -1)`                          |
+| `group by floor(t / 60) as m`       | `hxq_query_groupx(q, hxq_x_fn(q, HXQ_FN_FLOOR, ...), "m")` |
 | `having n > 1`                      | `hxq_query_having(q, hxq_q_cmp(q, "n", HXQ_GT, hxq_v_int(1)))` |
 
 The builders also have `hxq_q_all` / `hxq_q_any` (an and / or of a list,

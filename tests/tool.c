@@ -1761,6 +1761,25 @@ HXTEST(expressions_in_find)
                             "{\"id\": 2, \"doc\": {\"qty\":10,\"price\":2.5}}\n");
     HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "find", "o", "price < qty < 3", NULL), 1);
     HXCHECK(strstr(err_buf, "one comparison at a time") != NULL);
+    /* in rows (milestone 58): computed items, aggregates of expressions,
+     * groups by them, items over the rows */
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "find", "o",
+                       "select price * qty as total order by price * qty limit 2", NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 2, \"doc\": {\"total\":25}}\n"
+                            "{\"id\": 3, \"doc\": {\"total\":99}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "find", "o",
+                       "group by qty * 2 select sum(price * qty) as revenue", NULL),
+                   1);
+    HXCHECK(strstr(err_buf, "name it with as") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "find", "o",
+                       "group by floor(qty / 4) as size select sum(price * qty) as revenue, "
+                       "max(price) - min(price) as spread order by size",
+                       NULL),
+                   0);
+    HXCHECK_EQ_STR(out_buf, "{\"size\":0,\"spread\":0,\"revenue\":99}\n"
+                            "{\"size\":1,\"spread\":0,\"revenue\":120}\n"
+                            "{\"size\":2,\"spread\":0,\"revenue\":25}\n");
 }
 
 /* --save-indexes (format 7.0): checkpoints keep the built indexes, which

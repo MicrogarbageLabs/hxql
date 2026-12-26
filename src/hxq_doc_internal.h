@@ -498,6 +498,9 @@ uint32_t hxq__query_bad_field(const hxq_query *q, int *why);
 /* Does the path of leaf (a comparison, in or exists) name a field of the
  * rows, as having's paths must? */
 int hxq__query_leaf_row(const hxq_query *q, hxq_qn leaf);
+/* hxq_query_groupx, hxq_query_selectx with the name as name[0..nlen). */
+hxq_status hxq__query_groupx_n(hxq_query *q, hxq_qn e, const char *name, size_t nlen);
+hxq_status hxq__query_selectx_n(hxq_query *q, hxq_qn e, const char *name, size_t nlen);
 /* Has q a group path or an aggregate? */
 int hxq__query_is_agg(const hxq_query *q);
 hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,

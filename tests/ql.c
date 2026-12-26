@@ -912,11 +912,174 @@ HXTEST(expressions)
             HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
         }
     }
-    /* expressions are of documents: not yet in having, nor an aggregate's order */
-    HXCHECK_EQ_STR(ql(d, "e", "group by b having b + 1 > 2"),
-                   "syntax error at 18: having compares a field with a value");
-    HXCHECK_EQ_STR(ql(d, "e", "group by b order by b + 1"),
-                   "syntax error at 20: not a field of the rows: a group path or a name in select");
+    /* of the rows (milestone 58): in having, and an aggregate query's order */
+    HXCHECK_EQ_STR(rows(d, "e", "group by b having b + 1 > 2 select count(*) as n order by b * -1"),
+                   "{\"b\":4,\"n\":1};{\"b\":2,\"n\":1};");
+    HXCHECK_EQ_STR(rows(d, "e", "group by b order by b + 1"),
+                   "{};{\"b\":0};{\"b\":1};{\"b\":2};{\"b\":4};");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+/* Expressions in rows (milestone 58): computed items of a projection,
+ * aggregates of expressions, groups by expressions, items over the rows,
+ * having and the rows' order on expressions. */
+HXTEST(expressions_in_rows)
+{
+    static const struct
+    {
+        const char *q, *want;
+    } cases[] = {
+        { "select p * q as v, s order by t",
+          "{\"s\":\"a\",\"v\":20};{\"s\":\"a\",\"v\":3};{\"s\":\"a\"};{\"s\":\"b\",\"v\":6};"
+          "{\"s\":\"b\"};" },
+        { "select sum(p * q) as revenue, count(*) as n", "{\"n\":5,\"revenue\":29};" },
+        { "group by floor(t / 3600) as hour select avg(temp) as mean order by hour",
+          "{\"hour\":1,\"mean\":21.25};{\"hour\":2,\"mean\":18.5};" },
+        { "group by s select max(temp) - min(temp) as spread, count(*) as n order by s",
+          "{\"n\":3,\"s\":\"a\"};{\"n\":2,\"s\":\"b\",\"spread\":1};" }, /* ("warm" - 20.5) */
+        { "group by s select sum(temp) / 2 as h order by h desc",
+          "{\"h\":21.25,\"s\":\"a\"};{\"h\":18.5,\"s\":\"b\"};" },
+        { "group by floor(t / 3600) as hour select hour as h, hour * 3600 as start, count(*) as n",
+          "{\"h\":1,\"n\":2,\"start\":3600};{\"h\":2,\"n\":3,\"start\":7200};" },
+        { "group by s select max(t) - min(t) as span having span > 2000",
+          "{\"s\":\"a\",\"span\":3600};" },
+        { "group by s select count(*) as n having n * 1000 = max(t) - 4200 or s = \"b\"",
+          "syntax error at 50: no such function" }, /* (aggregates only in select) */
+        { "select count(distinct floor(t / 3600)) as hours", "{\"hours\":2};" },
+        { "select max(p * q) as top, min(lower(s)) as first", "{\"top\":20,\"first\":\"a\"};" },
+        { "group by s select count(*) as n, sum(temp) as t2 order by t2 / n",
+          "{\"n\":3,\"s\":\"a\",\"t2\":42.5};{\"n\":2,\"s\":\"b\",\"t2\":37};" },
+        { "select count(*) as n, n * 10 as m", "{\"m\":50,\"n\":5};" },
+        { "select count(*) * 10 as m", "{\"m\":50};" },
+        { "group by s, t % 2 as odd select count(*) as n order by n desc, s desc limit 1",
+          "{\"n\":3,\"s\":\"a\",\"odd\":0};" },
+        { "group by coalesce(p, 0) > 1 as x", "syntax error at 9: name it with as" },
+        { "select coalesce(p, q, 0) * 2 + length(s) as k order by k desc limit 2",
+          "{\"k\":21};{\"k\":7};" },
+        /* names and errors */
+        { "select p * q", "syntax error at 7: name it with as" },
+        { "select sum(p * q)", "syntax error at 7: name it with as" },
+        { "group by t / 3600", "syntax error at 9: name it with as" },
+        { "group by s as x select count(*) as n", "{\"n\":3,\"x\":\"a\"};{\"n\":2,\"x\":\"b\"};" },
+        { "group by s as x order by s", "syntax error at 25: not a field of the rows: a group path or a name in select" },
+        { "group by s select temp * 2 as d", "syntax error at 18: not a group path: use an aggregate" },
+        { "select sum(max(t)) as x", "syntax error at 11: an aggregate inside an aggregate" },
+        { "group by s having sum(t) > 1", "syntax error at 18: no such function" },
+        { "select avg(t) as m, m + 1 as m", "syntax error at 20: name used twice" },
+        { "select sum(t) as m, max(t) as m", "syntax error at 20: name used twice" },
+        { "group by floor(t) as s, s", "syntax error at 24: name used twice" },
+        { "select count(*) as n order by n + zz",
+          "syntax error at 30: not a field of the rows: a group path or a name in select" },
+        { "group by s having zz + 1 > 1",
+          "syntax error at 18: not a field of the rows: a group path or a name in select" },
+        { "select sum(t[*]) as x", "syntax error at 12: [*] only in a filter" },
+        { "select count(*) as n, n + 1 as m, m + 1 as k",
+          "syntax error at 34: not a group path: use an aggregate" }, /* (an item's item) */
+        { "select count(null) as c, count(-t) as m", "{\"c\":1,\"m\":0};" }, /* (fields) */
+        { "group by s select count(*) as n order by n * 0, n + 0", /* (the second key, in turn) */
+          "{\"n\":2,\"s\":\"b\"};{\"n\":3,\"s\":\"a\"};" },
+        { "group by s select max(t) - min(t) as w, temp * 2 as d",
+          "syntax error at 40: not a group path: use an aggregate" },
+        { "select sum(t[*] + 1) as x", "syntax error at 12: [*] not in an expression" },
+    };
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    hxq_query *q = NULL;
+    hxq_qn x, y;
+    size_t k;
+    putj(d, "r", "r1", "{\"s\":\"a\",\"t\":3600,\"temp\":20.5,\"p\":10,\"q\":2,\"f\":2.0,"
+                       "\"null\":0}");
+    putj(d, "r", "r2", "{\"s\":\"a\",\"t\":5400,\"temp\":22,\"p\":3,\"q\":1}");
+    putj(d, "r", "r3", "{\"s\":\"b\",\"t\":7300,\"temp\":18,\"p\":1.5,\"q\":4}");
+    putj(d, "r", "r4", "{\"s\":\"b\",\"t\":9000,\"temp\":19}");
+    putj(d, "r", "r5", "{\"s\":\"a\",\"t\":7200,\"temp\":\"warm\"}");
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        if (strcmp(rows(d, "r", cases[k].q), cases[k].want) != 0)
+            hxtests_note("for \"%s\"", cases[k].q);
+        HXCHECK_EQ_STR(result, cases[k].want);
+    }
+    /* the builders: the same rows */
+    HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+    x = hxq_x_fn(q, HXQ_FN_FLOOR, (hxq_qn[]){ hxq_x_arith(q, HXQ_DIV, hxq_x_path(q, "t"),
+                                                         hxq_x_value(q, hxq_v_int(3600))) }, 1);
+    HXCHECK_EQ_INT(hxq_query_groupx(q, x, "hour"), HXQ_OK);
+    y = hxq_x_arith(q, HXQ_SUB, hxq_x_agg(q, HXQ_AGG_MAX, hxq_x_path(q, "t")),
+                    hxq_x_agg(q, HXQ_AGG_MIN, hxq_x_path(q, "t")));
+    HXCHECK_EQ_INT(hxq_query_selectx(q, y, "span"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_selectx(q, hxq_x_agg(q, HXQ_AGG_COUNT, -1), "n"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_orderx(q, hxq_x_arith(q, HXQ_MUL, hxq_x_path(q, "span"),
+                                                   hxq_x_value(q, hxq_v_int(-1))), 0),
+                   HXQ_OK);
+    {
+        hxq_cursor *cur = NULL;
+        const void *id, *doc;
+        uint32_t idlen;
+        size_t len, at = 0;
+        char *json;
+        static char got[256];
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "r", q, &cur), HXQ_OK);
+        while (hxq_cursor_next(cur, &id, &idlen, &doc, &len) == HXQ_OK) {
+            HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+            at += (size_t)snprintf(got + at, sizeof got - at, "%s;", json);
+            hxq_doc_free(d, json);
+        }
+        hxq_cursor_close(cur);
+        /* (spans tie: by the group's value) */
+        HXCHECK_EQ_STR(got, "{\"n\":2,\"hour\":1,\"span\":1800};{\"n\":3,\"hour\":2,\"span\":1800};");
+    }
+    /* a path alone is a plain item (the document's value); an expression's
+     * value is canonical */
+    {
+        hxq_query *q2 = NULL;
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q2), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_where(q2, hxq_q_exists(q2, "f")), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_selectx(q2, hxq_x_path(q2, "f"), "plain"), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_selectx(q2, hxq_x_fn(q2, HXQ_FN_COALESCE,
+                                                      (hxq_qn[]){ hxq_x_path(q2, "f"),
+                                                                  hxq_x_path(q2, "t") }, 2),
+                                         "computed"),
+                       HXQ_OK);
+        {
+            hxq_cursor *cur = NULL;
+            const void *id, *doc;
+            uint32_t idlen;
+            size_t len;
+            char *json = NULL;
+            HXREQUIRE_EQ_INT(hxq_query_open(d, "r", q2, &cur), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_cursor_next(cur, &id, &idlen, &doc, &len), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+            HXCHECK_EQ_STR(json, "{\"plain\":2.0,\"computed\":2}");
+            hxq_doc_free(d, json);
+            hxq_cursor_close(cur);
+        }
+        HXCHECK_EQ_INT(hxq_query_free(q2), HXQ_OK);
+    }
+    /* refused: names, aggregates where rows' values cannot go, an aggregate
+     * inside one, a filter's aggregate */
+    HXCHECK_EQ_INT(hxq_query_selectx(q, y, NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_selectx(q, y, ""), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_groupx(q, y, "g"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_orderx(q, y, 0), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_groupx(q, hxq_x_path(q, "t[*]"), "g"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK);
+    HXCHECK(hxq_q_cmpx(q, y, HXQ_GT, hxq_x_value(q, hxq_v_int(1))) < 0);
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    {
+        int i;
+        for (i = 0; i < 3; i++) {
+            hxq_qn r;
+            HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+            x = hxq_x_agg(q, HXQ_AGG_SUM, hxq_x_path(q, "t"));
+            r = i == 0 ? hxq_x_agg(q, HXQ_AGG_MAX, x)       /* inside one */
+              : i == 1 ? hxq_x_agg(q, HXQ_AGG_SUM, -1)      /* only count(*) */
+                       : hxq_x_agg(q, (hxq_agg)9, hxq_x_path(q, "t"));
+            HXCHECK(r < 0);
+            HXCHECK_EQ_INT(hxq_query_status(q), HXQ_E_INVALID);
+            HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+        }
+    }
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     hxq_close(db);
 }
@@ -1063,8 +1226,7 @@ static const struct
     { "select", 6, "expected an operator or 'in'" }, /* a path again */
     { "a = 1 select", 12, "expected a path" },
     { "a = 1 select a, count(*)", 13, "not a group path: use an aggregate" },
-    { "select median(a)", 13,
-      "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
+    { "select median(a)", 7, "no such function" },
     { "select count(*) select sum(a)", 16, "a second 'select'" },
     { "select count(*), ", 17, "expected a path" },
     { "select sum(*)", 11, "only count takes '*'" },

@@ -81,6 +81,13 @@ its milestones in order, one commit each.
   wraps an operand in `coalesce(e, e)`); `tests/ql.c` checks the grammar
   and its compatibility rules, `tests/dindex.c` the plans (a side of
   operands alone computed at the open, on an index; anything else never).
+  In rows (milestone 58): `tests/agg_model.h` (`ag_exprs`; off, every
+  older round draws as it did) models groups by expressions, aggregates
+  of them, items over the rows (with hidden aggregates of their own) and
+  expressions in having and the rows' order, its values the model's
+  (`qv`), computed items in the canonical form; `tests/query.c` runs them
+  and computed projection items against it, `tests/dindex.c` pins that
+  only plain paths take the aggregate plans.
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`

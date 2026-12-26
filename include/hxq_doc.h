@@ -479,7 +479,8 @@ hxq_status hxq_query_where(hxq_query *q, hxq_qn node);
 /* Then order by path (appended to the order so far); desc: descending. */
 hxq_status hxq_query_order(hxq_query *q, const char *path, int desc);
 /* Then order by the value of expression e (missing first, as a missing
- * path); not in an aggregate query (HXQ_E_INVALID at the open). */
+ * path). In an aggregate query its paths name fields of the rows, as
+ * order by's do (HXQ_E_INVALID at the open if one does not). */
 hxq_status hxq_query_orderx(hxq_query *q, hxq_qn e, int desc);
 
 /* At most limit results, after skipping offset of them. */
@@ -534,9 +535,31 @@ hxq_status hxq_query_agg(hxq_query *q, hxq_agg kind, const char *path, const cha
  */
 hxq_status hxq_query_field(hxq_query *q, const char *path, const char *name);
 
+/*
+ * Expressions in rows (docs/QUERY.md, "Expressions in rows"), each named
+ * name (required: HXQ_E_INVALID for NULL or ""):
+ *   hxq_x_agg      an aggregate of expression e (-1: count(*)), as a node
+ *                  for hxq_query_selectx (an aggregate inside one is
+ *                  HXQ_E_INVALID, and so is one anywhere else: filters,
+ *                  orders, groups)
+ *   hxq_query_selectx  an item of select: an aggregate (hxq_x_agg), a value
+ *                  computed from each document (a projection's), or in an
+ *                  aggregate query an item over the rows, of aggregates
+ *                  and of the row fields its paths name (group fields and
+ *                  aggregates' names: HXQ_E_INVALID at the open otherwise),
+ *                  e.g. max(t) - min(t)
+ *   hxq_query_groupx   group by expression e's value (missing values one
+ *                  group more); its field is name, which plain items and
+ *                  expressions over the rows name it by
+ * A path alone in hxq_query_selectx is hxq_query_field's plain item.
+ */
+hxq_qn hxq_x_agg(hxq_query *q, hxq_agg kind, hxq_qn e);
+hxq_status hxq_query_selectx(hxq_query *q, hxq_qn e, const char *name);
+hxq_status hxq_query_groupx(hxq_query *q, hxq_qn e, const char *name);
+
 /* Keep only the rows of an aggregate query that satisfy the filter rooted
- * at node (built with hxq_q_*), whose paths name fields of the rows as
- * order by's do; checked before order, offset and limit. HXQ_E_INVALID at
+ * at node (built with hxq_q_*, expressions too), whose paths name fields
+ * of the rows as order by's do; checked before order, offset and limit. HXQ_E_INVALID at
  * the open in a query that is not an aggregate one, or for a path that
  * names no field of the rows. */
 hxq_status hxq_query_having(hxq_query *q, hxq_qn node);

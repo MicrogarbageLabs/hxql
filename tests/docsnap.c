@@ -537,6 +537,8 @@ static int check_queries(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
 
 /* Random aggregate queries (milestone 49) on the snapshot against the
  * model of its moment: its rows, exactly. */
+static int snap_xrows; /* groups by expressions, items over the rows (milestone 58) */
+
 static int check_aggs(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
 {
     static uint8_t got[MAXROWS][512];
@@ -564,6 +566,9 @@ static int check_aggs(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
         ag_having_ok = 1;
         gen_agg(q);
         ag_having_ok = 0;
+        for (i = 0; i < ag_ngrp; i++)
+            snap_xrows += ag_gx[i] >= 0;
+        snap_xrows += ag_nitem;
         for (i = 1; i <= nbind; i++) /* (having's parameters too) */
             HXREQUIRE_EQ_INT(hxq_query_bind(q, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
         ng = m_agg(w->r, m);
@@ -672,7 +677,7 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
          * [*] (milestone 55); from round 30, filters and orders have
          * expressions (milestone 57) */
         qm_arrays = round >= 20;
-        qm_exprs = round >= 30;
+        qm_exprs = ag_exprs = round >= 30; /* (and in rows: milestone 58) */
         churn(db, d, &now_w, 15 + (int)(rnd() % 20));
         i = (int)(rnd() % NDS);
         if (ds[i] && rnd() % 2) {
@@ -697,16 +702,17 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
             }
     }
     qm_arrays = 0;
-    qm_exprs = 0;
+    qm_exprs = ag_exprs = 0;
     ord_x[0] = ord_x[1] = -1;
     for (i = 0; i < NDS; i++)
         HXREQUIRE_EQ_INT(hxq_dsnap_close(ds[i]), HXQ_OK);
     hxtests_note("%d snapshots taken, %d queries checked (and %d aggregate ones), %d of them "
                  "on an index",
                  taken, queries, aggs, ix_plans);
-    hxtests_note("%d queries comparing expressions, %d orders by one", snap_exprs,
-                 snap_xorders);
-    HXCHECK(snap_exprs > 60 && snap_xorders > 40);
+    hxtests_note("%d queries comparing expressions, %d orders by one; %d groups by one and "
+                 "items over the rows",
+                 snap_exprs, snap_xorders, snap_xrows);
+    HXCHECK(snap_exprs > 60 && snap_xorders > 40 && snap_xrows > 40);
     HXCHECK(aggs > 200);
     hxtests_note("%d aggregate queries answered by the snapshot's count, %d projection rows",
                  count_plans, proj_rows);

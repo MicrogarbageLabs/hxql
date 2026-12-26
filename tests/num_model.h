@@ -578,6 +578,7 @@ static int nv_same(const exr *a, const exr *b)
     }
 }
 
+
 /* Is d exactly a binary16 (half)? */
 static int is_half(double d)
 {

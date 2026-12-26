@@ -45,6 +45,8 @@ typedef struct ql
     hxq_buf fld_at;  /* where each plain select item began (size_t each) */
     hxq_buf leaf_at; /* having's leaves: the node, then where its path began */
     int in_having;
+    int in_select; /* an aggregate may be an operand (select's items) */
+    int in_agg;    /* ... but not inside another */
 } ql;
 
 /* ---- errors ------------------------------------------------------------------------- */
@@ -418,7 +420,11 @@ typedef struct xr
     int is_path;    /* a path alone */
     int is_value;   /* a value or parameter alone */
     size_t at;      /* where it began */
+    size_t end;     /* a path alone: where it ends */
     size_t star_at; /* a path alone with [*]: the [*]; else (size_t)-1 */
+    int agg;        /* an aggregate alone: its kind (-1: none) */
+    int agg_plain;  /* ... of a path alone or *: its text at arg[0..arg_len) */
+    size_t arg, arg_len;
 } xr;
 
 static hxq_status or_(ql *p, int cstart, xr *out);
@@ -429,14 +435,6 @@ static hxq_status deeper(ql *p, size_t at)
     if (++p->depth > HXQ_QUERY_MAX_DEPTH)
         return bad(p, at, "nested too deep");
     return HXQ_OK;
-}
-
-/* A path with [*] where only a filter on documents may have one: the
- * error at it; else HXQ_OK. */
-static hxq_status no_star(ql *p, size_t pstart, size_t plen, const char *msg)
-{
-    size_t at = hxq__path_star_at((const char *)p->s + pstart, plen);
-    return at == (size_t)-1 ? HXQ_OK : bad(p, pstart + at, msg);
 }
 
 /* x where a value must be: not a condition, nor a path with [*]. */
@@ -462,8 +460,62 @@ static void xr_init(xr *x, hxq_qn n, size_t at)
 {
     x->n = n;
     x->is_bool = x->is_path = x->is_value = 0;
-    x->at = at;
+    x->at = x->end = at;
     x->star_at = (size_t)-1;
+    x->agg = -1;
+    x->agg_plain = 0;
+    x->arg = x->arg_len = 0;
+}
+
+/* An aggregate, the word at p->i (kind k) and '(' after it: count(*),
+ * count(distinct e) or kind(e), its argument's first operand a path as a
+ * select item's was. */
+static hxq_status aggregate(ql *p, int k, xr *out)
+{
+    size_t at = p->i;
+    hxq_status s;
+    xr a;
+    int star = 0;
+    if (p->in_agg)
+        return bad(p, at, "an aggregate inside an aggregate");
+    p->i = after_word(p, at, strlen(agg_words[k])) + 1; /* past '(' */
+    ws(p);
+    xr_init(&a, -1, p->i);
+    if (k == HXQ_AGG_COUNT && p->i < p->n && p->s[p->i] == '*') {
+        star = 1;
+        p->i++;
+    } else {
+        /* count(distinct e); distinct alone, or followed by . or [, is a
+         * field's name */
+        if (k == HXQ_AGG_COUNT && word_at(p, p->i, "distinct")) {
+            size_t j = after_word(p, p->i, 8);
+            uint8_t nx = p->i + 8 < p->n ? p->s[p->i + 8] : 0;
+            if (nx != '.' && nx != '[' && j < p->n && p->s[j] != ')') {
+                k = HXQ_AGG_COUNT_DISTINCT;
+                p->i = j;
+            }
+        }
+        if (p->i < p->n && p->s[p->i] == '*')
+            return bad(p, p->i, k == HXQ_AGG_COUNT_DISTINCT ? "expected a path"
+                                                             : "only count takes '*'");
+        p->in_agg = 1;
+        s = arith(p, 1, &a);
+        p->in_agg = 0;
+        if (s != HXQ_OK)
+            return s;
+        if (a.is_bool)
+            return bad(p, a.at, "a condition is not a value");
+        if (a.star_at != (size_t)-1)
+            return bad(p, a.star_at, "[*] only in a filter");
+    }
+    if (!punct(p, ')'))
+        return bad(p, p->i, "expected ')'");
+    xr_init(out, hxq_x_agg(p->q, (hxq_agg)k, star ? -1 : a.n), at);
+    out->agg = k;
+    out->agg_plain = star || a.is_path;
+    out->arg = a.at;
+    out->arg_len = star ? 0 : a.end - a.at;
+    return out->n >= 0 ? HXQ_OK : built(p, at, at, 0);
 }
 
 /* A leaf made: in having, where its path began, checked at the end. */
@@ -611,6 +663,8 @@ static hxq_status atom(ql *p, int cstart, xr *out)
                               : pstart + hxq__path_star_at((const char *)p->s + pstart,
                                                            plen));
     }
+    if (p->in_select && (k = agg_at(p, at)) >= 0)
+        return aggregate(p, k, out);
     if ((len = call_at(p, at)) != 0) {
         for (k = 0; reserved[k]; k++)
             if (word_at(p, at, reserved[k]))
@@ -634,6 +688,7 @@ static hxq_status atom(ql *p, int cstart, xr *out)
     if (out->n < 0)
         return built(p, at, pstart, perr);
     out->is_path = 1;
+    out->end = pstart + plen;
     perr = hxq__path_star_at((const char *)p->s + pstart, plen);
     if (perr != (size_t)-1)
         out->star_at = pstart + perr;
@@ -673,6 +728,8 @@ static hxq_status binary(ql *p, xr *left, int op, size_t at, const xr *right)
         return s;
     left->n = hxq_x_arith(p->q, (hxq_arith)op, left->n, right->n);
     left->is_path = left->is_value = 0;
+    left->agg = -1; /* (no aggregate alone any more) */
+    left->agg_plain = 0;
     return left->n >= 0 ? HXQ_OK : built(p, at, at, 0);
 }
 
@@ -769,8 +826,6 @@ static hxq_status comparison(ql *p, int cstart, xr *out)
         uint32_t nv = 0;
         if (l.is_bool)
             return bad(p, l.at, "a condition is not a value");
-        if (p->in_having && !l.is_path)
-            return bad(p, l.at, "having compares a field with a value");
         p->ops.n = 0;
         p->lit.n = 0;
         p->lit.nomem = 0;
@@ -807,8 +862,6 @@ static hxq_status comparison(ql *p, int cstart, xr *out)
         return bad(p, r.at, "a condition is not a value");
     if (l.star_at != (size_t)-1 && r.star_at != (size_t)-1)
         return bad(p, r.star_at, "[*] on one side only");
-    if (p->in_having && !(l.is_path && r.is_value))
-        return bad(p, l.at, "having compares a field with a value");
     xr_init(out, hxq_q_cmpx(p->q, l.n, op, r.n), at);
     out->is_bool = 1;
     if (out->n < 0)
@@ -961,23 +1014,47 @@ static hxq_status order(ql *p)
     return HXQ_OK;
 }
 
-/* group by path {, path} ("group" taken) */
+static hxq_status as_name(ql *p, hxq_path **path, const char **name, size_t *nlen);
+
+/* group by item {, item} ("group" taken): a path, or an expression (a
+ * path too) named with as */
 static hxq_status group(ql *p)
 {
     hxq_status s;
     if (!keyword(p, "by"))
         return bad(p, p->i, "expected 'by'");
     do {
-        size_t pstart, plen, perr = 0;
-        s = path_span(p, &pstart, &plen);
+        size_t perr = 0, nlen = 0;
+        const char *name = NULL;
+        hxq_path *np = NULL;
+        xr g;
+        s = arith(p, 1, &g); /* (its first operand a path, as always) */
         if (s != HXQ_OK)
             return s;
-        if (no_star(p, pstart, plen, "[*] only in a filter") != HXQ_OK)
-            return HXQ_E_SYNTAX;
-        s = hxq__query_group_n(p->q, (const char *)p->s + pstart, plen, &perr);
+        if (g.is_bool)
+            return bad(p, g.at, "a condition is not a value");
+        if (g.star_at != (size_t)-1)
+            return bad(p, g.star_at, "[*] only in a filter");
+        ws(p);
+        if (g.is_path && !word_at(p, p->i, "as")) {
+            s = hxq__query_group_n(p->q, (const char *)p->s + g.at, g.end - g.at, &perr);
+            if (s == HXQ_E_INVALID)
+                return perr == (size_t)-1 ? bad(p, g.at, "name used twice")
+                                          : bad(p, g.at + perr, "bad path");
+            if (s != HXQ_OK)
+                return s;
+            continue;
+        }
+        if (!word_at(p, p->i, "as"))
+            return bad(p, g.at, "name it with as");
+        p->i += 2;
+        s = as_name(p, &np, &name, &nlen);
+        if (s != HXQ_OK)
+            return s;
+        s = hxq__query_groupx_n(p->q, g.n, name, nlen);
+        hxq__path_free(p->mem, np);
         if (s == HXQ_E_INVALID)
-            return perr == (size_t)-1 ? bad(p, pstart, "name used twice")
-                                      : bad(p, pstart + perr, "bad path");
+            return bad(p, g.at, "name used twice");
         if (s != HXQ_OK)
             return s;
     } while (punct(p, ','));
@@ -1012,71 +1089,31 @@ static hxq_status as_name(ql *p, hxq_path **path, const char **name, size_t *nle
     return HXQ_OK;
 }
 
-/* select item {, item} ("select" taken): agg ( * | path ) [ as name ],
- * or path [ as name ] */
+/* select item {, item} ("select" taken): a path or an aggregate of a path
+ * or *, [as name]; any other expression (aggregates in it too), as name */
 static hxq_status select_(ql *p)
 {
     hxq_status s;
     do {
-        size_t at, pstart = 0, plen = 0, perr = 0, nlen = 0;
+        size_t at, perr = 0, nlen = 0;
         const char *name = NULL;
         hxq_path *np = NULL;
-        int kind, star = 0;
+        xr x;
         ws(p);
         at = p->i;
-        kind = agg_at(p, at);
-        if (kind < 0) { /* a plain item: path [ as name ] */
-            s = path_span(p, &pstart, &plen);
-            if (s != HXQ_OK)
-                return s;
-            if (no_star(p, pstart, plen, "[*] only in a filter") != HXQ_OK)
-                return HXQ_E_SYNTAX;
-            if (hxq__buf_put(&p->fld_at, &pstart, sizeof pstart) != 0)
+        p->in_select = 1;
+        s = arith(p, 1, &x); /* (its first operand a path, as always) */
+        p->in_select = 0;
+        if (s != HXQ_OK)
+            return s;
+        if (x.is_bool)
+            return bad(p, x.at, "a condition is not a value");
+        if (x.star_at != (size_t)-1)
+            return bad(p, x.star_at, "[*] only in a filter");
+        if (x.is_path || x.agg < 0) { /* a plain item, or computed: a field */
+            if (hxq__buf_put(&p->fld_at, &at, sizeof at) != 0)
                 return HXQ_E_NOMEM;
-            ws(p);
-            if (word_at(p, p->i, "as")) {
-                p->i += 2;
-                s = as_name(p, &np, &name, &nlen);
-                if (s != HXQ_OK)
-                    return s;
-            }
-            s = hxq__query_field_n(p->q, (const char *)p->s + pstart, plen, name, nlen, &perr);
-            if (np)
-                hxq__path_free(p->mem, np);
-            if (s == HXQ_E_INVALID)
-                return perr == (size_t)-1 ? bad(p, at, "a name must be UTF-8, and not empty")
-                                          : bad(p, pstart + perr, "bad path");
-            if (s != HXQ_OK)
-                return s;
-            continue;
         }
-        p->i = after_word(p, at, strlen(agg_words[kind])) + 1; /* past '(' */
-        ws(p);
-        if (kind == HXQ_AGG_COUNT && p->i < p->n && p->s[p->i] == '*') {
-            star = 1;
-            p->i++;
-        } else {
-            /* count(distinct path); distinct alone, or followed by . or [,
-             * is a field's name */
-            if (kind == HXQ_AGG_COUNT && word_at(p, p->i, "distinct")) {
-                size_t j = after_word(p, p->i, 8);
-                uint8_t nx = p->i + 8 < p->n ? p->s[p->i + 8] : 0;
-                if (nx != '.' && nx != '[' && j < p->n && p->s[j] != ')') {
-                    kind = HXQ_AGG_COUNT_DISTINCT;
-                    p->i = j;
-                }
-            }
-            if (p->i < p->n && p->s[p->i] == '*')
-                return bad(p, p->i, kind == HXQ_AGG_COUNT_DISTINCT ? "expected a path"
-                                                                   : "only count takes '*'");
-            s = path_span(p, &pstart, &plen);
-            if (s != HXQ_OK)
-                return s;
-            if (no_star(p, pstart, plen, "[*] only in a filter") != HXQ_OK)
-                return HXQ_E_SYNTAX;
-        }
-        if (!punct(p, ')'))
-            return bad(p, p->i, "expected ')'");
         ws(p);
         if (word_at(p, p->i, "as")) {
             p->i += 2;
@@ -1084,13 +1121,28 @@ static hxq_status select_(ql *p)
             if (s != HXQ_OK)
                 return s;
         }
-        s = hxq__query_agg_n(p->q, kind, star ? NULL : (const char *)p->s + pstart, plen, name,
-                             nlen, &perr);
+        if (x.is_path) {
+            s = hxq__query_field_n(p->q, (const char *)p->s + x.at, x.end - x.at, name, nlen,
+                                   &perr);
+            if (s == HXQ_E_INVALID && perr != (size_t)-1)
+                s = bad(p, x.at + perr, "bad path");
+            else if (s == HXQ_E_INVALID)
+                s = bad(p, at, "a name must be UTF-8, and not empty");
+        } else if (x.agg >= 0 && x.agg_plain) {
+            s = hxq__query_agg_n(p->q, x.agg, x.arg_len ? (const char *)p->s + x.arg : NULL,
+                                 x.arg_len, name, nlen, &perr);
+            if (s == HXQ_E_INVALID)
+                s = perr == (size_t)-1 ? bad(p, at, "name used twice")
+                                       : bad(p, x.arg + perr, "bad path");
+        } else if (!name) {
+            s = bad(p, at, "name it with as");
+        } else {
+            s = hxq__query_selectx_n(p->q, x.n, name, nlen);
+            if (s == HXQ_E_INVALID)
+                s = bad(p, at, x.agg >= 0 ? "name used twice" : "a name must be UTF-8, and not empty");
+        }
         if (np)
             hxq__path_free(p->mem, np);
-        if (s == HXQ_E_INVALID)
-            return perr == (size_t)-1 ? bad(p, at, "name used twice")
-                                      : bad(p, pstart + perr, "bad path");
         if (s != HXQ_OK)
             return s;
     } while (punct(p, ','));
