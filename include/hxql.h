@@ -92,8 +92,13 @@ typedef enum hxq_status
  * nonces a writer draws (hxq_random_os, below, where there is an OS); a
  * read-only open needs none, and one that fails is HXQ_E_IO with nothing
  * written. The handle copies all of it at the open, and wipes its copies
- * at the close. Not yet with HXQ_OPEN_SHARED, snapshots, change feeds or
- * documents (HXQ_E_INVALID; milestone 60).
+ * at the close. Everything reads as on a plain database: shared readers
+ * (given the key), snapshots (whose copies are encrypted under the same
+ * key, with a salt of their own), the change feed (its changes are the
+ * plain ones), replicas (each encrypted, or not, as it was opened), the
+ * flash adapter and the documents layer (whose checkpoint section and
+ * saved indexes are encrypted with the checkpoint). The cipher is
+ * Monocypher's (third_party/monocypher).
  */
 typedef struct hxq_crypto
 {
@@ -361,7 +366,7 @@ typedef struct hxq_stats
                                  (it adds a 36-byte sync marker) */
     uint64_t recovered_bytes; /* unsynced tail dropped (or, read-only,
                                  skipped) when this handle opened */
-    uint32_t format_major;    /* the file's format: 1 to 9 */
+    uint32_t format_major;    /* the file's format: 1 to 11 */
     uint64_t checkpoint_at;   /* the newest checkpoint's offset, 0: none */
     uint64_t ordered_bytes;   /* the ordered index's memory, 0: not built */
     uint64_t epoch;           /* the log's epoch: one more at each compaction
@@ -441,8 +446,10 @@ hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
  * copying the live records, and then those written since it began; the
  * step that reaches the log's end finishes it as hxq_compact does (a
  * checkpoint, a sync, the switch to the copy, a new epoch), and sets
- * *done. Writes made between steps are in the copy. hxq_stats'
- * compact_copied and compact_left tell the progress.
+ * *done. Writes made between steps are in the copy, and are read as the rest
+ * is: a budget no larger than what is written between two steps never
+ * reaches the end. hxq_stats' compact_copied and compact_left tell the
+ * progress.
  *
  * begin: HXQ_E_BUSY while one is in progress, or while a transaction, an
  * iterator or a feed is open; otherwise as hxq_compact. step: HXQ_E_BUSY
@@ -550,7 +557,10 @@ hxq_status hxq_checkpoint(hxq_db *db);
  * the writer compacted, the file now at the path is read from scratch,
  * into a second index swapped in when done (the reader keeps the old,
  * intact file until then). On Windows a writer cannot compact while a
- * shared reader has the file open (HXQ_E_BUSY). HXQ_E_BUSY while an iterator or a docs handle
+ * shared reader has the file open (HXQ_E_BUSY). An encrypted database's
+ * reader needs its key; it follows a compaction that writes a new salt or
+ * decrypts, but one under another key (hxq_compact_crypto) is HXQ_E_KEY,
+ * the reader staying where it was until opened again with that key. HXQ_E_BUSY while an iterator or a docs handle
  * is open on the reader; HXQ_E_INVALID on a handle that is not shared.
  *
  * Handles share nothing: a writer handle and shared readers in one

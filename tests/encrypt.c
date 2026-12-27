@@ -413,15 +413,12 @@ HXTEST(the_key_must_be_the_one)
     HXREQUIRE_EQ_INT(hxq_put(db, "k", 1, "v", 1), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
     HXCHECK_EQ_INT(open_k(plain, &a, 0, 0, &db), HXQ_E_KEY);
-    /* not yet: shared readers, snapshots, feeds (milestone 60) */
-    HXCHECK_EQ_INT(open_k(path, &a, HXQ_OPEN_SHARED, 0, &db), HXQ_E_INVALID);
-    HXREQUIRE_EQ_INT(open_k(path, &a, 0, 0, &db), HXQ_OK);
-    {
-        hxq_snap *sn = NULL;
-        hxq_feed *f = NULL;
-        HXCHECK_EQ_INT(hxq_snapshot(db, &sn), HXQ_E_INVALID);
-        HXCHECK_EQ_INT(hxq_feed_open(db, NULL, &f), HXQ_E_INVALID);
-    }
+    /* a shared reader needs the key too */
+    HXCHECK_EQ_INT(open_k(path, &b, HXQ_OPEN_SHARED, 0, &db), HXQ_E_KEY);
+    HXCHECK_EQ_INT(open_k(path, NULL, HXQ_OPEN_SHARED, 0, &db), HXQ_E_KEY);
+    HXREQUIRE_EQ_INT(open_k(path, &a, HXQ_OPEN_SHARED, 0, &db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_get(db, "k", 1, got, sizeof got, &n), HXQ_OK);
+    HXCHECK(n == 6 && memcmp(got, "secret", 6) == 0);
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
     HXCHECK_EQ_STR(hxq_status_str(HXQ_E_KEY),
                    "wrong key (or a key missing, or given for a database not encrypted)");
@@ -653,6 +650,82 @@ HXTEST(a_compaction_refuses_a_record_changed_under_it, .timeout_ms = 300000)
                  tried, refused);
     HXCHECK_EQ_INT(wrong, 0);
     HXCHECK_EQ_INT(refused, tried);
+}
+
+/* The same, by the other readers of records: the feed, a snapshot's ordered
+ * iterator and a snapshot's copy each stop there with HXQ_E_CORRUPT. */
+HXTEST(readers_refuse_a_record_changed_under_them, .timeout_ms = 300000)
+{
+    static uint8_t img[8192], rec[8192];
+    static rec_at rs[64];
+    const char *p = test_path("enc_rdchk.db");
+    char path[1024];
+    hxq_crypto a = make_key(4);
+    size_t n, nr, k, i;
+    int tried = 0, by_feed = 0, by_iter = 0, by_copy = 0, puts = 0;
+    snprintf(path, sizeof path, "%s", p);
+    n = small_image(path, img, sizeof img);
+    nr = records(img, n, rs, 64);
+    HXREQUIRE(nr > 8);
+    for (k = 0; k < nr; k++) {
+        if (rs[k].r.op != HXQ_OP_PUT || puts++ == 3)
+            continue; /* (the fourth is deleted: no snapshot reads it) */
+        for (i = HXQ_RECORD_HEADER_SIZE; i < rs[k].size; i++) {
+            hxq_db *db = NULL;
+            hxq_feed *f = NULL;
+            hxq_snap *sn = NULL;
+            hxq_iter *it = NULL;
+            hxq_storage dst;
+            hxq_change ch;
+            const void *key;
+            uint32_t kl, vl;
+            int done = 0;
+            hxq_status s;
+            FILE *fp;
+            spit(path, img, n);
+            HXREQUIRE_EQ_INT(open_k(path, &a, 0, 0, &db), HXQ_OK);
+            memcpy(rec, img + rs[k].off, (size_t)rs[k].size);
+            rec[i] ^= (uint8_t)(1u << (i % 8));
+            hxq__put_u32(rec + 16, hxq__crc32c(hxq__crc32c(0, rec, 16), rec + 20,
+                                              (size_t)rs[k].size - 20));
+            fp = fopen(path, "r+b");
+            HXREQUIRE(fp != NULL);
+            HXREQUIRE_EQ_INT(fseek(fp, (long)rs[k].off, SEEK_SET), 0);
+            HXREQUIRE_EQ_UINT(fwrite(rec, 1, (size_t)rs[k].size, fp), rs[k].size);
+            fclose(fp);
+            tried++;
+
+            HXREQUIRE_EQ_INT(hxq_feed_open(db, NULL, &f), HXQ_OK);
+            while ((s = hxq_feed_next(f, &ch)) == HXQ_OK)
+                ;
+            by_feed += s == HXQ_E_CORRUPT;
+            hxq_feed_close(f);
+
+            HXREQUIRE_EQ_INT(hxq_snapshot(db, &sn), HXQ_OK);
+            s = hxq_snap_iter_open_range(sn, NULL, 0, NULL, 0, 0, &it);
+            if (s == HXQ_OK) {
+                while ((s = hxq_iter_next(it, &key, &kl, &vl)) == HXQ_OK)
+                    ;
+                hxq_iter_close(it);
+            }
+            by_iter += s == HXQ_E_CORRUPT;
+
+            HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &dst), HXQ_OK);
+            s = hxq_snap_copy_begin(sn, &dst);
+            while (s == HXQ_OK && !done)
+                s = hxq_snap_copy_step(sn, 4096, &done);
+            by_copy += s == HXQ_E_CORRUPT;
+            hxq_snap_close(sn);
+            dst.close(dst.ctx);
+            hxq_close(db);
+        }
+    }
+    hxtests_note("%d bytes changed: the feed refused %d, an ordered snapshot %d, a copy %d",
+                 tried, by_feed, by_iter, by_copy);
+    HXCHECK(tried > 100);
+    HXCHECK_EQ_INT(by_feed, tried);
+    HXCHECK_EQ_INT(by_iter, tried);
+    HXCHECK_EQ_INT(by_copy, tried);
 }
 
 HXTEST(records_swapped_or_moved)

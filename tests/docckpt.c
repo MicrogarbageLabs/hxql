@@ -14,6 +14,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "test_key.h"
 #include "hxq_doc.h"
 #include "hxq_doc_internal.h"
 #include "test_alloc.h"
@@ -37,6 +38,7 @@ static hxq_status open_both(const char *p, uint32_t flags, uint32_t ckpt,
     hxq_options o;
     hxq_status s;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = flags;
     o.checkpoint_bytes = ckpt;
     o.alloc = a;
@@ -204,7 +206,7 @@ static void step(hxq_db *db, hxq_docs *w, int *in_txn, int *syncs)
     }
 }
 
-HXTEST(docs_open_from_a_checkpoint_is_a_full_read, .timeout_ms = 300000)
+static void docs_open_from_a_checkpoint_is_a_full_read_body(void)
 {
     const char *p = test_path("docckpt1.db");
     char fastv[1 << 15];
@@ -232,6 +234,7 @@ HXTEST(docs_open_from_a_checkpoint_is_a_full_read, .timeout_ms = 300000)
                 {
                     hxq_options o;
                     hxq_options_init(&o);
+                    o.crypto = test_key;
                     o.flags = HXQ_OPEN_READONLY;
                     HXREQUIRE_EQ_INT(hxq_open(p, &o, &fdb), HXQ_OK);
                     from_ckpt += hxq__db_section(fdb, &so, &sl);
@@ -258,6 +261,17 @@ HXTEST(docs_open_from_a_checkpoint_is_a_full_read, .timeout_ms = 300000)
     hxtests_note("%d opens compared, %d of them from a checkpoint's collections",
                  compared, from_ckpt);
     HXCHECK(compared >= 100 && from_ckpt > compared / 2);
+}
+
+HXTEST(docs_open_from_a_checkpoint_is_a_full_read, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    docs_open_from_a_checkpoint_is_a_full_read_body();
+}
+
+HXTEST(docs_open_from_a_checkpoint_is_a_full_read_encrypted, .timeout_ms = 300000)
+{
+    tk_run(docs_open_from_a_checkpoint_is_a_full_read_body);
 }
 
 /* ---- saved indexes (7.0, milestone 43) ------------------------------------------------ */
@@ -306,7 +320,7 @@ static int built_now(const hxq_docs *d)
 /* As docs_open_from_a_checkpoint_is_a_full_read, with the writer saving
  * its built indexes (7.0): a fast open loads them, applies what followed,
  * and has exactly the indexes a build from the documents gives. */
-HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
+static void saved_indexes_are_what_a_build_gives_body(void)
 {
     const char *p = test_path("docckpt8.db");
     char fastv[1 << 15];
@@ -328,7 +342,7 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
                                    every, NULL, &db, &w),
                          HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-        HXCHECK_EQ_UINT(st.format_major, wide ? 10 : 7);
+        HXCHECK_EQ_UINT(st.format_major, test_key ? 11 : wide ? 10 : 7);
         for (i = 0; i < 1200; i++) {
             step(db, w, &in_txn, &syncs);
             if (i % 20 == 7 && !in_txn)
@@ -341,6 +355,7 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
                 {
                     hxq_options o;
                     hxq_options_init(&o);
+                    o.crypto = test_key;
                     o.flags = HXQ_OPEN_READONLY;
                     HXREQUIRE_EQ_INT(hxq_open(p, &o, &fdb), HXQ_OK);
                     HXREQUIRE_EQ_INT(hxq_docs_open(fdb, &fd), HXQ_OK);
@@ -372,6 +387,17 @@ HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
     hxtests_note("%d multikey indexes checked entry for entry", multi_checked);
     HXCHECK(wide_checked > 30 && multi_checked > 30);
     HXCHECK(compared >= 100 && loaded > 100 && same >= loaded);
+}
+
+HXTEST(saved_indexes_are_what_a_build_gives, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    saved_indexes_are_what_a_build_gives_body();
+}
+
+HXTEST(saved_indexes_are_what_a_build_gives_encrypted, .timeout_ms = 300000)
+{
+    tk_run(saved_indexes_are_what_a_build_gives_body);
 }
 
 /* A checkpoint's saved index spares the open the documents: the bytes it
@@ -435,6 +461,7 @@ static uint64_t open_and_query(uint32_t flags, uint64_t *size)
     int i;
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &ram;
     o.flags = flags;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -527,6 +554,7 @@ HXTEST(the_open_reads_the_section_once)
     int twice = 0, i;
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &ram;
     o.flags = HXQ_OPEN_SAVE_INDEXES;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -673,6 +701,7 @@ HXTEST(saved_section_golden)
     size_t at = 0;
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &ram;
     o.flags = HXQ_OPEN_SAVE_INDEXES;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -725,6 +754,7 @@ HXTEST(compound_saved_section_golden)
     size_t at = 0;
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &ram;
     o.flags = HXQ_OPEN_COMPOUND_INDEXES;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -846,6 +876,7 @@ HXTEST(bad_saved_entries_are_refused)
     uint8_t e[3 * 24];
     int i;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
@@ -882,7 +913,7 @@ HXTEST(bad_saved_entries_are_refused)
 /* Every allocation failing at a docs open that loads saved indexes:
  * HXQ_E_NOMEM, nothing left behind; and once it opens, the indexes are
  * what a build gives. */
-HXTEST(saved_index_open_allocation_failures, .timeout_ms = 120000)
+static void saved_index_open_allocation_failures_body(void)
 {
     const char *p = test_path("docckpt9.db");
     int once;
@@ -916,6 +947,7 @@ HXTEST(saved_index_open_allocation_failures, .timeout_ms = 120000)
             memset(&c, 0, sizeof c);
             c.fail_after = -1;
             hxq_options_init(&o);
+            o.crypto = test_key;
             o.flags = HXQ_OPEN_READONLY;
             o.alloc = &a;
             HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
@@ -942,6 +974,17 @@ HXTEST(saved_index_open_allocation_failures, .timeout_ms = 120000)
                      k, nomems);
         HXCHECK(k > 5 && nomems > 5);
     }
+}
+
+HXTEST(saved_index_open_allocation_failures, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    saved_index_open_allocation_failures_body();
+}
+
+HXTEST(saved_index_open_allocation_failures_encrypted, .timeout_ms = 120000)
+{
+    tk_run(saved_index_open_allocation_failures_body);
 }
 
 /* hxq_index_state, hxq_index_build and hxq_index_check (milestone 44):
@@ -1060,6 +1103,7 @@ HXTEST(index_check_finds_each_difference)
     hxq__dix *t;
     int i;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
@@ -1128,6 +1172,7 @@ HXTEST(index_build_and_check_allocation_failures)
                 memset(&c, 0, sizeof c);
                 c.fail_after = -1;
                 hxq_options_init(&o);
+                o.crypto = test_key;
                 o.flags = HXQ_OPEN_RAM;
                 o.alloc = &a;
                 HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -1216,7 +1261,7 @@ static void doc_write(hxq_docs *w)
  * a build from the documents gives, and the copy's checkpoint saves them,
  * so that an open from it loads them all. Without saved indexes (before
  * 7.0) a compaction keeps none. */
-HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
+static void compactions_keep_the_indexes_body(void)
 {
     const char *p = test_path("docckpt12.db");
     char want[1 << 15];
@@ -1231,7 +1276,7 @@ HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
         remove(p);
         rng = seed * 3266489917u;
         wide = seed > 6;
-        save = wide || seed % 3 != 0;
+        save = wide || seed % 3 != 0 || test_key; /* (11.0 saves them: 7.0 and more) */
         HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE |
                                           (wide   ? HXQ_OPEN_COMPOUND_INDEXES
                                            : save ? HXQ_OPEN_SAVE_INDEXES
@@ -1288,6 +1333,17 @@ HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
     HXCHECK(compactions > 100 && stepped > 30 && kept > 100 && loaded == kept);
 }
 
+HXTEST(compactions_keep_the_indexes, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    compactions_keep_the_indexes_body();
+}
+
+HXTEST(compactions_keep_the_indexes_encrypted, .timeout_ms = 300000)
+{
+    tk_run(compactions_keep_the_indexes_body);
+}
+
 /* 2000 documents in a RAM database through a counter, an index on n
  * built or not: the bytes a compaction reads. */
 static uint64_t compaction_reads(int built, uint64_t *docs_bytes)
@@ -1309,6 +1365,7 @@ static uint64_t compaction_reads(int built, uint64_t *docs_bytes)
     wrapped.close = cn_close;
     wrapped.ctx = &cn;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &wrapped;
     o.flags = HXQ_OPEN_SAVE_INDEXES;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -1378,6 +1435,7 @@ HXTEST(compaction_keeping_indexes_allocation_failures, .timeout_ms = 120000)
             memset(&c, 0, sizeof c);
             c.fail_after = -1;
             hxq_options_init(&o);
+            o.crypto = test_key;
             o.flags = HXQ_OPEN_RAM | HXQ_OPEN_SAVE_INDEXES;
             o.alloc = &a;
             HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -1491,6 +1549,7 @@ HXTEST(a_section_only_from_one_docs_handle)
     HXCHECK_EQ_INT(hxq_docs_close(w2), HXQ_OK);
     close_both(db, w);
     hxq_options_init(&o);
+    o.crypto = test_key;
     HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
     HXCHECK_EQ_INT(hxq__db_section(db, &so, &sl), 0);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &w), HXQ_OK);
@@ -1539,7 +1598,7 @@ HXTEST(number_ids_never_go_back)
 
 /* A compaction's checkpoint carries the collections too: a docs open
  * after it starts from them, and number ids still never go back. */
-HXTEST(a_compaction_carries_the_collections)
+static void a_compaction_carries_the_collections_body(void)
 {
     const char *p = test_path("docckpt7.db");
     hxq_db *db = NULL;
@@ -1562,6 +1621,17 @@ HXTEST(a_compaction_carries_the_collections)
     close_both(db, d);
 }
 
+HXTEST(a_compaction_carries_the_collections)
+{
+    test_key = NULL;
+    a_compaction_carries_the_collections_body();
+}
+
+HXTEST(a_compaction_carries_the_collections_encrypted)
+{
+    tk_run(a_compaction_carries_the_collections_body);
+}
+
 /* A shared reader that refreshes before it opens a docs handle: what the
  * store noted at its open is no longer all, and the docs open must not
  * use it. */
@@ -1578,6 +1648,7 @@ HXTEST(a_plain_refresh_before_a_docs_open)
     HXREQUIRE_EQ_INT(put(w, "c", "b", "{\"n\":2}"), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_SHARED;
     HXREQUIRE_EQ_INT(hxq_open(p, &o, &rdb), HXQ_OK); /* notes of "b" */
     HXREQUIRE_EQ_INT(put(w, "c", "c", "{\"n\":3}"), HXQ_OK);
@@ -1593,7 +1664,7 @@ HXTEST(a_plain_refresh_before_a_docs_open)
 
 /* ---- incremental refresh ------------------------------------------------------- */
 
-HXTEST(a_refresh_follows_the_notes, .timeout_ms = 300000)
+static void a_refresh_follows_the_notes_body(void)
 {
     const char *p = test_path("docckpt3.db");
     char at_sync[1 << 15];
@@ -1660,6 +1731,17 @@ HXTEST(a_refresh_follows_the_notes, .timeout_ms = 300000)
     wide = 0;
     hxtests_note("%d refreshes checked, %d kept a built index", refreshes, kept);
     HXCHECK(refreshes > 600 && kept > 100);
+}
+
+HXTEST(a_refresh_follows_the_notes, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    a_refresh_follows_the_notes_body();
+}
+
+HXTEST(a_refresh_follows_the_notes_encrypted, .timeout_ms = 300000)
+{
+    tk_run(a_refresh_follows_the_notes_body);
 }
 
 /* ---- allocation failure ---------------------------------------------------------- */
@@ -1793,6 +1875,7 @@ HXTEST(open_allocation_failures, .timeout_ms = 300000)
     {
         hxq_options o;
         hxq_options_init(&o);
+        o.crypto = test_key;
         HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
         HXCHECK_EQ_INT(hxq__db_section(db, &so, &sl), 1);
         hxq_close(db);

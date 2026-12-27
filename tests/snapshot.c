@@ -12,6 +12,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "test_key.h"
 #include "hxq_internal.h"
 #include "test_alloc.h"
 
@@ -187,6 +188,7 @@ static hxq_status open_ram(uint32_t compress_min, const hxq_allocator *a, hxq_db
 {
     hxq_options o;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM;
     o.compress_min = compress_min;
     o.alloc = a;
@@ -237,21 +239,43 @@ static void several_snapshots(uint32_t compress_min)
     hxq_close(db);
 }
 
-HXTEST(several_snapshots_against_models, .timeout_ms = 120000)
+static void several_snapshots_against_models_body(void)
 {
     rng = 3;
     several_snapshots(0);
 }
 
-HXTEST(several_snapshots_compressed, .timeout_ms = 120000)
+HXTEST(several_snapshots_against_models, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    several_snapshots_against_models_body();
+}
+
+HXTEST(several_snapshots_against_models_encrypted, .timeout_ms = 120000)
+{
+    tk_run(several_snapshots_against_models_body);
+}
+
+static void several_snapshots_compressed_body(void)
 {
     rng = 5;
     several_snapshots(32);
 }
 
+HXTEST(several_snapshots_compressed, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    several_snapshots_compressed_body();
+}
+
+HXTEST(several_snapshots_compressed_encrypted, .timeout_ms = 120000)
+{
+    tk_run(several_snapshots_compressed_body);
+}
+
 /* An iterator of a snapshot, half read, while writes go on: the rest is
  * still the snapshot's; and writes are not busy for it. */
-HXTEST(an_iterator_through_writes)
+static void an_iterator_through_writes_body(void)
 {
     hxq_db *db = NULL;
     hxq_snap *sn = NULL;
@@ -288,6 +312,17 @@ HXTEST(an_iterator_through_writes)
     HXREQUIRE_EQ_INT(hxq_snap_close(sn), HXQ_OK);
     db_matches(db, &now_m);
     hxq_close(db);
+}
+
+HXTEST(an_iterator_through_writes)
+{
+    test_key = NULL;
+    an_iterator_through_writes_body();
+}
+
+HXTEST(an_iterator_through_writes_encrypted)
+{
+    tk_run(an_iterator_through_writes_body);
 }
 
 HXTEST(rules)
@@ -345,6 +380,7 @@ HXTEST(rules)
     snprintf(path, sizeof path, "%s/sh.db", hxtests_dir());
     remove(path);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_CREATE;
     HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_put(db, "a", 1, "1", 1), HXQ_OK);
@@ -367,7 +403,7 @@ HXTEST(rules)
  * made); a write that cannot record a preimage writes nothing; a
  * snapshot's get_alloc and iterator may fail; every open snapshot stays
  * its model, and nothing leaks. */
-HXTEST(every_allocation_failing, .timeout_ms = 120000)
+static void every_allocation_failing_body(void)
 {
     int once;
     for (once = 0; once <= 1; once++) {
@@ -467,6 +503,17 @@ HXTEST(every_allocation_failing, .timeout_ms = 120000)
     }
 }
 
+HXTEST(every_allocation_failing, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    every_allocation_failing_body();
+}
+
+HXTEST(every_allocation_failing_encrypted, .timeout_ms = 120000)
+{
+    tk_run(every_allocation_failing_body);
+}
+
 /* ---- copies ------------------------------------------------------------------- */
 
 /* Open what a copy wrote (the handle takes dst over). */
@@ -475,6 +522,7 @@ static hxq_db *open_copy(hxq_storage *dst)
     hxq_options o;
     hxq_db *db = NULL;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = dst;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     return db;
@@ -495,6 +543,14 @@ static hxq_db *copy_in_steps(hxq_db *db, hxq_snap *sn, model *m, int writes)
             churn(db, m, (int)(rnd() % 6));
     }
     HXCHECK(steps >= 1);
+    if (test_key) { /* a salt of its own, so a key of its own: a nonce of one
+                       can meet the same nonce of the other */
+        uint8_t mine[HXQ_SALT_SIZE], theirs[HXQ_SALT_SIZE];
+        const uint64_t at = HXQ_HEADER_SIZE + HXQ_RECORD_HEADER_SIZE + 8;
+        HXREQUIRE_EQ_INT(dst.read(dst.ctx, at, mine, sizeof mine), 0);
+        HXREQUIRE_EQ_INT(hxq__db_read_bytes(db, at, theirs, sizeof theirs), HXQ_OK);
+        HXCHECK(memcmp(mine, theirs, sizeof mine) != 0);
+    }
     return open_copy(&dst);
 }
 
@@ -526,7 +582,7 @@ static void copies(uint32_t compress_min)
         cp = copy_in_steps(db, sn, &now_m, 1);
         snap_matches(db, sn, &snap_m[0]); /* still itself */
         db_matches(cp, &snap_m[0]);
-        HXCHECK_EQ_UINT(stats(cp).format_major, compress_min ? 5u : 4u);
+        HXCHECK_EQ_UINT(stats(cp).format_major, test_key ? 11u : compress_min ? 5u : 4u);
         HXCHECK(stats(cp).checkpoint_at > 0);
         if (synced) { /* a replica at the snapshot's position: catch it up */
             HXREQUIRE_EQ_INT(hxq_replica_pos(cp, &rp), HXQ_OK);
@@ -548,22 +604,44 @@ static void copies(uint32_t compress_min)
     hxq_close(db);
 }
 
-HXTEST(copies_are_their_snapshots_under_writes, .timeout_ms = 120000)
+static void copies_are_their_snapshots_under_writes_body(void)
 {
     rng = 31;
     copies(0);
 }
 
-HXTEST(copies_compressed, .timeout_ms = 120000)
+HXTEST(copies_are_their_snapshots_under_writes, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    copies_are_their_snapshots_under_writes_body();
+}
+
+HXTEST(copies_are_their_snapshots_under_writes_encrypted, .timeout_ms = 120000)
+{
+    tk_run(copies_are_their_snapshots_under_writes_body);
+}
+
+static void copies_compressed_body(void)
 {
     rng = 37;
     copies(64);
 }
 
+HXTEST(copies_compressed, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    copies_compressed_body();
+}
+
+HXTEST(copies_compressed_encrypted, .timeout_ms = 120000)
+{
+    tk_run(copies_compressed_body);
+}
+
 /* A copy of a replica's snapshot leaves out the replica's own position
  * (it has the snapshot's, or none); one of the database it came from
  * replicates on from there, for as long as the epoch lasts. */
-HXTEST(a_replica_from_a_copy_of_a_replica)
+static void a_replica_from_a_copy_of_a_replica_body(void)
 {
     hxq_db *p = NULL, *r = NULL, *cp;
     hxq_snap *sn = NULL;
@@ -591,6 +669,17 @@ HXTEST(a_replica_from_a_copy_of_a_replica)
     hxq_close(cp);
     hxq_close(p);
     hxq_close(r);
+}
+
+HXTEST(a_replica_from_a_copy_of_a_replica)
+{
+    test_key = NULL;
+    a_replica_from_a_copy_of_a_replica_body();
+}
+
+HXTEST(a_replica_from_a_copy_of_a_replica_encrypted)
+{
+    tk_run(a_replica_from_a_copy_of_a_replica_body);
 }
 
 HXTEST(copy_rules)
@@ -699,7 +788,7 @@ static uint32_t bound(char *b, int *none)
 
 /* The snapshot's ranges, prefixes and reverses against its model, with
  * writes (and so new preimages) after every step. */
-HXTEST(ordered_snapshot_ranges, .timeout_ms = 120000)
+static void ordered_snapshot_ranges_body(void)
 {
     hxq_db *db = NULL;
     int round;
@@ -768,9 +857,20 @@ HXTEST(ordered_snapshot_ranges, .timeout_ms = 120000)
     hxq_close(db);
 }
 
+HXTEST(ordered_snapshot_ranges, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    ordered_snapshot_ranges_body();
+}
+
+HXTEST(ordered_snapshot_ranges_encrypted, .timeout_ms = 120000)
+{
+    tk_run(ordered_snapshot_ranges_body);
+}
+
 /* Copies and ordered iterators with every allocation failing: a failed
  * step stops where it is and goes on; the copy comes out whole. */
-HXTEST(copies_with_allocations_failing, .timeout_ms = 120000)
+static void copies_with_allocations_failing_body(void)
 {
     int once;
     for (once = 0; once <= 1; once++) {
@@ -856,6 +956,17 @@ HXTEST(copies_with_allocations_failing, .timeout_ms = 120000)
     }
 }
 
+HXTEST(copies_with_allocations_failing, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    copies_with_allocations_failing_body();
+}
+
+HXTEST(copies_with_allocations_failing_encrypted, .timeout_ms = 120000)
+{
+    tk_run(copies_with_allocations_failing_body);
+}
+
 /* A storage that counts the bytes read through it. */
 typedef struct counted
 {
@@ -896,7 +1007,7 @@ static void cn_close(void *ctx)
 }
 
 /* A copy opens from its checkpoint: big values are never read. */
-HXTEST(a_copy_opens_from_its_checkpoint)
+static void a_copy_opens_from_its_checkpoint_body(void)
 {
     static uint8_t v[2000];
     hxq_db *db = NULL, *cp = NULL;
@@ -928,6 +1039,7 @@ HXTEST(a_copy_opens_from_its_checkpoint)
     wrapped.close = cn_close;
     wrapped.ctx = &cn;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &wrapped;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &cp), HXQ_OK);
     hxtests_note("the copy: %lu bytes, %lu read to open it", (unsigned long)size,
@@ -936,6 +1048,17 @@ HXTEST(a_copy_opens_from_its_checkpoint)
     HXCHECK_EQ_UINT(hxq_count(cp), 40);
     hxq_close(cp);
     hxq_close(db);
+}
+
+HXTEST(a_copy_opens_from_its_checkpoint)
+{
+    test_key = NULL;
+    a_copy_opens_from_its_checkpoint_body();
+}
+
+HXTEST(a_copy_opens_from_its_checkpoint_encrypted)
+{
+    tk_run(a_copy_opens_from_its_checkpoint_body);
 }
 
 /* Prefixes that end in 0xFF bytes (no next prefix: up to the end), and a

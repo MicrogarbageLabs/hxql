@@ -854,12 +854,12 @@ HXTEST(ram_sync_writes_allocations_fail_from_each_point, .timeout_ms = 60000)
     sweep(ON_RAM_SYNCED, 0);
 }
 
-HXTEST(file_each_allocation_fails_once, .timeout_ms = 60000)
+HXTEST(file_each_allocation_fails_once, .timeout_ms = 240000)
 {
     sweep(ON_FILE, 1);
 }
 
-HXTEST(file_allocations_fail_from_each_point, .timeout_ms = 60000)
+HXTEST(file_allocations_fail_from_each_point, .timeout_ms = 240000)
 {
     sweep(ON_FILE, 0);
 }

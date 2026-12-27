@@ -12,6 +12,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "test_key.h"
 #include "hxq_internal.h"
 #include "test_alloc.h"
 #include "flash_sim.h"
@@ -255,6 +256,7 @@ static hxq_status open_db(flash_sim *f, uint32_t ckpt, hxq_storage *st, hxq_db *
     if (s != HXQ_OK)
         return s;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = st;
     o.checkpoint_bytes = ckpt;
     s = hxq_open(NULL, &o, db);
@@ -291,7 +293,7 @@ static int db_is(hxq_db *db, const slot *m)
     return hxq_count(db) == live;
 }
 
-HXTEST(hxql_on_flash, .timeout_ms = 120000)
+static void hxql_on_flash_body(void)
 {
     static slot m[NK], saved[NK];
     flash_sim f;
@@ -357,6 +359,17 @@ HXTEST(hxql_on_flash, .timeout_ms = 120000)
     HXCHECK_EQ_INT(f.violations, 0);
     hxtests_note("%d reopens", reopens);
     flash_free(&f);
+}
+
+HXTEST(hxql_on_flash, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    hxql_on_flash_body();
+}
+
+HXTEST(hxql_on_flash_encrypted, .timeout_ms = 120000)
+{
+    tk_run(hxql_on_flash_body);
 }
 
 /* ---- power cuts --------------------------------------------------------------- */
@@ -468,7 +481,7 @@ static int cut_run(long cut, uint32_t seed, int *beyond_sync)
     return came;
 }
 
-HXTEST(power_cuts_at_every_operation, .timeout_ms = 300000)
+static void power_cuts_at_every_operation_body(void)
 {
     uint32_t seed;
     int runs = 0, beyond = 0;
@@ -479,6 +492,17 @@ HXTEST(power_cuts_at_every_operation, .timeout_ms = 300000)
     }
     hxtests_note("%d cuts, %d of them kept writes past the last sync", runs, beyond);
     HXCHECK(runs > 500);
+}
+
+HXTEST(power_cuts_at_every_operation, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    power_cuts_at_every_operation_body();
+}
+
+HXTEST(power_cuts_at_every_operation_encrypted, .timeout_ms = 300000)
+{
+    tk_run(power_cuts_at_every_operation_body);
 }
 
 /* ---- wear ------------------------------------------------------------------- */
@@ -617,6 +641,7 @@ static int fill_bank(uint32_t compress_min)
     ops = flash_ops(&f);
     HXREQUIRE_EQ_INT(hxq_storage_flash(&ops, NULL, &st), HXQ_OK);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.compress_min = compress_min;
     o.checkpoint_bytes = HXQ_CHECKPOINT_NEVER;
@@ -660,6 +685,8 @@ HXTEST(a_bank_holds_more_compressed)
 static void churn(hxq_db *db, int rounds)
 {
     int i;
+    if (test_key)
+        rounds /= 2; /* (a sealed record is twice as long: the same bank fills) */
     for (i = 0; i < rounds; i++) {
         char k[16], v[24];
         sprintf(k, "k%d", i % NK);
@@ -720,7 +747,7 @@ static hxq_status compact_flash_steps(hxq_db *db, hxq_storage *cur, uint64_t bud
     return s;
 }
 
-HXTEST(compaction_into_the_other_bank)
+static void compaction_into_the_other_bank_body(void)
 {
     flash_sim f;
     hxq_storage st;
@@ -762,6 +789,17 @@ HXTEST(compaction_into_the_other_bank)
     hxq_close(db);
     HXCHECK_EQ_INT(f.violations, 0);
     flash_free(&f);
+}
+
+HXTEST(compaction_into_the_other_bank)
+{
+    test_key = NULL;
+    compaction_into_the_other_bank_body();
+}
+
+HXTEST(compaction_into_the_other_bank_encrypted)
+{
+    tk_run(compaction_into_the_other_bank_body);
 }
 
 HXTEST(other_bank_arguments)
@@ -854,7 +892,7 @@ static int cut_compaction(long k, int second, int stepped, int *old_bank, int *n
     return came;
 }
 
-HXTEST(compaction_cut_at_every_operation, .timeout_ms = 300000)
+static void compaction_cut_at_every_operation_body(void)
 {
     int second, stepped;
     for (stepped = 0; stepped < 2; stepped++) /* whole, and in steps of 300 bytes */
@@ -868,6 +906,17 @@ HXTEST(compaction_cut_at_every_operation, .timeout_ms = 300000)
                          old_bank, new_bank);
             HXCHECK(old_bank > 10 && new_bank > 0);
         }
+}
+
+HXTEST(compaction_cut_at_every_operation, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    compaction_cut_at_every_operation_body();
+}
+
+HXTEST(compaction_cut_at_every_operation_encrypted, .timeout_ms = 300000)
+{
+    tk_run(compaction_cut_at_every_operation_body);
 }
 
 /* A cut-back inside logical block 0 of a committed bank copies the block:
@@ -1032,7 +1081,7 @@ static const char *query_ids(hxq_docs *d, const char *text)
     return out;
 }
 
-HXTEST(documents_on_flash)
+static void documents_on_flash_body(void)
 {
     flash_sim f;
     hxq_storage st, next;
@@ -1077,6 +1126,17 @@ HXTEST(documents_on_flash)
     hxq_close(db);
     HXCHECK_EQ_INT(f.violations, 0);
     flash_free(&f);
+}
+
+HXTEST(documents_on_flash)
+{
+    test_key = NULL;
+    documents_on_flash_body();
+}
+
+HXTEST(documents_on_flash_encrypted)
+{
+    tk_run(documents_on_flash_body);
 }
 #endif
 

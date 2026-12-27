@@ -8,7 +8,7 @@ vendored in `third_party/monocypher`), no global
 mutable state, no threads; every allocation goes through allocator hooks and
 every byte of I/O through a storage interface, so it fits embedded targets.
 
-**Status:** twenty-four phases are done.
+**Status:** twenty-five phases are done.
 
 1. **The store:** open, put, get, get_alloc, delete, exists, count,
    iteration, sync, stats and close, on the RAM or file storage adapters
@@ -90,6 +90,13 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     `end > start`, `price * qty >= 100`, `sum(price * qty)`, `group by
     floor(t / 3600) as hour`, `max(temp) - min(temp) as spread`; exact,
     rounded once ([examples/doc_hourly.c](examples/doc_hourly.c)).
+22. **Encryption at rest** (format 11.0): with a key, keys, values,
+    documents, checkpoints and saved indexes are encrypted and
+    authenticated (ChaCha20-Poly1305, from Monocypher); a wrong key is
+    `HXQ_E_KEY`, a changed byte `HXQ_E_CORRUPT`, never other data. A
+    compaction encrypts, decrypts or rekeys a database; shared readers,
+    snapshots, the feed, replicas, flash and the tool all work encrypted
+    ([examples/kv_encrypted.c](examples/kv_encrypted.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -330,6 +337,37 @@ pos=$(hxql replica.db replica-pos)        # empty the first time: a full copy
 hxql primary.db feed $pos | ssh host hxql replica.db apply
 ```
 
+## Encrypted at rest
+
+Give a key, and a random source for the salts and nonces a writer draws
+(`hxq_random_os` where there is an OS; a read-only open needs none):
+
+```c
+hxq_crypto key = { {0}, hxq_random_os, NULL };
+memcpy(key.key, my_32_byte_key, 32);   /* from a key store, or a KDF */
+hxq_options_init(&o);
+o.flags = HXQ_OPEN_CREATE;
+o.crypto = &key;                       /* copied; wiped at the close */
+hxq_open("secret.db", &o, &db);        /* a new database: format 11.0 */
+```
+
+Every key and value (with documents, checkpoints and the indexes they
+save) is then encrypted and authenticated, each copy of the database
+under a key of its own derived from yours. Opening with another key, or
+none, is `HXQ_E_KEY`; a byte changed in the file is `HXQ_E_CORRUPT`, never
+other data. What is not hidden: the record headers (how many records,
+their sizes and kinds) and when the file was synced; and someone who can
+write the file can cut it back to an earlier synced state. A compaction
+changes the key, or encrypts or decrypts the database:
+
+```c
+hxq_compact_crypto(db, &new_key);   /* NULL: decrypt */
+hxq_compact(db);                    /* the database goes on under new_key */
+```
+
+The cipher is [Monocypher](https://monocypher.org)'s, vendored in
+`third_party/monocypher` (see its README); hxql writes no cipher of its own.
+
 ## On flash
 
 Describe the flash with an `hxq_flash` (its read, program and erase
@@ -390,6 +428,11 @@ hxql my.db namespaces                # the namespaces, with their counts
 hxql --shared my.db keys             # beside a running writer
 hxql my.db feed [POS]                # committed, synced changes, as JSON lines
 hxql replica.db apply < changes      # ... applied to a replica
+hxql --key-file k my.db put a b      # encrypted (11.0): k holds 32 bytes, or 64 hex digits
+hxql --key-file k my.db info         # "encrypted yes"; a wrong key: exit 1
+hxql --key-file k plain.db encrypt   # compact into a copy under k
+hxql --key-file k --new-key-file k2 my.db rekey
+hxql --key-file k my.db decrypt
 ```
 
 Built with documents (the default), it works on them too:
@@ -439,8 +482,9 @@ or `#N`. `hxql --help` lists the rest.
 ## Using it
 
 Nothing in the Makefile is needed: add `include/` to your include path and
-compile `src/*.c`, plus `src/hxds_avlhash.c`, `src/hxds_avl_core.c` and
-`src/hxds_tree.c` from hxds (a sibling checkout at `../hxds`, or `HXDS=path`) with
+compile `src/*.c` and `third_party/monocypher/monocypher.c`, plus
+`src/hxds_avlhash.c`, `src/hxds_avl_core.c` and `src/hxds_tree.c` from hxds
+(a sibling checkout at `../hxds`, or `HXDS=path`) with
 `-I../hxds/include -I../hxds/src`.
 
 ## Building and testing

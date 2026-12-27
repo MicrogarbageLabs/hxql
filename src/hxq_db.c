@@ -2723,10 +2723,24 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
 
     o.alloc = &db->mem.a;
     o.storage = nst;
+    o.crypto = db->has_cfg ? &db->cfg : NULL;
     s = hxq_open(NULL, &o, &n);
+    if (s == HXQ_E_KEY && o.crypto) { /* a decrypting compaction's copy? */
+        o.crypto = NULL;
+        if (hxq_open(NULL, &o, &n) != HXQ_OK)
+            n = NULL; /* (no: the key it needs is not this one) */
+        else
+            s = HXQ_OK;
+    }
     if (s != HXQ_OK) {
         nst->close(nst->ctx);
         return s;
+    }
+    { /* the new file's key (its own salt), or none */
+        crypt cr = db->cr;
+        db->cr = n->cr;
+        n->cr = cr;
+        db->nonce_ok = 0;
     }
     st = db->st, ix = db->ix, end = db->end, major = db->major;
     db->st = n->st, db->ix = n->ix, db->end = n->end, db->major = n->major;
@@ -2819,6 +2833,17 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
         return s;
     if (mend <= db->end)
         return HXQ_OK; /* nothing synced since */
+    if (db->major >= HXQ_FORMAT_ENCRYPTED && !db->cr.on) {
+        /* opened before its creation was synced: its KEY record now */
+        old = db->end;
+        db->end = mend;
+        s = key_check(db);
+        if (s == HXQ_OK && db->end == HXQ_HEADER_SIZE)
+            s = HXQ_E_CORRUPT; /* (a marker, but no KEY record before it) */
+        db->end = old;
+        if (s != HXQ_OK)
+            return s;
+    }
 
     /* Check it all, counting the puts, and make room: after that, applying
      * it cannot fail for memory. */
@@ -3274,6 +3299,7 @@ struct hxq_snap
         uint16_t major;
         hxq__section_fn sec; /* its checkpoint's documents section, or NULL */
         void *sec_ctx;
+        crypt cr;         /* an encrypted database's copy: its own salt */
     } copy;
 };
 
@@ -3386,8 +3412,8 @@ hxq_status hxq_snapshot(hxq_db *db, hxq_snap **out)
     if (!out)
         return HXQ_E_INVALID;
     *out = NULL;
-    if (!db || db->cr.on)
-        return HXQ_E_INVALID; /* (encrypted: not yet, milestone 60) */
+    if (!db)
+        return HXQ_E_INVALID;
     if (db->failed)
         return HXQ_E_IO;
     if (db->txn)
@@ -3667,21 +3693,14 @@ static hxq_status snap_ord_one(hxq_iter *it)
             ahave = 0;
     }
     {
-        uint64_t off = ahave ? aoff : boff, kat = off + HXQ_RECORD_HEADER_SIZE;
-        uint32_t crc;
+        uint64_t off = ahave ? aoff : boff;
         s = read_header(db, off, it->hdr, &it->r);
         if (s == HXQ_OK && it->r.op != HXQ_OP_PUT)
             s = HXQ_E_CORRUPT;
-        if (s != HXQ_OK)
-            return s;
-        crc = hxq__crc32c(0, it->hdr, 16);
-        s = crc_span(db, kat, it->r.klen, it->key, &crc);
         if (s == HXQ_OK)
-            s = crc_span(db, kat + it->r.klen, it->r.vlen, NULL, &crc);
+            s = rec_check(db, off, it->hdr, &it->r, it->key);
         if (s != HXQ_OK)
             return s;
-        if (crc != it->r.crc)
-            return HXQ_E_CORRUPT;
         it->cur = off;
         memcpy(it->last, it->key, it->r.klen);
         it->lastlen = it->r.klen;
@@ -4193,17 +4212,18 @@ static hxq_status cp_delete(hxq_db *db, uint32_t klen)
 }
 
 /*
- * The live PUT at `off` onto the copy as it is stored (compressed or not,
- * with its expiry), but sealed as the copy's records are: decrypted from
- * the old log, if it is encrypted; encrypted under the copy's key, if it
- * is. The record is checked whole first (CRC, tag), and its stored value
- * read into memory taken before anything is appended. *svlen: the new
- * record's vlen.
+ * The live PUT at `off` onto a copy (dst, its size *at) as it is stored
+ * (compressed or not, with its expiry), but sealed as the copy's records
+ * are (cfg, cr): decrypted from the log, if it is encrypted; encrypted
+ * under the copy's key, if it is. The record is checked whole first (CRC,
+ * tag), its key decrypted in db->keybuf already, and its stored value read
+ * into memory taken before anything is appended. *svlen: the new record's
+ * vlen.
  */
-static hxq_status cp_reseal(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
-                            const hxq_record *r, uint32_t *svlen)
+static hxq_status reseal(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                         const hxq_record *r, const hxq_crypto *cfg, crypt *cr,
+                         hxq_storage *dst, uint64_t *at, uint32_t *svlen)
 {
-    compaction *c = &db->cp;
     uint32_t own = r->vlen - r->seal;
     size_t cap = own ? own : 1;
     uint8_t *val;
@@ -4217,15 +4237,23 @@ static hxq_status cp_reseal(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECO
     s = st_read(db, off + HXQ_RECORD_HEADER_SIZE + r->klen, val, own);
     if (s == HXQ_OK)
         s = pay_xor(db, off, r, r->klen, val, own);
-    sink.dst = &c->dst;
-    sink.at = &c->at;
+    sink.dst = dst;
+    sink.at = at;
     if (s == HXQ_OK)
-        s = write_record(&c->cfg, &c->cr, dst_put, &sink, c->at, HXQ_OP_PUT, r->flags, 0,
-                         db->keybuf, r->klen, NULL, 0, val, own);
+        s = write_record(cfg, cr, dst_put, &sink, *at, HXQ_OP_PUT, r->flags, 0, db->keybuf,
+                         r->klen, NULL, 0, val, own);
     hxq__wipe(val, own);
     hxq__free(&db->mem, val, cap);
-    *svlen = own + (c->cr.on ? HXQ_SEAL : 0);
+    *svlen = own + (cr->on ? HXQ_SEAL : 0);
     return s;
+}
+
+/* reseal onto a compaction's copy. */
+static hxq_status cp_reseal(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                            const hxq_record *r, uint32_t *svlen)
+{
+    compaction *c = &db->cp;
+    return reseal(db, off, hdr, r, &c->cfg, &c->cr, &c->dst, &c->at, svlen);
 }
 
 /*
@@ -4580,7 +4608,15 @@ static void snap_copy_drop(hxq_snap *sn)
         return;
     drop_index(sn->db, sn->copy.nix);
     sn->copy.dst.truncate(sn->copy.dst.ctx, 0); /* best effort: given back empty */
+    hxq__wipe(&sn->copy.cr, sizeof sn->copy.cr);
     memset(&sn->copy, 0, sizeof sn->copy);
+}
+
+/* Key reads of an encrypted snapshot's copy (ctx: the snapshot). */
+static hxq_status snap_key_read(void *ctx, uint64_t off, uint32_t pos, void *buf, uint32_t n)
+{
+    hxq_snap *sn = (hxq_snap *)ctx;
+    return log_key_read(&sn->copy.dst, &sn->copy.cr, off, pos, buf, n);
 }
 
 static int is_poskey(const uint8_t *k, uint32_t kl)
@@ -4591,8 +4627,9 @@ static int is_poskey(const uint8_t *k, uint32_t kl)
 hxq_status hxq_snap_copy_begin(hxq_snap *sn, const hxq_storage *dst)
 {
     hxq_db *db;
-    uint8_t hdr[HXQ_HEADER_SIZE];
+    uint8_t hdr[HXQ_HEADER_SIZE + HXQ_KEY_SIZE];
     uint64_t size = 1, here = 0;
+    size_t hlen = HXQ_HEADER_SIZE;
     hxq_status s;
     if (!sn || !dst || !dst->read || !dst->append || !dst->size || !dst->sync ||
         !dst->truncate || !dst->close)
@@ -4608,18 +4645,32 @@ hxq_status hxq_snap_copy_begin(hxq_snap *sn, const hxq_storage *dst)
     if (size != 0)
         return HXQ_E_INVALID;
     sn->copy.dst = *dst;
-    s = new_index(db, key_read_from, &sn->copy.dst, &sn->copy.nix);
+    if (db->cr.on) { /* encrypted as the database is, under a salt of its own */
+        s = crypt_new(&db->cfg, &sn->copy.cr);
+        if (s != HXQ_OK) {
+            memset(&sn->copy, 0, sizeof sn->copy);
+            return s;
+        }
+    }
+    s = db->cr.on ? new_index(db, snap_key_read, sn, &sn->copy.nix)
+                  : new_index(db, key_read_from, &sn->copy.dst, &sn->copy.nix);
     if (s != HXQ_OK) {
+        hxq__wipe(&sn->copy.cr, sizeof sn->copy.cr);
         memset(&sn->copy, 0, sizeof sn->copy);
         return s;
     }
     /* the records as they are: a compressing database's copy is 5.0 */
     sn->copy.major = db->major >= HXQ_FORMAT_COMPRESSED ? db->major : HXQ_FORMAT_MAJOR;
     hxq__header_encode(hdr, sn->copy.major);
-    s = dst_append(&sn->copy.dst, hdr, sizeof hdr, &here);
+    if (db->cr.on) {
+        key_record(&sn->copy.cr, hdr + HXQ_HEADER_SIZE);
+        hlen += HXQ_KEY_SIZE;
+    }
+    s = dst_append(&sn->copy.dst, hdr, hlen, &here);
     if (s != HXQ_OK) {
         drop_index(db, sn->copy.nix);
         sn->copy.dst.truncate(sn->copy.dst.ctx, 0);
+        hxq__wipe(&sn->copy.cr, sizeof sn->copy.cr);
         memset(&sn->copy, 0, sizeof sn->copy);
         return s;
     }
@@ -4639,6 +4690,7 @@ static hxq_status snap_copy_record(hxq_snap *sn, uint64_t *size)
     uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
     hxq_record r;
     uint64_t off = sn->copy.pos, live, rec = sn->copy.at;
+    uint32_t sv = 0;
     hxq_status s = read_header(db, off, hdr, &r);
     if (s != HXQ_OK)
         return s;
@@ -4650,6 +4702,8 @@ static hxq_status snap_copy_record(hxq_snap *sn, uint64_t *size)
     if (r.op != HXQ_OP_PUT)
         return HXQ_OK;
     s = st_read(db, off + HXQ_RECORD_HEADER_SIZE, db->keybuf, r.klen);
+    if (s == HXQ_OK)
+        s = pay_xor(db, off, &r, 0, db->keybuf, r.klen); /* (checked when copied) */
     if (s == HXQ_OK)
         s = snap_find(sn, db->keybuf, r.klen, &live);
     if (s == HXQ_NOT_FOUND || (s == HXQ_OK && live != off))
@@ -4670,7 +4724,10 @@ static hxq_status snap_copy_record(hxq_snap *sn, uint64_t *size)
     s = hxq__index_reserve(sn->copy.nix, hxq__index_count(sn->copy.nix) + 1);
     if (s != HXQ_OK)
         return s; /* nothing appended */
-    s = copy_record(db, off, hdr, &r, &sn->copy.dst, &sn->copy.at);
+    sv = r.vlen;
+    s = db->cr.on ? reseal(db, off, hdr, &r, &db->cfg, &sn->copy.cr, &sn->copy.dst,
+                           &sn->copy.at, &sv)
+                  : copy_record(db, off, hdr, &r, &sn->copy.dst, &sn->copy.at);
     if (s != HXQ_OK) {
         if (s == HXQ_E_NOMEM && sn->copy.at != rec) { /* cut back: retried next step */
             if (sn->copy.dst.truncate(sn->copy.dst.ctx, rec) != 0)
@@ -4679,7 +4736,7 @@ static hxq_status snap_copy_record(hxq_snap *sn, uint64_t *size)
         }
         return s;
     }
-    return hxq__index_put(sn->copy.nix, db->keybuf, r.klen, rec, r.vlen);
+    return hxq__index_put(sn->copy.nix, db->keybuf, r.klen, rec, sv);
 }
 
 /* The end: the position key (a synced snapshot), a checkpoint, a marker,
@@ -4698,16 +4755,14 @@ static hxq_status snap_copy_finish(hxq_snap *sn)
         hxq__put_u64(val, sn->epoch);
         hxq__put_u64(val + 8, sn->end);
         s = hxq__index_reserve(sn->copy.nix, hxq__index_count(sn->copy.nix) + 1);
+        sink.dst = &sn->copy.dst;
+        sink.at = &sn->copy.at;
         if (s == HXQ_OK)
-            s = hxq__record_encode(buf, HXQ_OP_PUT, SNAP_POSKEY, sizeof SNAP_POSKEY, val, 16);
+            s = write_record(&db->cfg, &sn->copy.cr, dst_put, &sink, sn->copy.at, HXQ_OP_PUT, 0,
+                             0, SNAP_POSKEY, sizeof SNAP_POSKEY, NULL, 0, val, 16);
         if (s == HXQ_OK)
-            s = dst_append(&sn->copy.dst, buf, HXQ_RECORD_HEADER_SIZE, &sn->copy.at);
-        if (s == HXQ_OK)
-            s = dst_append(&sn->copy.dst, SNAP_POSKEY, sizeof SNAP_POSKEY, &sn->copy.at);
-        if (s == HXQ_OK)
-            s = dst_append(&sn->copy.dst, val, 16, &sn->copy.at);
-        if (s == HXQ_OK)
-            s = hxq__index_put(sn->copy.nix, SNAP_POSKEY, sizeof SNAP_POSKEY, rec, 16);
+            s = hxq__index_put(sn->copy.nix, SNAP_POSKEY, sizeof SNAP_POSKEY, rec,
+                               16 + (sn->copy.cr.on ? HXQ_SEAL : 0));
         if (s == HXQ_OK)
             sn->copy.keys++;
     }
@@ -4718,7 +4773,8 @@ static hxq_status snap_copy_finish(hxq_snap *sn)
         /* not the store's documents section, which describes now: the
          * snapshot's, when a document snapshot gives one */
         s = ckpt_write(db, sn->copy.nix, ck, db->last_txn, dst_put, &sink, &cksize,
-                       sn->copy.sec, sn->copy.sec_ctx, NULL, NULL);
+                       sn->copy.sec, sn->copy.sec_ctx, sn->copy.cr.on ? &db->cfg : NULL,
+                       sn->copy.cr.on ? &sn->copy.cr : NULL);
         if (s == HXQ_E_TOO_LARGE) { /* nothing written: opens scan */
             s = HXQ_OK;
             ck = 0;
@@ -4748,6 +4804,7 @@ static hxq_status snap_copy_finish(hxq_snap *sn)
         return s;
     }
     drop_index(db, sn->copy.nix); /* done: the copy is the caller's, whole and synced */
+    hxq__wipe(&sn->copy.cr, sizeof sn->copy.cr);
     memset(&sn->copy, 0, sizeof sn->copy);
     return HXQ_OK;
 }
@@ -4873,6 +4930,22 @@ hxq_status hxq__db_read_bytes(hxq_db *db, uint64_t off, void *buf, size_t n)
     if (off > db->end || n > db->end - off)
         return HXQ_E_CORRUPT;
     return st_read(db, off, buf, n);
+}
+
+hxq_status hxq__db_rec_check(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                             const hxq_record *r, uint8_t *key)
+{
+    if (db->failed)
+        return HXQ_E_IO;
+    if (off < HXQ_HEADER_SIZE || off > db->end ||
+        HXQ_RECORD_HEADER_SIZE + (uint64_t)r->klen + r->vlen > db->end - off)
+        return HXQ_E_CORRUPT;
+    if (r->op == HXQ_OP_CHECKPOINT) { /* its CRC: its seal is ckpt_read's to check */
+        hxq_record c = *r;
+        c.seal = 0;
+        return rec_check(db, off, hdr, &c, NULL);
+    }
+    return rec_check(db, off, hdr, r, key);
 }
 
 hxq_status hxq__db_record_key(hxq_db *db, uint64_t off, int *op, uint8_t *key,

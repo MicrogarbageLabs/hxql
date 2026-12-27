@@ -91,17 +91,25 @@ its milestones in order, one commit each.
   (`qv`), computed items in the canonical form; `tests/query.c` runs them
   and computed projection items against it, `tests/dindex.c` pins that
   only plain paths take the aggregate plans.
-- Encryption at rest (format 11.0, milestone 59): `tests/crypto.c` checks
-  the cipher (`src/hxq_crypto.c`: RFC 8439's AEAD over Monocypher)
-  against RFC 8439's vectors and tags pinned from another implementation; `tests/encrypt.c` runs a model on an
-  encrypted database (no key or value in the file's bytes, no nonce twice),
-  every byte of a small image changed (again with its CRC made right: only
-  the tag can tell), the wrong key, swapped records, compactions that
-  encrypt, decrypt and rekey; `tests/format.c` pins 11.0 bytes made apart
-  from hxql too; `tests/crash.c` and `tests/nomem.c` (`ON_FILE_ENCRYPTED`)
-  cover it. A record's reads decrypt through `pay_xor`, its whole checks
-  go through `rec_check` (CRC, then tag), and every write through
-  `write_record`: a new read or write of records uses them.
+- Encryption at rest (format 11.0, milestones 59-60): `tests/crypto.c`
+  checks the cipher (`src/hxq_crypto.c`: RFC 8439's AEAD over Monocypher)
+  against RFC 8439's vectors and tags pinned from another implementation;
+  `tests/encrypt.c` runs a model on an encrypted database (no key or value
+  in the file's bytes, no nonce twice), every byte of a small image
+  changed (again with its CRC made right: only the tag can tell), the
+  wrong key, swapped records, compactions that encrypt, decrypt and rekey;
+  `tests/format.c` pins 11.0 bytes made apart from hxql too;
+  `tests/crash.c` and `tests/nomem.c` (`ON_FILE_ENCRYPTED`) cover it.
+  Everything on top runs encrypted too: `tests/test_key.h` gives a
+  suite's opens `o.crypto = test_key` (NULL unless a test runs encrypted),
+  and the model tests of `shared`, `feed`, `replica`, `snapshot`,
+  `flash`, `docs`, `docckpt`, `docshared`, `docsnap` and `crash` each have
+  an `_encrypted` twin (the body a function, run again through `tk_run`);
+  a new model test there gets one. A record's reads decrypt through
+  `pay_xor`, its whole checks go through `rec_check` (CRC, then tag;
+  `hxq__db_rec_check` outside `src/hxq_db.c`), and every write through
+  `write_record` (a copy's re-sealed records through `reseal`): a new read
+  or write of records uses them.
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`

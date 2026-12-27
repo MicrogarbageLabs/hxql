@@ -9,6 +9,8 @@
 #define HXTESTS_IMPLEMENTATION
 #include "hxtests.h"
 
+#include "hxql.h"
+#include "test_key.h"
 #include "hxq_doc.h"
 #include "hxq_doc_internal.h"
 #include "test_alloc.h"
@@ -32,6 +34,7 @@ static hxq_db *open_ram(void)
     hxq_options o;
     hxq_db *db = NULL;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     return db;
@@ -91,7 +94,7 @@ static const char *list(hxq_docs *d)
 
 /* ---- basics ------------------------------------------------------------------------- */
 
-HXTEST(put_get_delete)
+static void put_get_delete_body(void)
 {
     hxq_db *db = open_ram();
     hxq_docs *d = docs_of(db);
@@ -134,6 +137,17 @@ HXTEST(put_get_delete)
     HXCHECK_EQ_STR(getj(d, "people", "ann"), "{\"age\":32,\"name\":\"Ann\"}");
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+HXTEST(put_get_delete)
+{
+    test_key = NULL;
+    put_get_delete_body();
+}
+
+HXTEST(put_get_delete_encrypted)
+{
+    tk_run(put_get_delete_body);
 }
 
 /* docs/FORMAT.md's example, as the KV store holds it. */
@@ -213,8 +227,8 @@ HXTEST(number_ids)
     uint64_t id = 0;
     uint8_t raw[8];
     char *j = NULL;
-
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_CREATE;
     HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
     d = docs_of(db);
@@ -257,8 +271,8 @@ HXTEST(collections_made_listed_dropped)
     hxq_docs *d;
     char id[16];
     int i;
-
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_CREATE;
     HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
     d = docs_of(db);
@@ -476,6 +490,7 @@ HXTEST(scans_through_the_ordered_index)
     st.close = cn_close;
     st.ctx = &cs;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     d = docs_of(db);
@@ -549,7 +564,7 @@ HXTEST(scans_through_the_ordered_index)
 /* Documents written and deleted between the steps of a compaction: after
  * the switch, every document, every collection's count and an indexed
  * query are the model's. */
-HXTEST(compaction_in_steps)
+static void compaction_in_steps_body(void)
 {
     hxq_db *db = open_ram();
     hxq_docs *d = docs_of(db);
@@ -656,13 +671,25 @@ HXTEST(compaction_in_steps)
     hxq_close(db);
 }
 
-HXTEST(read_only_databases)
+HXTEST(compaction_in_steps)
+{
+    test_key = NULL;
+    compaction_in_steps_body();
+}
+
+HXTEST(compaction_in_steps_encrypted)
+{
+    tk_run(compaction_in_steps_body);
+}
+
+static void read_only_databases_body(void)
 {
     const char *p = test_path("ro.db");
     hxq_options o;
     hxq_db *db = NULL;
     hxq_docs *d;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_CREATE;
     HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
     d = docs_of(db);
@@ -678,6 +705,17 @@ HXTEST(read_only_databases)
     HXCHECK_EQ_STR(list(d), "c:1,"); /* the failed writes left no trace */
     hxq_docs_close(d);
     hxq_close(db);
+}
+
+HXTEST(read_only_databases)
+{
+    test_key = NULL;
+    read_only_databases_body();
+}
+
+HXTEST(read_only_databases_encrypted)
+{
+    tk_run(read_only_databases_body);
 }
 
 /* ---- a random run against a model ------------------------------------------------------------ */
@@ -752,7 +790,7 @@ static void check_model(hxq_docs *d, mcoll *m)
     }
 }
 
-HXTEST(random_against_model, .timeout_ms = 120000)
+static void random_against_model_body(void)
 {
     const char *p = test_path("random_docs.db");
     static mcoll m[NC];
@@ -764,6 +802,7 @@ HXTEST(random_against_model, .timeout_ms = 120000)
 
     memset(m, 0, sizeof m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_CREATE;
     HXREQUIRE_EQ_INT(hxq_open(p, &o, &db), HXQ_OK);
     d = docs_of(db);
@@ -851,6 +890,17 @@ HXTEST(random_against_model, .timeout_ms = 120000)
     hxq_close(db);
 }
 
+HXTEST(random_against_model, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    random_against_model_body();
+}
+
+HXTEST(random_against_model_encrypted, .timeout_ms = 120000)
+{
+    tk_run(random_against_model_body);
+}
+
 /* ---- allocation failure ------------------------------------------------------------------- */
 
 /* How many indexes of "odd" are built? A compaction that cannot map one
@@ -900,6 +950,7 @@ static int script(long fail, int once, uint32_t flags)
 
     c.fail_once = once;
     hxq_options_init(&o);
+    o.crypto = test_key;
     /* HXQ_OPEN_ORDERED: collections walked by prefix; 9.0 for an index of
      * two paths (milestone 53) */
     o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES | flags;
@@ -987,7 +1038,8 @@ static int script(long fail, int once, uint32_t flags)
                 STEP(hxq_doc_put_json(d, "odd", "between", 7, "{\"b\":1}", 7, NULL));
                 if (s == HXQ_OK)
                     built = odd_built(d);
-                STEP(hxq_docs_compact_step(d, 64, &done));
+                /* (more than the put writes, sealed: or it never ends) */
+                STEP(hxq_docs_compact_step(d, test_key ? 128 : 64, &done));
                 if (s == HXQ_OK && done && odd_built(d) < built)
                     nomems++; /* not mapped: not kept */
                 if (s == HXQ_E_NOMEM && ++tries < 3)
@@ -1028,7 +1080,7 @@ static int script(long fail, int once, uint32_t flags)
     return c.failures == 0;
 }
 
-HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
+static void allocation_failure_at_every_step_body(void)
 {
     long fail;
     int once, ord;
@@ -1041,6 +1093,17 @@ HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
             hxtests_note("%s%s: %ld allocation points", once ? "once" : "from there on",
                          ord ? ", ordered" : "", fail);
         }
+}
+
+HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    allocation_failure_at_every_step_body();
+}
+
+HXTEST(allocation_failure_at_every_step_encrypted, .timeout_ms = 120000)
+{
+    tk_run(allocation_failure_at_every_step_body);
 }
 
 HXTESTS_MAIN()

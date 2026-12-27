@@ -5,7 +5,7 @@
  *
  * Commands: info, check, get KEY, put KEY VALUE, delete KEY,
  * keys [PREFIX], range FROM TO, dump, load, compact, checkpoint, sync,
- * backup FILE; and,
+ * backup FILE, encrypt, decrypt, rekey; and,
  * built with documents (HXQ_ENABLE_DOCS), collections, find COLL [QUERY],
  * doc-get COLL ID, doc-put COLL ID JSON, doc-insert COLL JSON,
  * doc-delete COLL ID, index-create COLL PATHS, index-drop COLL PATHS,
@@ -24,6 +24,12 @@
  * --flash BLOCK: DATABASE is a raw flash image (a file of erase blocks of
  * BLOCK bytes), mounted with hxq_storage_flash; compact writes its other
  * bank.
+ *
+ * --key-file FILE: the database is encrypted under the key in FILE (32
+ * bytes, or 64 hex digits); encrypt compacts a database that is not into
+ * one under that key, decrypt one that is into one that is not, rekey one
+ * under it into one under --new-key-file's (randomness from
+ * hxq_random_os).
  *
  * Exit status: 0 success, 1 an hxql error (printed), 2 a usage error.
  *
@@ -65,10 +71,11 @@
 #  define USAGE_DOCS ""
 #endif
 
-#define USAGE                                                                          \
+#define USAGE_HEAD                                                                         \
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
     "            [--clock] [--now T] [--expires T | --ttl N] [--ns NAME]\n"            \
     "            [--save-indexes] [--compound] [--unique]\n"                            \
+    "            [--key-file FILE] [--new-key-file FILE]\n"                             \
     "            DATABASE COMMAND [ARGS]\n"                                               \
     "commands:\n"                                                                      \
     "  info                  format, keys, sizes, checkpoint (and indexes it saved)\n" \
@@ -88,7 +95,11 @@
     "  apply                 a feed from standard input, into this replica\n"         \
     "  replica-pos           where this replica's feed resumes\n"                     \
     "  namespaces            the namespaces, with their counts\n"                     \
-    USAGE_DOCS                                                                         \
+    "  encrypt | decrypt     compact into a copy encrypted under --key-file's key,\n" \
+    "                        or not encrypted (format 11.0: ChaCha20-Poly1305)\n"    \
+    "  rekey                 compact into a copy under --new-key-file's key\n"
+
+#define USAGE_TAIL                                                                     \
     "keys and values: text, or x:HEX\n"                                                \
     "--flash BLOCK: DATABASE is a raw flash image of BLOCK-byte erase blocks\n"   \
     "--reverse: keys, range and dump go backwards\n"                                 \
@@ -107,7 +118,10 @@
     "--compound: indexes may have several paths, be unique, or have a path with\n"  \
     "  [*] (format 10.0: a new database is created so, and compact converts one;\n" \
     "  a 10.0 one has it anyway; a 9.0 one has all but [*])\n"                    \
-    "--unique: index-create declares a unique index (9.0)\n"
+    "--unique: index-create declares a unique index (9.0)\n"                        \
+    "--key-file FILE: the database's key (32 bytes, or 64 hex digits); a new\n"   \
+    "  database is created encrypted (format 11.0); a wrong key is an error\n"     \
+    "--new-key-file FILE: rekey's new key\n"
 
 typedef struct image
 {
@@ -130,6 +144,8 @@ typedef struct cli
     int save_ix;           /* --save-indexes */
     int compound;          /* --compound */
     int unique;            /* --unique */
+    int has_key, has_new;  /* --key-file, --new-key-file */
+    hxq_crypto key, new_key;
     hxq_ns *nsh;           /* its handle */
     hxq_db *db;
     image img;      /* --flash: the image (img.block 0: none) */
@@ -149,7 +165,9 @@ static int usage(cli *c, const char *why)
 {
     if (why)
         fprintf(c->err, "hxql: %s\n", why);
-    fputs(USAGE, c->err);
+    fputs(USAGE_HEAD, c->err);
+    fputs(USAGE_DOCS, c->err);
+    fputs(USAGE_TAIL, c->err);
     return 2;
 }
 
@@ -698,6 +716,8 @@ static int open_db(cli *c, uint32_t flags)
         o.flags |= HXQ_OPEN_SAVE_INDEXES;
     if (c->compound && !(o.flags & (HXQ_OPEN_READONLY | HXQ_OPEN_SHARED)))
         o.flags |= HXQ_OPEN_COMPOUND_INDEXES;
+    if (c->has_key && strcmp(c->cmd, "encrypt") != 0) /* (encrypt's is the copy's) */
+        o.crypto = &c->key;
     if (!c->img.block)
         s = hxq_open(c->path, &o, &c->db);
     else {
@@ -847,6 +867,7 @@ static int cmd_info(cli *c)
     if (s != HXQ_OK)
         return fail(c, "info", s);
     fprintf(c->out, "format %u\n", (unsigned)st.format_major);
+    fprintf(c->out, "encrypted %s\n", st.format_major >= 11 ? "yes" : "no");
     fprintf(c->out, "keys %llu\n", (unsigned long long)st.keys);
     fprintf(c->out, "log bytes %llu\n", (unsigned long long)st.log_bytes);
     fprintf(c->out, "live bytes %llu\n", (unsigned long long)st.live_bytes);
@@ -2181,6 +2202,7 @@ static const command commands[] = {
     { "dump", 0, 0, 0, 0 },        { "load", 0, 0, 2, 0 },      { "compact", 0, 1, 1, 1 },
     { "checkpoint", 0, 0, 1, 1 },  { "purge", 0, 0, 1, 1 },      { "namespaces", 0, 0, 0, 0 },  { "sync", 0, 0, 1, 0 },      { "backup", 1, 1, 1, 1 },
     { "feed", 0, 1, 0, 0 },        { "apply", 0, 0, 2, 0 },     { "replica-pos", 0, 0, 0, 0 },
+    { "encrypt", 0, 0, 1, 1 },     { "decrypt", 0, 0, 1, 1 },   { "rekey", 0, 0, 1, 1 },
 #ifdef HXQ_ENABLE_DOCS
     { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },
     { "doc-put", 3, 3, 2, 1 },     { "doc-insert", 2, 2, 2, 1 }, { "doc-delete", 2, 2, 1, 1 },
@@ -2192,6 +2214,71 @@ static const command commands[] = {
 static int is(const cli *c, const char *name)
 {
     return strcmp(c->cmd, name) == 0;
+}
+
+/* --key-file FILE: 32 bytes, or 64 hex digits (and white space after). 0,
+ * or 1 with the reason printed. */
+static int read_key(cli *c, const char *file, hxq_crypto *k)
+{
+    unsigned char buf[160];
+    size_t n, i;
+    FILE *f = fopen(file, "rb");
+    if (!f) {
+        fprintf(c->err, "hxql: %s: cannot be read\n", file);
+        return 1;
+    }
+    n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    memset(k, 0, sizeof *k);
+    k->random = hxq_random_os;
+    if (n == 32) {
+        memcpy(k->key, buf, 32);
+        memset(buf, 0, sizeof buf);
+        return 0;
+    }
+    while (n > 64 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' ||
+                      buf[n - 1] == '\t'))
+        n--;
+    for (i = 0; n == 64 && i < 32; i++) {
+        int hi = hexval(buf[2 * i]), lo = hexval(buf[2 * i + 1]);
+        if (hi < 0 || lo < 0)
+            break;
+        k->key[i] = (uint8_t)(hi * 16 + lo);
+    }
+    memset(buf, 0, sizeof buf);
+    if (n == 64 && i == 32)
+        return 0;
+    memset(k, 0, sizeof *k);
+    fprintf(c->err, "hxql: %s: not a key (32 bytes, or 64 hex digits)\n", file);
+    return 1;
+}
+
+static void wipe_keys(cli *c)
+{
+    volatile unsigned char *p = (volatile unsigned char *)&c->key;
+    size_t i;
+    for (i = 0; i < sizeof c->key; i++)
+        p[i] = 0;
+    p = (volatile unsigned char *)&c->new_key;
+    for (i = 0; i < sizeof c->new_key; i++)
+        p[i] = 0;
+}
+
+/* The key options against the command: 0, or the exit status. */
+static int key_options(cli *c, const char *cmd)
+{
+    int r = 0;
+    if ((strcmp(cmd, "encrypt") == 0 || strcmp(cmd, "decrypt") == 0 ||
+         strcmp(cmd, "rekey") == 0) &&
+        !c->has_key)
+        r = usage(c, "encrypt, decrypt and rekey need --key-file");
+    else if (strcmp(cmd, "rekey") == 0 && !c->has_new)
+        r = usage(c, "rekey needs --new-key-file");
+    else if (c->has_new && strcmp(cmd, "rekey") != 0)
+        r = usage(c, "--new-key-file is for rekey");
+    if (r)
+        wipe_keys(c);
+    return r;
 }
 
 static int run_command(cli *c, char **args, int nargs)
@@ -2217,6 +2304,12 @@ static int run_command(cli *c, char **args, int nargs)
         return cmd_load(c);
     if (is(c, "compact"))
         return cmd_compact(c, nargs ? args[0] : NULL);
+    if (is(c, "encrypt") || is(c, "decrypt") || is(c, "rekey")) {
+        s = hxq_compact_crypto(c->db, is(c, "encrypt") ? &c->key
+                                      : is(c, "rekey") ? &c->new_key
+                                                       : NULL);
+        return s == HXQ_OK ? cmd_compact(c, NULL) : fail(c, c->cmd, s);
+    }
     if (is(c, "checkpoint"))
         return cmd_checkpoint(c);
     if (is(c, "sync"))
@@ -2323,6 +2416,17 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
         }
         else if (strcmp(argv[i], "--shared") == 0)
             c.shared = 1;
+        else if (strcmp(argv[i], "--key-file") == 0 || strcmp(argv[i], "--new-key-file") == 0) {
+            int nw = argv[i][2] == 'n';
+            if (i + 1 >= argc)
+                return usage(&c, "--key-file and --new-key-file take a file");
+            if (read_key(&c, argv[i + 1], nw ? &c.new_key : &c.key) != 0) {
+                wipe_keys(&c);
+                return 1;
+            }
+            *(nw ? &c.has_new : &c.has_key) = 1;
+            i++;
+        }
         else if (strcmp(argv[i], "--flash") == 0) {
             uint64_t b;
             if (i + 1 >= argc || parse_number(argv[i + 1], &b) != 0 || b == 0 ||
@@ -2331,11 +2435,16 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
             c.img.block = (uint32_t)b;
             i++;
         } else if (strcmp(argv[i], "--help") == 0) {
-            fputs(USAGE, out);
+            fputs(USAGE_HEAD, out);
+            fputs(USAGE_DOCS, out);
+            fputs(USAGE_TAIL, out);
             return 0;
         } else
             return usage(&c, "unknown option");
     }
+    r = key_options(&c, argc - i >= 2 ? argv[i + 1] : "");
+    if (r)
+        return r;
     if (c.readonly && c.shared)
         return usage(&c, "--readonly or --shared, not both");
     if (c.shared && c.img.block)
@@ -2387,6 +2496,7 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
         r = fail(&c, "close", s);
     if (c.img.f && fclose(c.img.f) != 0 && r == 0)
         r = fail(&c, c.path, HXQ_E_IO);
+    wipe_keys(&c);
     return r;
 }
 

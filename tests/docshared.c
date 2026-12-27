@@ -18,6 +18,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "test_key.h"
 #include "hxq_doc.h"
 #include "hxq_doc_internal.h"
 #include "test_alloc.h"
@@ -41,6 +42,7 @@ static hxq_status open_both(const char *p, uint32_t flags, const hxq_allocator *
     hxq_options o;
     hxq_status s;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = flags;
     o.alloc = a;
     s = hxq_open(p, &o, db);
@@ -170,7 +172,7 @@ static int same_indexes(hxq_docs *r, hxq_docs *w)
 
 /* ---- basics ------------------------------------------------------------------- */
 
-HXTEST(a_reader_sees_the_writers_documents_at_its_syncs)
+static void a_reader_sees_the_writers_documents_at_its_syncs_body(void)
 {
     const char *p = test_path("docshared1.db");
     hxq_db *wdb = NULL, *rdb = NULL;
@@ -235,6 +237,17 @@ HXTEST(a_reader_sees_the_writers_documents_at_its_syncs)
     HXCHECK(ip && strcmp(ip, "s") == 0);
     close_both(rdb, r);
     close_both(wdb, w);
+}
+
+HXTEST(a_reader_sees_the_writers_documents_at_its_syncs)
+{
+    test_key = NULL;
+    a_reader_sees_the_writers_documents_at_its_syncs_body();
+}
+
+HXTEST(a_reader_sees_the_writers_documents_at_its_syncs_encrypted)
+{
+    tk_run(a_reader_sees_the_writers_documents_at_its_syncs_body);
 }
 
 HXTEST(status_rules)
@@ -306,7 +319,7 @@ static int loaded_runs, compared_ix, at_once, at_once_ix;
 static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions)
 {
     (void)compactions; /* none on Windows */
-    uint32_t save = wide ? HXQ_OPEN_COMPOUND_INDEXES : seed % 2 ? HXQ_OPEN_SAVE_INDEXES : 0;
+    uint32_t save = wide ? HXQ_OPEN_COMPOUND_INDEXES : seed % 2 || test_key ? HXQ_OPEN_SAVE_INDEXES : 0;
     int synced = 1, compacted = 0, fresh = 0, kept = 0, refresh_next = 0;
     static char at_sync[1 << 15];
     static const char *const colls[3] = { "c", "d", "e" };
@@ -426,7 +439,7 @@ static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions
     close_both(wdb, w);
 }
 
-HXTEST(random_runs_against_the_writer, .timeout_ms = 300000)
+static void random_runs_against_the_writer_body(void)
 {
     int refreshes = 0, compactions = 0;
     uint32_t seed;
@@ -446,6 +459,17 @@ HXTEST(random_runs_against_the_writer, .timeout_ms = 300000)
     HXCHECK(loaded_runs > 5 && compared_ix > 5);
     HXCHECK(at_once > 10 && at_once_ix > 30);
 #endif
+}
+
+HXTEST(random_runs_against_the_writer, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    random_runs_against_the_writer_body();
+}
+
+HXTEST(random_runs_against_the_writer_encrypted, .timeout_ms = 300000)
+{
+    tk_run(random_runs_against_the_writer_body);
 }
 
 /* ---- allocation failure ---------------------------------------------------------- */
@@ -565,7 +589,7 @@ static int nomem_run(long fail, int once, int compact)
     return c.failures > 0;
 }
 
-HXTEST(allocation_failures, .timeout_ms = 300000)
+static void allocation_failures_body(void)
 {
     int once, compact;
 #ifdef _WIN32
@@ -586,6 +610,17 @@ HXTEST(allocation_failures, .timeout_ms = 300000)
         }
     hxtests_note("%d runs left the docs handle stale", stale_runs);
     HXCHECK(stale_runs > 3); /* fewer since refreshes follow notes */
+}
+
+HXTEST(allocation_failures, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    allocation_failures_body();
+}
+
+HXTEST(allocation_failures_encrypted, .timeout_ms = 300000)
+{
+    tk_run(allocation_failures_body);
 }
 
 HXTESTS_MAIN()

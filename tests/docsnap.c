@@ -11,6 +11,8 @@
 #define HXTESTS_IMPLEMENTATION
 #include "hxtests.h"
 
+#include "hxql.h"
+#include "test_key.h"
 #include "hxq_doc.h"
 #include "hxq_doc_internal.h"
 #include "test_alloc.h"
@@ -628,6 +630,7 @@ static hxq_db *open_ram(const hxq_allocator *a)
     hxq_options o;
     hxq_db *db = NULL;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM;
     o.alloc = a;
     o.checkpoint_bytes = 8192;
@@ -664,7 +667,7 @@ static void start(hxq_db **db, hxq_docs **d, const hxq_allocator *a)
     build_indexes(*d, &now_w);
 }
 
-HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
+static void several_snapshots_against_models_body(void)
 {
     hxq_db *db;
     hxq_docs *d;
@@ -724,9 +727,20 @@ HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 }
 
+HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    several_snapshots_against_models_body();
+}
+
+HXTEST(several_snapshots_against_models_encrypted, .timeout_ms = 300000)
+{
+    tk_run(several_snapshots_against_models_body);
+}
+
 /* A snapshot's cursors read with writes after every document: a scan, a
  * streamed query, a sorted one. */
-HXTEST(cursors_through_writes, .timeout_ms = 120000)
+static void cursors_through_writes_body(void)
 {
     hxq_db *db;
     hxq_docs *d;
@@ -802,6 +816,17 @@ HXTEST(cursors_through_writes, .timeout_ms = 120000)
     }
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+HXTEST(cursors_through_writes, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    cursors_through_writes_body();
+}
+
+HXTEST(cursors_through_writes_encrypted, .timeout_ms = 120000)
+{
+    tk_run(cursors_through_writes_body);
 }
 
 HXTEST(rules)
@@ -946,6 +971,7 @@ HXTEST(a_shared_reader_waits)
     snprintf(p, sizeof p, "%s/shared.db", hxtests_dir());
     remove(p);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_CREATE;
     HXREQUIRE_EQ_INT(hxq_open(p, &o, &wdb), HXQ_OK);
     w = docs_of(wdb);
@@ -977,6 +1003,7 @@ static void open_copy(hxq_storage *dst, uint32_t flags, hxq_db **db, hxq_docs **
 {
     hxq_options o;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = dst;
     o.flags = flags;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, db), HXQ_OK);
@@ -997,7 +1024,7 @@ static void copy_is(hxq_docs *d, const world *w)
  * snapshot taken (or not), writes (each may fail, writing nothing), then
  * its gets, scan and queries (each may fail); whatever works gives the
  * model of its moment. */
-HXTEST(every_allocation_failing, .timeout_ms = 300000)
+static void every_allocation_failing_body(void)
 {
     int once;
     for (once = 0; once <= 1; once++) {
@@ -1159,11 +1186,22 @@ HXTEST(every_allocation_failing, .timeout_ms = 300000)
     }
 }
 
+HXTEST(every_allocation_failing, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    every_allocation_failing_body();
+}
+
+HXTEST(every_allocation_failing_encrypted, .timeout_ms = 300000)
+{
+    tk_run(every_allocation_failing_body);
+}
+
 /* Each snapshot copied twice, once in steps with writes between: one
  * copy opened from its checkpoint's collections, the other reading every
  * key; both the snapshot's model, with the same number ids to come; the
  * copies of synced snapshots replicate on to the database. */
-HXTEST(copies_open_from_their_collections, .timeout_ms = 300000)
+static void copies_open_from_their_collections_body(void)
 {
     hxq_db *db;
     hxq_docs *d;
@@ -1232,6 +1270,17 @@ HXTEST(copies_open_from_their_collections, .timeout_ms = 300000)
     HXCHECK(replicas >= 5);
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+HXTEST(copies_open_from_their_collections, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    copies_open_from_their_collections_body();
+}
+
+HXTEST(copies_open_from_their_collections_encrypted, .timeout_ms = 300000)
+{
+    tk_run(copies_open_from_their_collections_body);
 }
 
 HXTESTS_MAIN()

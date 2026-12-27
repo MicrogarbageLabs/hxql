@@ -153,7 +153,7 @@ HXTEST(put_get_delete_keys_info)
     HXCHECK_EQ_INT(run(NULL, DB("k.db"), "delete", "apple", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("k.db"), "delete", "apple", NULL), 1);
     HXCHECK_EQ_INT(run(NULL, DB("k.db"), "info", NULL), 0);
-    HXCHECK(strstr(out_buf, "format 4\nkeys 2\nlog bytes ") == out_buf);
+    HXCHECK(strstr(out_buf, "format 4\nencrypted no\nkeys 2\nlog bytes ") == out_buf);
     HXCHECK(strstr(out_buf, "checkpoint none\n") != NULL);
     HXCHECK_EQ_INT(run(NULL, DB("k.db"), "checkpoint", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, DB("k.db"), "info", NULL), 0);
@@ -1114,6 +1114,129 @@ HXTEST(flash_image_read_only_file)
 
 #ifdef HXQ_ENABLE_DOCS
 /* ---- documents ------------------------------------------------------------------------ */
+
+/* A key file: 32 bytes, or hex. */
+static void key_file(const char *name, const char *bytes, size_t n)
+{
+    FILE *f = fopen(path(name), "wb");
+    HXREQUIRE(f != NULL);
+    HXREQUIRE_EQ_UINT(fwrite(bytes, 1, n, f), n);
+    fclose(f);
+}
+
+/* Does the file hold s anywhere? */
+static int file_holds(const char *name, const char *s)
+{
+    static unsigned char buf[1 << 18];
+    size_t n, k = strlen(s), i;
+    FILE *f = fopen(path(name), "rb");
+    HXREQUIRE(f != NULL);
+    n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    for (i = 0; i + k <= n; i++)
+        if (memcmp(buf + i, s, k) == 0)
+            return 1;
+    return 0;
+}
+
+HXTEST(keys_and_encryption)
+{
+    char ka[1100], kb[1100], kbad[1100];
+    fresh("enc.db");
+    fresh("enc_copy.db");
+    key_file("a.key", "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n", 65);
+    key_file("b.key", "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", 32); /* raw */
+    key_file("bad.key", "0011", 4);
+    snprintf(ka, sizeof ka, "%s", path("a.key"));
+    snprintf(kb, sizeof kb, "%s", path("b.key"));
+    snprintf(kbad, sizeof kbad, "%s", path("bad.key"));
+    /* created encrypted; every command needs the key */
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "put", "card", "4111-SECRET", NULL), 0);
+    HXCHECK(!file_holds("enc.db", "SECRET") && !file_holds("enc.db", "card"));
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "get", "card", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "4111-SECRET\n");
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "format 11\nencrypted yes\n") == out_buf);
+    HXCHECK_EQ_INT(run(NULL, DB("enc.db"), "get", "card", NULL), 1); /* none */
+    HXCHECK(strstr(err_buf, "wrong key") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", kb, DB("enc.db"), "get", "card", NULL), 1);
+    HXCHECK(strstr(err_buf, "wrong key") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--readonly", "--key-file", ka, DB("enc.db"), "dump", NULL), 0);
+    HXCHECK(strstr(out_buf, "4111-SECRET") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--shared", "--key-file", ka, DB("enc.db"), "keys", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "card\n");
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "check", NULL), 0);
+    /* a backup is encrypted under the same key, a salt of its own */
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "backup", DB("enc_copy.db"), NULL), 0);
+    HXCHECK(!file_holds("enc_copy.db", "SECRET"));
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc_copy.db"), "get", "card", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "4111-SECRET\n");
+    /* rekey, decrypt, encrypt */
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, "--new-key-file", kb, DB("enc.db"), "rekey", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "get", "card", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", kb, DB("enc.db"), "get", "card", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", kb, DB("enc.db"), "decrypt", NULL), 0);
+    HXCHECK(file_holds("enc.db", "SECRET"));
+    HXCHECK_EQ_INT(run(NULL, DB("enc.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "encrypted no\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "get", "card", NULL), 1); /* plain */
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "encrypt", NULL), 0);
+    HXCHECK(!file_holds("enc.db", "SECRET"));
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "get", "card", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "4111-SECRET\n");
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "encrypt", NULL), 1); /* already */
+#ifdef HXQ_ENABLE_DOCS
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "doc-put", "people", "ann",
+                       "{\"name\": \"Ann SECRET\", \"age\": 41}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "index-create", "people", "age",
+                       NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "compact", NULL), 0);
+    HXCHECK(!file_holds("enc.db", "SECRET") && !file_holds("enc.db", "people"));
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "find", "people", "age > 40", NULL),
+                   0);
+    HXCHECK(strstr(out_buf, "Ann SECRET") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "check", NULL), 0);
+#endif
+    /* usage */
+    HXCHECK_EQ_INT(run(NULL, DB("enc.db"), "decrypt", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "rekey", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", ka, "--new-key-file", kb, DB("enc.db"), "get", "card",
+                       NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", kbad, DB("enc.db"), "get", "card", NULL), 1);
+    HXCHECK(strstr(err_buf, "not a key") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--key-file", path("no-such.key"), DB("enc.db"), "info", NULL), 1);
+    HXCHECK(strstr(err_buf, "cannot be read") != NULL);
+}
+
+/* A flash image, encrypted: created, read, compacted into the other bank,
+ * rekeyed there. */
+HXTEST(flash_image_encrypted)
+{
+    flash_sim f;
+    char img[1100], ka[1100], kb[1100];
+    snprintf(img, sizeof img, "%s", path("flash_enc.img"));
+    key_file("fa.key", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 64);
+    key_file("fb.key", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 64);
+    snprintf(ka, sizeof ka, "%s", path("fa.key"));
+    snprintf(kb, sizeof kb, "%s", path("fb.key"));
+    flash_init(&f, 512, 64);
+    sim_to_file(&f, img); /* erased */
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", "--key-file", ka, img, "put", "pin", "SECRET-1234",
+                       NULL), 0);
+    HXCHECK(!file_holds("flash_enc.img", "SECRET"));
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", img, "get", "pin", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", "--key-file", ka, img, "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", "--key-file", ka, "--new-key-file", kb, img,
+                       "rekey", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", "--key-file", kb, img, "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "encrypted yes\n") != NULL);
+    HXCHECK(strstr(out_buf, "flash bank 0 generation 3\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--flash", "512", "--key-file", kb, img, "get", "pin", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "SECRET-1234\n");
+    HXCHECK(!file_holds("flash_enc.img", "SECRET"));
+    flash_free(&f);
+}
 
 HXTEST(document_commands)
 {

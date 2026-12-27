@@ -12,6 +12,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "test_key.h"
 #include "hxq_internal.h"
 #include "test_alloc.h"
 #ifdef HXQ_ENABLE_DOCS
@@ -43,6 +44,7 @@ static hxq_status open_path(const char *path, uint32_t flags, hxq_db **db)
 {
     hxq_options o;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = flags;
     return hxq_open(path, &o, db);
 }
@@ -51,6 +53,7 @@ static hxq_status open_st(hxq_storage *st, uint32_t flags, hxq_db **db)
 {
     hxq_options o;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = st;
     o.flags = flags;
     return hxq_open(NULL, &o, db);
@@ -187,7 +190,7 @@ static void ram_free(ram *r)
 
 /* ---- in one process, on a file -------------------------------------------------- */
 
-HXTEST(a_reader_sees_the_writers_last_sync)
+static void a_reader_sees_the_writers_last_sync_body(void)
 {
     const char *p = test_path("shared1.db");
     hxq_db *w = NULL, *rd = NULL, *ro = NULL;
@@ -230,7 +233,7 @@ HXTEST(a_reader_sees_the_writers_last_sync)
     HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
     HXCHECK_EQ_STR(dump(rd), "a=1;c=1;e=1;");
     HXCHECK_EQ_INT(hxq_get_stats(rd, &st), HXQ_OK);
-    HXCHECK_EQ_UINT(st.format_major, 4);
+    HXCHECK_EQ_UINT(st.format_major, test_key ? 11 : 4);
     HXCHECK_EQ_UINT(st.keys, 3);
 
     /* The writer's close syncs: seen. A writer opens beside a reader. */
@@ -249,7 +252,18 @@ HXTEST(a_reader_sees_the_writers_last_sync)
     hxq_close(rd);
 }
 
-HXTEST(sync_writes_are_seen_at_once)
+HXTEST(a_reader_sees_the_writers_last_sync)
+{
+    test_key = NULL;
+    a_reader_sees_the_writers_last_sync_body();
+}
+
+HXTEST(a_reader_sees_the_writers_last_sync_encrypted)
+{
+    tk_run(a_reader_sees_the_writers_last_sync_body);
+}
+
+static void sync_writes_are_seen_at_once_body(void)
 {
     const char *p = test_path("shared2.db");
     hxq_db *w = NULL, *rd = NULL;
@@ -269,6 +283,17 @@ HXTEST(sync_writes_are_seen_at_once)
     hxq_close(rd);
 }
 
+HXTEST(sync_writes_are_seen_at_once)
+{
+    test_key = NULL;
+    sync_writes_are_seen_at_once_body();
+}
+
+HXTEST(sync_writes_are_seen_at_once_encrypted)
+{
+    tk_run(sync_writes_are_seen_at_once_body);
+}
+
 HXTEST(status_rules)
 {
     const char *p = test_path("shared3.db");
@@ -281,6 +306,7 @@ HXTEST(status_rules)
     HXCHECK_EQ_INT(open_path(p, HXQ_OPEN_SHARED, &rd), HXQ_NOT_FOUND);
     HXCHECK_EQ_INT(open_path(p, HXQ_OPEN_SHARED | HXQ_OPEN_CREATE, &rd), HXQ_E_INVALID);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_SHARED | HXQ_OPEN_RAM;
     HXCHECK_EQ_INT(hxq_open(NULL, &o, &rd), HXQ_E_INVALID);
 
@@ -407,7 +433,7 @@ static const char *seen_at(const sync_point *sp, int nsp, size_t cut)
     return want;
 }
 
-HXTEST(every_cut_of_a_growing_log)
+static void every_cut_of_a_growing_log_body(void)
 {
     static uint8_t img[1 << 14];
     static sync_point sp[MAXSYNC];
@@ -447,6 +473,17 @@ HXTEST(every_cut_of_a_growing_log)
         hxq_close(rd);
         ram_free(&r);
     }
+}
+
+HXTEST(every_cut_of_a_growing_log)
+{
+    test_key = NULL;
+    every_cut_of_a_growing_log_body();
+}
+
+HXTEST(every_cut_of_a_growing_log_encrypted)
+{
+    tk_run(every_cut_of_a_growing_log_body);
 }
 
 /* The marker search reads back from the end in 4 KiB pieces that
@@ -577,7 +614,7 @@ HXTEST(read_failures_in_a_refresh)
 
 /* ---- compaction under a reader --------------------------------------------------- */
 
-HXTEST(a_writers_compaction)
+static void a_writers_compaction_body(void)
 {
     const char *p = test_path("shared4.db");
     hxq_db *w = NULL, *rd = NULL, *rd2 = NULL;
@@ -644,7 +681,165 @@ HXTEST(a_writers_compaction)
     hxq_close(rd2);
 }
 
-HXTEST(refresh_allocation_failures, .timeout_ms = 60000)
+HXTEST(a_writers_compaction)
+{
+    test_key = NULL;
+    a_writers_compaction_body();
+}
+
+HXTEST(a_writers_compaction_encrypted)
+{
+    tk_run(a_writers_compaction_body);
+}
+
+/* A reader follows a writer's compactions that encrypt, rekey and
+ * decrypt: with its key, it follows each copy it can read (a decrypted
+ * one too); a rekeyed copy is HXQ_E_KEY, and the reader stays as it was
+ * until opened again with the new key. */
+HXTEST(a_reader_through_encrypting_compactions)
+{
+    hxq_crypto a = tk_make(1), b = tk_make(2);
+    const char *p = test_path("shared_enc.db");
+    hxq_options o;
+    hxq_db *w = NULL, *rd = NULL;
+    char path[1024];
+    int i;
+    snprintf(path, sizeof path, "%s", p);
+#ifdef _WIN32
+    return; /* (Windows will not rename over a file a reader has open) */
+#endif
+    HXREQUIRE_EQ_INT(open_path(path, HXQ_OPEN_CREATE, &w), HXQ_OK); /* plain */
+    for (i = 0; i < 40; i++) {
+        char k[16];
+        sprintf(k, "k%d", i % 10);
+        HXREQUIRE_EQ_INT(put_s(w, k, "plain"), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_sync(w), HXQ_OK);
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_SHARED;
+    o.crypto = &a;
+    HXCHECK_EQ_INT(hxq_open(path, &o, &rd), HXQ_E_KEY); /* plain, with a key */
+    o.crypto = NULL;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &rd), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_compact_crypto(w, &a), HXQ_OK); /* encrypt */
+    HXREQUIRE_EQ_INT(put_s(w, "k0", "sealed"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_compact(w), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_E_KEY); /* no key: stays */
+    HXCHECK(strstr(dump(rd), "k0=plain;") != NULL);
+    hxq_close(rd);
+    o.crypto = &a;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &rd), HXQ_OK);
+    HXCHECK(strstr(dump(rd), "k0=sealed;") != NULL);
+    HXREQUIRE_EQ_INT(put_s(w, "k1", "more"), HXQ_OK); /* refreshes under the key */
+    HXREQUIRE_EQ_INT(hxq_sync(w), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
+    HXCHECK(strstr(dump(rd), "k1=more;") != NULL);
+    HXREQUIRE_EQ_INT(hxq_compact(w), HXQ_OK); /* a new salt, the same key */
+    HXREQUIRE_EQ_INT(put_s(w, "k2", "salted"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_sync(w), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
+    HXCHECK_EQ_STR(dump(rd), dump(w));
+    HXCHECK_EQ_INT(hxq_compact_crypto(w, &b), HXQ_OK); /* rekey */
+    HXREQUIRE_EQ_INT(hxq_compact(w), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_E_KEY);
+    HXCHECK(strstr(dump(rd), "k2=salted;") != NULL);
+    hxq_close(rd);
+    o.crypto = &b;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &rd), HXQ_OK);
+    HXCHECK_EQ_STR(dump(rd), dump(w));
+    HXCHECK_EQ_INT(hxq_compact_crypto(w, NULL), HXQ_OK); /* decrypt: followed */
+    HXREQUIRE_EQ_INT(put_s(w, "k3", "open"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_compact(w), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
+    HXCHECK_EQ_STR(dump(rd), dump(w));
+    hxq_close(w);
+    hxq_close(rd);
+}
+
+/* A reader opened on an encrypted database's file before its creation
+ * was synced (the header alone, or the KEY record without its marker)
+ * sees it empty, then checks the KEY record at the refresh that first
+ * finds a marker. */
+HXTEST(a_reader_before_the_key_is_synced)
+{
+    hxq_crypto a = tk_make(1);
+    static uint8_t img[4096];
+    const char *p = test_path("shared_enc0.db");
+    char path[1024], made[1024];
+    hxq_options o;
+    hxq_db *w = NULL;
+    FILE *f;
+    size_t n, cut;
+    snprintf(made, sizeof made, "%s", p);
+    snprintf(path, sizeof path, "%s", test_path("shared_enc1.db"));
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE;
+    o.crypto = &a;
+    HXREQUIRE_EQ_INT(hxq_open(made, &o, &w), HXQ_OK);
+    HXREQUIRE_EQ_INT(put_s(w, "x", "1"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_close(w), HXQ_OK);
+    f = fopen(made, "rb");
+    HXREQUIRE(f != NULL);
+    n = fread(img, 1, sizeof img, f);
+    fclose(f);
+    for (cut = HXQ_HEADER_SIZE; cut <= HXQ_HEADER_SIZE + HXQ_KEY_SIZE; cut += HXQ_KEY_SIZE) {
+        hxq_db *rd = NULL;
+        hxq_stats st;
+        f = fopen(path, "wb");
+        HXREQUIRE(f != NULL);
+        HXREQUIRE_EQ_UINT(fwrite(img, 1, cut, f), cut);
+        fclose(f);
+        o.flags = HXQ_OPEN_SHARED;
+        HXREQUIRE_EQ_INT(hxq_open(path, &o, &rd), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_get_stats(rd, &st), HXQ_OK);
+        HXCHECK_EQ_UINT(st.keys, 0);
+        f = fopen(path, "ab");
+        HXREQUIRE(f != NULL);
+        HXREQUIRE_EQ_UINT(fwrite(img + cut, 1, n - cut, f), n - cut);
+        fclose(f);
+        HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
+        HXCHECK_EQ_STR(dump(rd), "x=1;");
+        hxq_close(rd);
+    }
+}
+
+/* The nonce a reader remembers of the last record it read is that record's,
+ * not that of the one a compaction's file has at the same offset. */
+HXTEST(a_reader_forgets_the_old_files_nonces)
+{
+    hxq_crypto a = tk_make(1);
+    const char *p = test_path("shared_enc2.db");
+    char path[1024], buf[8];
+    hxq_options o;
+    hxq_db *w = NULL, *rd = NULL;
+    uint32_t n = 0;
+    hxq_status s;
+    snprintf(path, sizeof path, "%s", p);
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_CREATE;
+    o.crypto = &a;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &w), HXQ_OK);
+    HXREQUIRE_EQ_INT(put_s(w, "x", "1"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_compact(w), HXQ_OK); /* (x is at one offset in both copies) */
+    o.flags = HXQ_OPEN_SHARED;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &rd), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_get(rd, "x", 1, buf, sizeof buf, &n), HXQ_OK);
+    s = hxq_compact(w);
+    if (s == HXQ_E_BUSY) { /* Windows: not under a reader */
+        hxq_close(rd);
+        hxq_close(w);
+        return;
+    }
+    HXREQUIRE_EQ_INT(s, HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_refresh(rd), HXQ_OK);
+    n = 0;
+    HXCHECK_EQ_INT(hxq_get(rd, "x", 1, buf, sizeof buf, &n), HXQ_OK);
+    HXCHECK(n == 1 && buf[0] == '1');
+    hxq_close(rd);
+    hxq_close(w);
+}
+
+static void refresh_allocation_failures_body(void)
 {
     const char *p = test_path("shared5.db");
     long fail;
@@ -668,6 +863,7 @@ HXTEST(refresh_allocation_failures, .timeout_ms = 60000)
                 HXREQUIRE_EQ_INT(put_s(w, "first", "1"), HXQ_OK);
                 HXREQUIRE_EQ_INT(hxq_sync(w), HXQ_OK);
                 hxq_options_init(&o);
+                o.crypto = test_key;
                 o.flags = HXQ_OPEN_SHARED;
                 o.alloc = &a;
                 o.initial_buckets = 4;
@@ -710,6 +906,17 @@ HXTEST(refresh_allocation_failures, .timeout_ms = 60000)
                          compacted ? "after a compaction" : "appended",
                          once ? "once" : "from there on", fail);
         }
+}
+
+HXTEST(refresh_allocation_failures, .timeout_ms = 60000)
+{
+    test_key = NULL;
+    refresh_allocation_failures_body();
+}
+
+HXTEST(refresh_allocation_failures_encrypted, .timeout_ms = 60000)
+{
+    tk_run(refresh_allocation_failures_body);
 }
 
 /* ---- across processes ----------------------------------------------------------- */

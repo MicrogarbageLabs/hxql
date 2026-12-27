@@ -543,6 +543,11 @@ int hxq__db_section(const hxq_db *db, uint64_t *off, uint32_t *len);
  * them), or NULL: read them at its offset. */
 const uint8_t *hxq__db_section_bytes(const hxq_db *db);
 hxq_status hxq__db_read_bytes(hxq_db *db, uint64_t off, void *buf, size_t n);
+/* The record at off (its header hdr, decoded into r) checked whole: its
+ * CRC, then its tag if sealed (a CHECKPOINT's CRC alone: its contents are
+ * checked where they are read); with key, its key (decrypted) into it. */
+hxq_status hxq__db_rec_check(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                             const hxq_record *r, uint8_t *key);
 
 /* The PUT or DELETE record at off, CRC-checked: its op, its key into key
  * (max_key bytes), *klen. */

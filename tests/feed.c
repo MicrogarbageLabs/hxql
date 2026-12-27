@@ -12,6 +12,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "test_key.h"
 #include "hxq_internal.h"
 #include "test_alloc.h"
 
@@ -210,6 +211,7 @@ static hxq_status open_ram(uint32_t flags, hxq_db **db)
 {
     hxq_options o;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM | flags;
     o.checkpoint_bytes = 1024; /* checkpoints in the log, which the feed skips */
     return hxq_open(NULL, &o, db);
@@ -226,6 +228,7 @@ static hxq_status open_file(const char *p, uint32_t flags, hxq_db **db)
 {
     hxq_options o;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = flags;
     o.checkpoint_bytes = 1024;
     return hxq_open(p, &o, db);
@@ -242,7 +245,7 @@ static uint64_t epoch_of(hxq_db *db)
 
 static model m_; /* big: not on the stack */
 
-HXTEST(history_against_a_model, .timeout_ms = 120000)
+static void history_against_a_model_body(void)
 {
     model *m = &m_;
     hxq_db *db = NULL;
@@ -270,8 +273,19 @@ HXTEST(history_against_a_model, .timeout_ms = 120000)
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 }
 
+HXTEST(history_against_a_model, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    history_against_a_model_body();
+}
+
+HXTEST(history_against_a_model_encrypted, .timeout_ms = 120000)
+{
+    tk_run(history_against_a_model_body);
+}
+
 /* With HXQ_OPEN_SYNC_WRITES every write is synced: the feed has them all. */
-HXTEST(sync_writes)
+static void sync_writes_body(void)
 {
     model *m = &m_;
     hxq_db *db = NULL;
@@ -287,10 +301,21 @@ HXTEST(sync_writes)
     hxq_close(db);
 }
 
+HXTEST(sync_writes)
+{
+    test_key = NULL;
+    sync_writes_body();
+}
+
+HXTEST(sync_writes_encrypted)
+{
+    tk_run(sync_writes_body);
+}
+
 /* Positions hold across reopens (the same epoch); a compaction starts a
  * new epoch: old positions are stale, and the new epoch's feed gives each
  * live key once. */
-HXTEST(reopens_and_compactions, .timeout_ms = 120000)
+static void reopens_and_compactions_body(void)
 {
     model *m = &m_;
     hxq_db *db = NULL;
@@ -388,10 +413,21 @@ HXTEST(reopens_and_compactions, .timeout_ms = 120000)
     hxq_close(db);
 }
 
+HXTEST(reopens_and_compactions, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    reopens_and_compactions_body();
+}
+
+HXTEST(reopens_and_compactions_encrypted, .timeout_ms = 120000)
+{
+    tk_run(reopens_and_compactions_body);
+}
+
 /* A shared reader's feed: the writer's history up to its last sync,
  * following each refresh; a refresh onto a file the writer compacted waits
  * for the feed to close. */
-HXTEST(shared_reader)
+static void shared_reader_body(void)
 {
     model *m = &m_;
     hxq_db *w = NULL, *r = NULL;
@@ -427,6 +463,17 @@ HXTEST(shared_reader)
 #endif
     hxq_close(r);
     hxq_close(w);
+}
+
+HXTEST(shared_reader)
+{
+    test_key = NULL;
+    shared_reader_body();
+}
+
+HXTEST(shared_reader_encrypted)
+{
+    tk_run(shared_reader_body);
 }
 
 HXTEST(positions_that_are_not)
@@ -521,6 +568,7 @@ HXTEST(format_1_has_no_feed)
     hxq__header_encode(hdr, 1);
     HXREQUIRE_EQ_INT(st.append(st.ctx, hdr, sizeof hdr, &at), 0);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXCHECK_EQ_INT(hxq_feed_open(db, NULL, &f), HXQ_E_FORMAT);
@@ -538,7 +586,7 @@ HXTEST(format_1_has_no_feed)
 }
 
 /* Damage to a synced record: the feed says so, and keeps saying so. */
-HXTEST(damage_is_reported)
+static void damage_is_reported_body(void)
 {
     hxq_db *db = NULL;
     hxq_feed *f = NULL;
@@ -554,9 +602,9 @@ HXTEST(damage_is_reported)
     HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
     fp = fopen(path, "r+b");
     HXREQUIRE(fp != NULL);
-    fseek(fp, 32 + 22 + 20 + 1 + 4, SEEK_SET);
+    fseek(fp, (long)(tk_first() + 22 + TK_SEAL + 20 + 1 + 4), SEEK_SET);
     ch_ = fgetc(fp);
-    fseek(fp, 32 + 22 + 20 + 1 + 4, SEEK_SET);
+    fseek(fp, (long)(tk_first() + 22 + TK_SEAL + 20 + 1 + 4), SEEK_SET);
     fputc(ch_ ^ 0x40, fp);
     fclose(fp);
     HXREQUIRE_EQ_INT(open_file(path, HXQ_OPEN_READONLY, &db), HXQ_OK);
@@ -566,6 +614,17 @@ HXTEST(damage_is_reported)
     HXCHECK_EQ_INT(hxq_feed_next(f, &c), HXQ_E_CORRUPT); /* stays */
     hxq_feed_close(f);
     hxq_close(db);
+}
+
+HXTEST(damage_is_reported)
+{
+    test_key = NULL;
+    damage_is_reported_body();
+}
+
+HXTEST(damage_is_reported_encrypted)
+{
+    tk_run(damage_is_reported_body);
 }
 
 /* A storage over a buffer the test can change under the database. */
@@ -614,7 +673,7 @@ static void ms_close(void *ctx)
 
 /* A value's bytes changed after hxq_feed_next checked them: hxq_feed_value
  * checks again, and says so. */
-HXTEST(values_are_checked_again)
+static void values_are_checked_again_body(void)
 {
     static mem_st m;
     hxq_storage st;
@@ -633,6 +692,7 @@ HXTEST(values_are_checked_again)
     st.close = ms_close;
     st.ctx = &m;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_put(db, "a", 1, "a value", 7), HXQ_OK);
@@ -640,16 +700,27 @@ HXTEST(values_are_checked_again)
     HXREQUIRE_EQ_INT(hxq_feed_open(db, NULL, &f), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_feed_next(f, &c), HXQ_OK);
     HXCHECK_EQ_INT(hxq_feed_value(f, v, sizeof v, &vl), HXQ_OK);
-    m.buf[32 + 20 + 1 + 2] ^= 1; /* the value, now */
+    m.buf[tk_first() + 20 + 1 + 2] ^= 1; /* the value, now */
     HXCHECK_EQ_INT(hxq_feed_value(f, v, sizeof v, &vl), HXQ_E_CORRUPT);
-    m.buf[32 + 20 + 1 + 2] ^= 1;
+    m.buf[tk_first() + 20 + 1 + 2] ^= 1;
     hxq_feed_close(f);
     hxq_close(db);
 }
 
+HXTEST(values_are_checked_again)
+{
+    test_key = NULL;
+    values_are_checked_again_body();
+}
+
+HXTEST(values_are_checked_again_encrypted)
+{
+    tk_run(values_are_checked_again_body);
+}
+
 /* Opening a feed allocates once: a failure changes nothing and leaks
  * nothing. */
-HXTEST(allocation_failures)
+static void allocation_failures_body(void)
 {
     long k;
     for (k = 0;; k++) {
@@ -664,6 +735,7 @@ HXTEST(allocation_failures)
         c.fail_after = -1;
         a = counting_allocator(&c, -1);
         hxq_options_init(&o);
+        o.crypto = test_key;
         o.alloc = &a;
         o.flags = HXQ_OPEN_RAM;
         HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -687,6 +759,17 @@ HXTEST(allocation_failures)
             break;
     }
     HXCHECK(k >= 1);
+}
+
+HXTEST(allocation_failures)
+{
+    test_key = NULL;
+    allocation_failures_body();
+}
+
+HXTEST(allocation_failures_encrypted)
+{
+    tk_run(allocation_failures_body);
 }
 
 HXTESTS_MAIN()

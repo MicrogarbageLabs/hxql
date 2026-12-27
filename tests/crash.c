@@ -17,6 +17,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "test_key.h"
 #include "hxq_internal.h"
 #ifdef HXQ_ENABLE_DOCS
 #include "hxq_doc.h"
@@ -277,6 +278,7 @@ static hxq_db *open_reader(medium *m, hxq_storage *st)
     hxq_db *rd = NULL;
     *st = storage_of(m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = st;
     o.flags = HXQ_OPEN_SHARED;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &rd), HXQ_OK);
@@ -310,6 +312,7 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     compressing = rnd() % 3 == 0; /* format 5.0: values stored compressed */
     st = storage_of(&live_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.flags = sync_writes ? HXQ_OPEN_SYNC_WRITES : 0;
     o.compress_min = compressing ? 32 : 0;
@@ -463,6 +466,7 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
         hurt_m.data[at] ^= (uint8_t)(1u << (rnd() % 8));
         st = storage_of(&hurt_m);
         hxq_options_init(&o);
+        o.crypto = test_key;
         o.storage = &st;
         o.flags = HXQ_OPEN_READONLY | HXQ_OPEN_CHECK_ALL;
         HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_E_CORRUPT);
@@ -500,6 +504,7 @@ static void trial(uint32_t seed, int *matched_some_unsynced, int *damaged)
     readonly = (int)(rnd() % 2);
     st = storage_of(&crashed_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.flags = readonly ? HXQ_OPEN_READONLY : 0;
     if (rnd() % 3 == 0) /* every record read: the synced end from the markers it meets */
@@ -626,6 +631,7 @@ static void enc_trial(uint32_t seed)
     enc_cur = rnd() % 4 != 0; /* else plain, encrypted by a compaction later */
     st = storage_of(&live_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.crypto = enc_cur ? &key : NULL;
     o.compress_min = rnd() % 3 == 0 ? 32 : 0;
@@ -735,6 +741,7 @@ static void enc_trial(uint32_t seed)
         hurt_m.data[at] ^= (uint8_t)(1u << (rnd() % 8));
         st = storage_of(&hurt_m);
         hxq_options_init(&o);
+        o.crypto = test_key;
         o.storage = &st;
         o.crypto = enc_cur ? &key : NULL;
         o.flags = HXQ_OPEN_READONLY | HXQ_OPEN_CHECK_ALL;
@@ -745,6 +752,7 @@ static void enc_trial(uint32_t seed)
     readonly = (int)(rnd() % 2);
     st = storage_of(&crashed_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.crypto = enc_cur ? &key : NULL;
     o.flags = (readonly ? HXQ_OPEN_READONLY : 0) | (rnd() % 3 == 0 ? HXQ_OPEN_CHECK_ALL : 0);
@@ -962,8 +970,8 @@ static void doc_trial(uint32_t seed)
      * first compaction converts it to 10.0, then an index of two paths
      * and a multikey one are declared (they are saved as 7.0's are); its
      * documents have an array t */
-    int wide = (seed >> 9) % 4 == 0, converted = 0;
-    int saving = seed % 2 || expiring || wide; /* (8.0 is 7.0 and more) */
+    int wide = (seed >> 9) % 4 == 0 && !test_key, converted = 0; /* (11.0 has 10.0's) */
+    int saving = seed % 2 || expiring || wide || test_key; /* (8.0 and 11.0 are 7.0 and more) */
     uint64_t next[2] = { 1, 1 }, next_saved[2] = { 1, 1 };
     medium *cur = &live_m, *inc = NULL; /* inc: a compaction in steps' copy */
 
@@ -972,6 +980,7 @@ static void doc_trial(uint32_t seed)
     live_m.marker_at = -1;
     st = storage_of(&live_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     if (rnd() % 2)
         o.checkpoint_bytes = 1; /* a checkpoint, with the collections, at
@@ -994,6 +1003,10 @@ static void doc_trial(uint32_t seed)
     if (wide) { /* not yet */
         HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n, pad"), HXQ_E_FORMAT);
         HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_E_FORMAT);
+    }
+    if (test_key) { /* 11.0 has them from the start */
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n, pad"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
     }
     if (saving) { /* built now, so that it is kept up to date and saved */
         hxq_query *q = NULL;
@@ -1148,6 +1161,7 @@ static void doc_trial(uint32_t seed)
 
     st = storage_of(&crashed_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.flags = rnd() % 2 ? HXQ_OPEN_READONLY : 0;
     if (expiring)
@@ -1183,7 +1197,7 @@ static void doc_trial(uint32_t seed)
             doc_loaded_compacted += compacted;
         }
         for (k = 1; hxq_index_state(d, "c", k, &flags, NULL) == HXQ_OK; k++) {
-            HXCHECK(wide && converted); /* (only declared then) */
+            HXCHECK((wide && converted) || test_key); /* (only declared then) */
             if (flags & HXQ_INDEX_LOADED) {
                 HXCHECK_EQ_INT(hxq_index_check(d, "c", k), HXQ_OK);
                 doc_wide_loaded++;
@@ -1204,7 +1218,7 @@ static void doc_trial(uint32_t seed)
     hxq_close(db);
 }
 
-HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
+static void documents_through_power_cuts_body(void)
 {
     uint32_t seed;
     live_m.data = (uint8_t *)malloc(CAP);
@@ -1225,7 +1239,7 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
     hxtests_note("conversions to 10.0: %d finished, %d cut in the middle; %d indexes of two "
                  "paths or multikey loaded after a cut, %d of them multikey",
                  doc_converted, doc_converted_cut, doc_wide_loaded, doc_multi_loaded);
-    HXCHECK(doc_converted > 20 && doc_converted_cut > 10 && doc_wide_loaded > 10);
+    HXCHECK((test_key || (doc_converted > 20 && doc_converted_cut > 10)) && doc_wide_loaded > 10);
     HXCHECK(doc_multi_loaded > 5);
     free(alt_m.data);
     hxtests_note("document transactions: %d committed, %d rolled back, %d open at the crash",
@@ -1236,6 +1250,17 @@ HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
     HXCHECK(doc_from_ckpt > 300);
     free(live_m.data);
     free(crashed_m.data);
+}
+
+HXTEST(documents_through_power_cuts, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    documents_through_power_cuts_body();
+}
+
+HXTEST(documents_through_power_cuts_encrypted, .timeout_ms = 120000)
+{
+    tk_run(documents_through_power_cuts_body);
 }
 #endif /* HXQ_ENABLE_DOCS */
 
@@ -1279,12 +1304,14 @@ static void replica_trial(uint32_t seed, int *behind, int *resyncs)
     static slot now[NK], pnow[NK];
     rng = seed ? seed : 1;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &p), HXQ_OK);
     rep_m.size = rep_m.durable = 0;
     rep_m.marker_at = -1;
     st = storage_of(&rep_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &r), HXQ_OK);
     cut = (int)(rnd() % RSTEPS);
@@ -1334,6 +1361,7 @@ static void replica_trial(uint32_t seed, int *behind, int *resyncs)
 
     st = storage_of(&rep_crashed);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &r), HXQ_OK);
     slots_of(r, now);
@@ -1358,7 +1386,7 @@ static void replica_trial(uint32_t seed, int *behind, int *resyncs)
     hxq_close(p);
 }
 
-HXTEST(replicas_through_power_cuts, .timeout_ms = 120000)
+static void replicas_through_power_cuts_body(void)
 {
     uint32_t seed;
     int behind = 0, resyncs = 0;
@@ -1373,6 +1401,17 @@ HXTEST(replicas_through_power_cuts, .timeout_ms = 120000)
     HXCHECK(resyncs > 200);
     free(rep_m.data);
     free(rep_crashed.data);
+}
+
+HXTEST(replicas_through_power_cuts, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    replicas_through_power_cuts_body();
+}
+
+HXTEST(replicas_through_power_cuts_encrypted, .timeout_ms = 120000)
+{
+    tk_run(replicas_through_power_cuts_body);
 }
 
 /* ---- snapshot copies through power cuts ------------------------------------------ */
@@ -1424,6 +1463,7 @@ static void copy_trial(uint32_t seed, int *finished, int *cut_short, int *opened
     cp_m.marker_at = -1;
     st = storage_of(&src_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.checkpoint_bytes = 2048;
     o.compress_min = rnd() % 2 ? 32 : 0;
@@ -1453,12 +1493,14 @@ static void copy_trial(uint32_t seed, int *finished, int *cut_short, int *opened
 
     st = storage_of(&src_crashed); /* the database: as at its last sync */
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE(db_matches(db, now));
 
     dst = storage_of(&cp_crashed);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &dst;
     if (done) {
         (*finished)++;
@@ -1495,7 +1537,7 @@ static void copy_trial(uint32_t seed, int *finished, int *cut_short, int *opened
     hxq_close(db);
 }
 
-HXTEST(snapshot_copies_through_power_cuts, .timeout_ms = 120000)
+static void snapshot_copies_through_power_cuts_body(void)
 {
     uint32_t seed;
     int finished = 0, cut_short = 0, opened_short = 0;
@@ -1513,6 +1555,17 @@ HXTEST(snapshot_copies_through_power_cuts, .timeout_ms = 120000)
     free(src_crashed.data);
     free(cp_m.data);
     free(cp_crashed.data);
+}
+
+HXTEST(snapshot_copies_through_power_cuts, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    snapshot_copies_through_power_cuts_body();
+}
+
+HXTEST(snapshot_copies_through_power_cuts_encrypted, .timeout_ms = 120000)
+{
+    tk_run(snapshot_copies_through_power_cuts_body);
 }
 
 #ifdef HXQ_ENABLE_DOCS
@@ -1590,6 +1643,7 @@ static void doc_copy_trial(uint32_t seed, int *finished, int *from_section, int 
     cp_m.marker_at = -1;
     st = storage_of(&src_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.checkpoint_bytes = 2048;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -1614,6 +1668,7 @@ static void doc_copy_trial(uint32_t seed, int *finished, int *from_section, int 
 
     dst = storage_of(&cp_crashed);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &dst;
     if (done) {
         uint64_t so;
@@ -1669,7 +1724,7 @@ static void doc_copy_trial(uint32_t seed, int *finished, int *from_section, int 
     }
 }
 
-HXTEST(document_copies_through_power_cuts, .timeout_ms = 120000)
+static void document_copies_through_power_cuts_body(void)
 {
     uint32_t seed;
     int finished = 0, from_section = 0, opened_short = 0;
@@ -1685,6 +1740,17 @@ HXTEST(document_copies_through_power_cuts, .timeout_ms = 120000)
     free(src_m.data);
     free(cp_m.data);
     free(cp_crashed.data);
+}
+
+HXTEST(document_copies_through_power_cuts, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    document_copies_through_power_cuts_body();
+}
+
+HXTEST(document_copies_through_power_cuts_encrypted, .timeout_ms = 120000)
+{
+    tk_run(document_copies_through_power_cuts_body);
 }
 #endif /* HXQ_ENABLE_DOCS */
 
@@ -1751,6 +1817,7 @@ static void x_trial(uint32_t seed, int *behind)
     x_m.marker_at = -1;
     st = storage_of(&x_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.clock = x_clock;
     o.checkpoint_bytes = 512;
@@ -1813,6 +1880,7 @@ static void purge_trial(uint32_t seed, int *partial)
     x_m.marker_at = -1;
     st = storage_of(&x_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.clock = x_clock;
     o.checkpoint_bytes = 512;
@@ -1904,6 +1972,7 @@ static void doc_purge_trial(uint32_t seed, int *partial, int *loaded)
     x_m.marker_at = -1;
     st = storage_of(&x_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.clock = x_clock;
     o.checkpoint_bytes = rnd() % 2 ? 512 : HXQ_CHECKPOINT_NEVER;
@@ -1973,7 +2042,7 @@ static void doc_purge_trial(uint32_t seed, int *partial, int *loaded)
     hxq_close(db);
 }
 
-HXTEST(document_purges_through_power_cuts, .timeout_ms = 120000)
+static void document_purges_through_power_cuts_body(void)
 {
     uint32_t seed;
     int partial = 0, loaded = 0;
@@ -1987,6 +2056,17 @@ HXTEST(document_purges_through_power_cuts, .timeout_ms = 120000)
     HXCHECK(partial > 100 && loaded > 100);
     free(x_m.data);
     free(x_crashed.data);
+}
+
+HXTEST(document_purges_through_power_cuts, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    document_purges_through_power_cuts_body();
+}
+
+HXTEST(document_purges_through_power_cuts_encrypted, .timeout_ms = 120000)
+{
+    tk_run(document_purges_through_power_cuts_body);
 }
 #endif /* HXQ_ENABLE_DOCS */
 
@@ -2045,6 +2125,7 @@ static void ns_trial(uint32_t seed, int *behind)
     x_m.marker_at = -1;
     st = storage_of(&x_m);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     o.checkpoint_bytes = 512;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);

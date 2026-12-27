@@ -20,7 +20,6 @@
 
 #include <string.h>
 
-#define CHUNK 512 /* bytes CRC'd per read */
 
 /* A replica's position: 00 'r' -> epoch u64, offset u64 (little-endian). */
 static const uint8_t POSKEY[2] = { 0, 'r' };
@@ -42,38 +41,18 @@ struct hxq_feed
     hxq_status err;  /* sticky: an error (never HXQ_NOT_FOUND, which ends
                         only until more is synced) */
     uint32_t max_key, max_value;
-    uint8_t chunk[CHUNK];
     uint8_t *key;    /* max_key bytes, after the struct */
 };
 
-/* n bytes at `at` into *crc, and into dst if given. */
-static hxq_status crc_bytes(hxq_feed *f, uint64_t at, uint32_t n, uint8_t *dst,
-                            uint32_t *crc)
-{
-    while (n) {
-        uint32_t k = n < CHUNK ? n : CHUNK;
-        uint8_t *buf = dst ? dst : f->chunk;
-        hxq_status s = hxq__db_read_bytes(f->db, at, buf, k);
-        if (s != HXQ_OK)
-            return s;
-        *crc = hxq__crc32c(*crc, buf, k);
-        if (dst)
-            dst += k;
-        at += k;
-        n -= k;
-    }
-    return HXQ_OK;
-}
-
 /*
  * The record at `at`, before `end`: its header decoded into *r and hdr,
- * and its CRC checked (the key into f->key when `key`). HXQ_E_CORRUPT for
- * anything malformed or cut short.
+ * and checked whole, its CRC and (encrypted) its tag (the key, decrypted,
+ * into f->key when `key`). HXQ_E_CORRUPT for anything malformed or cut
+ * short.
  */
 static hxq_status read_record(hxq_feed *f, uint64_t at, uint64_t end, int key,
                               uint8_t hdr[HXQ_RECORD_HEADER_SIZE], hxq_record *r)
 {
-    uint32_t crc;
     hxq_status s;
     if (end - at < HXQ_RECORD_HEADER_SIZE)
         return HXQ_E_CORRUPT;
@@ -85,13 +64,7 @@ static hxq_status read_record(hxq_feed *f, uint64_t at, uint64_t end, int key,
         return s;
     if (key && r->klen > f->max_key)
         return HXQ_E_CORRUPT;
-    crc = hxq__crc32c(0, hdr, 16);
-    s = crc_bytes(f, at + HXQ_RECORD_HEADER_SIZE, r->klen, key ? f->key : NULL, &crc);
-    if (s == HXQ_OK)
-        s = crc_bytes(f, at + HXQ_RECORD_HEADER_SIZE + r->klen, r->vlen, NULL, &crc);
-    if (s != HXQ_OK)
-        return s;
-    return crc == r->crc ? HXQ_OK : HXQ_E_CORRUPT;
+    return hxq__db_rec_check(f->db, at, hdr, r, key ? f->key : NULL);
 }
 
 static uint64_t rec_size(const hxq_record *r)
@@ -109,8 +82,8 @@ hxq_status hxq_feed_open(hxq_db *db, const hxq_pos *from, hxq_feed **out)
     if (!out)
         return HXQ_E_INVALID;
     *out = NULL;
-    if (!db || hxq__db_encrypted(db))
-        return HXQ_E_INVALID; /* (encrypted: not yet, milestone 60) */
+    if (!db)
+        return HXQ_E_INVALID;
     s = hxq__db_feed_view(db, &epoch, &synced);
     if (s != HXQ_OK)
         return s;
@@ -169,7 +142,7 @@ static hxq_status step(hxq_feed *f, uint64_t synced, int *last)
         if (s != HXQ_OK)
             return s;
         next = f->at + rec_size(&f->r);
-        if (f->r.op == HXQ_OP_SYNC || f->r.op == HXQ_OP_CHECKPOINT) {
+        if (f->r.op == HXQ_OP_SYNC || f->r.op == HXQ_OP_CHECKPOINT || f->r.op == HXQ_OP_KEY) {
             if (f->txn)
                 return HXQ_E_CORRUPT; /* inside a transaction */
             f->at = next;

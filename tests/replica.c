@@ -11,6 +11,7 @@
 #include "hxtests.h"
 
 #include "hxql.h"
+#include "test_key.h"
 #include "hxq_internal.h"
 #include "test_alloc.h"
 #ifdef HXQ_ENABLE_DOCS
@@ -55,6 +56,7 @@ static hxq_status open_ram(hxq_db **db, const hxq_allocator *a)
 {
     hxq_options o;
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM;
     o.alloc = a;
     o.checkpoint_bytes = 1024;
@@ -164,7 +166,7 @@ static uint64_t keys_of(hxq_db *db)
 /* Step by step (a few units at a time), the replica is the primary as of
  * its position; caught up, it is the primary. Compactions on the way
  * make it start again from a full copy. */
-HXTEST(replica_is_the_primary_as_of_its_position, .timeout_ms = 120000)
+static void replica_is_the_primary_as_of_its_position_body(void)
 {
     hxq_db *p = NULL, *r = NULL;
     int round, resyncs = 0;
@@ -198,8 +200,19 @@ HXTEST(replica_is_the_primary_as_of_its_position, .timeout_ms = 120000)
     hxq_close(r);
 }
 
+HXTEST(replica_is_the_primary_as_of_its_position, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    replica_is_the_primary_as_of_its_position_body();
+}
+
+HXTEST(replica_is_the_primary_as_of_its_position_encrypted, .timeout_ms = 120000)
+{
+    tk_run(replica_is_the_primary_as_of_its_position_body);
+}
+
 /* A replica of a replica: the first's own position key is not passed on. */
-HXTEST(a_replica_of_a_replica)
+static void a_replica_of_a_replica_body(void)
 {
     hxq_db *p = NULL, *r1 = NULL, *r2 = NULL;
     int round;
@@ -229,6 +242,53 @@ HXTEST(a_replica_of_a_replica)
     hxq_close(p);
     hxq_close(r1);
     hxq_close(r2);
+}
+
+HXTEST(a_replica_of_a_replica)
+{
+    test_key = NULL;
+    a_replica_of_a_replica_body();
+}
+
+HXTEST(a_replica_of_a_replica_encrypted)
+{
+    tk_run(a_replica_of_a_replica_body);
+}
+
+/* A primary and its replicas each encrypted as opened: plain, under the
+ * primary's key, under another key, a chain through all of them, and an
+ * encrypted replica of a plain primary. Each is the primary's state. */
+HXTEST(replicas_under_other_keys)
+{
+    hxq_crypto ka = tk_make(1), kb = tk_make(2);
+    const hxq_crypto *keys[4] = { &ka, NULL, &ka, &kb };
+    hxq_db *db[4] = { NULL, NULL, NULL, NULL };
+    int i, round;
+    rng = 307;
+    for (i = 0; i < 4; i++) {
+        test_key = keys[i];
+        HXREQUIRE_EQ_INT(open_ram(&db[i], NULL), HXQ_OK);
+    }
+    test_key = NULL;
+    for (round = 0; round < 10; round++) {
+        state a, b;
+        churn(db[0], 8);
+        if (round == 4)
+            HXREQUIRE_EQ_INT(hxq_compact(db[0]), HXQ_OK); /* (a full copy again) */
+        state_of(db[0], &a);
+        for (i = 1; i < 4; i++) { /* each from the one before: a chain */
+            HXREQUIRE_EQ_INT(hxq_replicate(db[i - 1], db[i], 0, NULL), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_sync(db[i]), HXQ_OK);
+            state_of(db[i], &b);
+            HXREQUIRE(same(&a, &b));
+        }
+    }
+    for (i = 0; i < 4; i++) {
+        hxq_stats st;
+        HXCHECK_EQ_INT(hxq_get_stats(db[i], &st), HXQ_OK);
+        HXCHECK_EQ_UINT(st.format_major, keys[i] ? 11u : 4u);
+        hxq_close(db[i]);
+    }
 }
 
 static hxq_change put_ch(const char *k, const char *v)
@@ -338,7 +398,7 @@ HXTEST(apply_rules)
 
 /* A full copy of an empty primary empties the replica all the same; and
  * one with more keys than a pass of the clearing holds (64 KiB of keys). */
-HXTEST(full_copies_empty_the_replica)
+static void full_copies_empty_the_replica_body(void)
 {
     hxq_db *p = NULL, *r = NULL;
     hxq_pos at;
@@ -353,7 +413,7 @@ HXTEST(full_copies_empty_the_replica)
     HXREQUIRE_EQ_INT(hxq_replicate(p, r, 0, NULL), HXQ_OK); /* the primary has nothing */
     HXCHECK_EQ_UINT(hxq_count(r), 1); /* its position alone */
     HXREQUIRE_EQ_INT(hxq_replica_pos(r, &at), HXQ_OK);
-    HXCHECK(at.epoch == 0 && at.off == HXQ_HEADER_SIZE);
+    HXCHECK(at.epoch == 0 && at.off == tk_first());
     /* and through the reset on its own */
     for (i = 0; i < 3000; i++) {
         char k[48];
@@ -377,6 +437,17 @@ HXTEST(full_copies_empty_the_replica)
     hxq_close(r);
 }
 
+HXTEST(full_copies_empty_the_replica)
+{
+    test_key = NULL;
+    full_copies_empty_the_replica_body();
+}
+
+HXTEST(full_copies_empty_the_replica_encrypted)
+{
+    tk_run(full_copies_empty_the_replica_body);
+}
+
 /* A read-only replica, and one of format 2 (no transactions). */
 HXTEST(replicas_that_cannot)
 {
@@ -391,6 +462,7 @@ HXTEST(replicas_that_cannot)
     hxq__header_encode(hdr, 2);
     HXREQUIRE_EQ_INT(st.append(st.ctx, hdr, sizeof hdr, &at), 0);
     hxq_options_init(&o);
+    o.crypto = test_key;
     o.storage = &st;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &r), HXQ_OK);
     HXCHECK_EQ_INT(hxq_apply(r, &c, 1, &end, 0), HXQ_E_FORMAT);
@@ -401,6 +473,7 @@ HXTEST(replicas_that_cannot)
         snprintf(path, sizeof path, "%s/ro.db", hxtests_dir());
         remove(path);
         hxq_options_init(&o);
+        o.crypto = test_key;
         o.flags = HXQ_OPEN_CREATE;
         HXREQUIRE_EQ_INT(hxq_open(path, &o, &r), HXQ_OK);
         hxq_close(r);
@@ -415,7 +488,7 @@ HXTEST(replicas_that_cannot)
 /* Documents, collections and index declarations come across: a docs
  * handle opened on the replica sees what the primary's does. While one is
  * attached, the replica takes nothing. */
-HXTEST(documents_come_across)
+static void documents_come_across_body(void)
 {
     hxq_db *p = NULL, *r = NULL;
     hxq_docs *dp = NULL, *dr = NULL;
@@ -479,12 +552,23 @@ HXTEST(documents_come_across)
     hxq_close(p);
     hxq_close(r);
 }
+
+HXTEST(documents_come_across)
+{
+    test_key = NULL;
+    documents_come_across_body();
+}
+
+HXTEST(documents_come_across_encrypted)
+{
+    tk_run(documents_come_across_body);
+}
 #endif
 
 /* Every allocation failing in turn, on either side: each failure is
  * HXQ_E_NOMEM, and the replica is still the primary as of its position;
  * nothing leaks. */
-HXTEST(allocation_failures, .timeout_ms = 120000)
+static void allocation_failures_body(void)
 {
     long k;
     int round, failed_some = 0;
@@ -544,6 +628,17 @@ HXTEST(allocation_failures, .timeout_ms = 120000)
         }
     }
     HXCHECK(failed_some > 10);
+}
+
+HXTEST(allocation_failures, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    allocation_failures_body();
+}
+
+HXTEST(allocation_failures_encrypted, .timeout_ms = 120000)
+{
+    tk_run(allocation_failures_body);
 }
 
 HXTESTS_MAIN()

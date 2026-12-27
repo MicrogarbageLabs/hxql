@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is done. Phase 24 (section 30: expressions, milestones 57-58) is done. The road to 1.0 (section 31: Phases 25-29, milestones 59-72) is planned; Phase 25 (section 32: encryption at rest, milestones 59-60) is planned in detail, and milestone 59 (the cipher, on Monocypher, and encrypted records) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is done. Phase 24 (section 30: expressions, milestones 57-58) is done. The road to 1.0 (section 31: Phases 25-29, milestones 59-72) is planned; Phase 25 (section 32: encryption at rest, milestones 59-60) is done. Phase 26 (section 33: partial updates, milestones 61-62) is planned in detail. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -2266,5 +2266,97 @@ The library wipes its copies of keys when it closes (and any key it derives). Ev
 60. **Everything on top, encrypted**: shared readers (`hxq_refresh` with the key), the feed and replicas, snapshots and their copies, the flash adapter, the documents layer (its checkpoint section, saved indexes and their mapping through compactions), the tool, README, AGENTS.md, an example (`examples/kv_encrypted.c`: a database created encrypted, reopened with the wrong key and the right one, then rekeyed). Tests:
     * `tests/shared.c`, `tests/feed.c`, `tests/replica.c`, `tests/snapshot.c`, `tests/flash.c`: each runs its model again on an encrypted database (a replica encrypted, plain, or under another key); `tests/docckpt.c`, `tests/docshared.c`: indexes saved in encrypted checkpoints, loaded and mapped entry for entry a build's; `tests/docs.c`: its allocation sweep encrypted;
     * `tests/crash.c`: documents and a flash image encrypted under power cuts; `tests/tool.c`: `--key-file`, `info`, `encrypt`, `decrypt`, `rekey`, a wrong key's message and exit code.
+    Done. No new format: the store's part is in `src/hxq_db.c` (readers given the key, their switch to a compaction's file, snapshot copies sealed under a salt of their own through `reseal`, `hxq__db_rec_check`), the feed's in `src/hxq_feed.c`, the tool's in `tools/hxql.c`. Changes and findings:
+    * **The feed reads records through the store's checks** (`hxq__db_rec_check`: the CRC, then the tag, the key decrypted) instead of its own CRC loop, and passes over the KEY record as it does markers and checkpoints; a CHECKPOINT's seal is not checked there (the feed never reads its contents), only its CRC. A new database's feed starts after its KEY record and marker, so an empty encrypted primary's position is there, not at 32.
+    * **A reader follows the writer's compactions under its key**: the new file is opened with the reader's key, and with none if that is refused (a decrypting compaction's copy); a copy under another key (a rekey) is `HXQ_E_KEY`, the reader staying where it was until opened again with the new key. A reader opened before the database's creation was synced sees it empty and checks the KEY record at the refresh that first finds a marker.
+    * **A snapshot's copy is encrypted as its database is**, under a salt of its own (a KEY record of its own, each record re-sealed for its new offset, the position key and the checkpoint sealed); `cp_reseal` became `reseal`, which a compaction and a snapshot copy share. A document snapshot's copy carries its section in that checkpoint.
+    * **The documents layer and the flash adapter needed no code**: documents are read through the store's decrypting reads, the checkpoint section and saved indexes are sealed with the checkpoint, and the flash adapter is below encryption.
+    * **The tool**: `--key-file FILE` (32 bytes, or 64 hex digits) for every command, `info` saying `encrypted yes|no`, and `encrypt` (the key file's key is the copy's: the database is opened without it), `decrypt` and `rekey --new-key-file FILE`; a file that is not a key, or cannot be read, exits 1 with why, a key option a command does not take exits 2. Its usage text passed C99's 4095-byte limit for a string and is now three.
+    * **Tests run encrypted through one switch** (`tests/test_key.h`): every open of a suite sets `o.crypto = test_key`, and a model test's body runs again through `tk_run` with a fixed key and a deterministic random source. Each plain twin sets `test_key` to NULL first, since a failed check jumps out of an encrypted body before `tk_run` can.
+    * **A bug the encrypted twins found**: ordered iteration over a snapshot returned keys not decrypted and never checked their tags (it read records by their CRC alone); it now reads through `rec_check`.
+    * **A step's budget has to exceed what is written between two steps**, or a compaction in steps never reaches the log's end: a sealed record is 28 bytes longer, and the documents' allocation sweep, writing one document before each 64-byte step, never finished encrypted. `hxql.h` says so now; the sweep's encrypted steps are 128 bytes.
+    * An encrypted database is 11.0, so 7.0's saved indexes and 10.0's compound and multikey indexes are there from its creation: the crash suite's encrypted document trials declare compound and multikey indexes at once instead of converting.
+
+    Tests:
+    * encrypted twins of the model tests in `tests/shared.c` (5, and readers through compactions that encrypt, rekey and decrypt, and readers opened before the key was synced), `tests/feed.c` (7), `tests/replica.c` (5, and a chain of replicas each plain or under one of two keys), `tests/snapshot.c` (10), `tests/flash.c` (5, power cuts at every operation and compactions cut at every operation among them), `tests/docs.c` (5, its allocation sweep among them), `tests/docckpt.c` (6: saved indexes, compactions keeping them, refreshes following the notes, each entry for entry a build's), `tests/docshared.c` (3), `tests/docsnap.c` (4) and `tests/crash.c` (5: documents, replicas, snapshot and document copies and document purges under power cuts);
+    * `tests/tool.c`: `keys_and_encryption` (created encrypted, no key or value in the file, a wrong key's message and exit code, read-only and shared, a backup encrypted under a salt of its own, rekey, decrypt, encrypt, documents and indexes, every usage error) and `flash_image_encrypted`;
+    * `tests/encrypt.c`: 200 bytes of live records changed in turn under an open handle, their CRCs made right: the feed, an ordered snapshot and a snapshot's copy each refuse every one.
+
+    Mutation checks: 15 planted bugs caught, three only after tests were added or corrected for them (a snapshot's copy sharing its database's salt, a reader keeping the old file's nonce through a compaction, and the feed's record check passing over the tag).
 
 Not in this phase: a passphrase KDF, keys from a hardware store, protection from rollback to an earlier synced state, hiding record sizes and counts (padding), encrypting only some namespaces or collections, and a cipher other than ChaCha20-Poly1305.
+
+## 33. Phase 26: partial updates
+
+Decided (2026-12-26): Phase 26 changes documents **in place**: a caller says what to change (`set n = n + 1`, `unset draft`, `push tags "new"`) and hxql reads, changes and writes each document itself, in one transaction, for one document or every document a filter selects. A counter needs no read by the caller and no retry: one writer and one transaction make each update atomic. It is the second phase of the road to 1.0 (section 31). The choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### No format step
+
+An update writes each changed document whole, as `hxq_doc_put` does: a PUT record of its canonical bytes. Nothing new is written, so any database the documents layer opens can be updated, and the feed, replicas, snapshots, shared readers, checkpoints and compactions see ordinary puts.
+
+### The actions (`docs/QUERY.md` gains a section, "Updates")
+
+```
+set n = coalesce(n, 0) + 1
+set price = price * 1.1, updated = ? where kind = "book" and price < 20
+unset draft, set state = "published" where reviewed = true
+push tags "new", pull tags "old" where tags[*] = "old"
+add tags "seen" order by t desc limit 10
+```
+
+* **`set p = e`**: the value of expression `e` (section 30's expressions: arithmetic, functions, paths, values, parameters) at path `p`. Missing maps on the way are made (`set a.b.c = 1` on `{}` gives `{"a": {"b": {"c": 1}}}`); an array index must exist (`set a[2] = x` on a shorter array is a failure, not a pad of nulls) *(default)*. **A missing result unsets `p`** *(default)*: "missing in, missing out" carries through, so `set n = n + 1` leaves a document without `n` without one; `coalesce(n, 0) + 1` starts a counter.
+* **`unset p`**: removes the field (an array's element: removed, the later ones moving up), nothing if absent.
+* **`push p e`**: appends `e`'s value to the array at `p`, making `[e]` if `p` is missing; nothing if `e` is missing. **`add p e`**: the same, unless an element already equals it (equality as `=` has it: `1` and `1.0` are one value) *(default; a set's "add to set")*. **`pull p e`**: removes every element equal to `e`'s value; nothing if `p` is missing or `e` is.
+* **Every right side is computed from the document as it was** *(default; as SQL's `UPDATE` does)*, then the actions apply in order: `set a = b, b = a` swaps. Two actions on one path, or one on a path inside another's (`set a = 1, unset a.b`), are refused when the update is built (`HXQ_E_INVALID`): their order would matter.
+* **Paths** are plain (names and indexes); `[*]` in an action's path is refused (every element changed is a later question).
+* **What an update may not make** is refused for that document and so for the whole update (nothing written): a path through a value that is not a map or array (`set a.b = 1` where `a` is a number), an index past an array's end, a `push` onto a value that is not an array, a document that would exceed `max_value_len` (`HXQ_E_TOO_LARGE`), a unique index's value already held (`HXQ_E_EXISTS`). The first three are **`HXQ_E_TYPE`** *(default; a new status, appended)*: a document's shape, not the update's text, is wrong, and the caller can tell the two apart.
+
+### Which documents
+
+* **One document**: by collection and id (`HXQ_NOT_FOUND` if absent or expired). With `HXQ_UPDATE_UPSERT` *(default)*, an absent one is updated from an empty map and stored (a counter made by its first increment).
+* **Every match**: the query's filter selects them (no filter: all), and `order by` with `limit` and `offset` choose some (`... order by t desc limit 10`: the newest ten). Expired documents are never matched.
+* **The matches are found first, then changed** *(default)*: their ids are collected (in memory, as a sort's keys are: `HXQ_E_NOMEM` if they do not fit), and each is read, changed and written in id order. So an update of an indexed path, read through that index, never meets a document it has already changed (the "Halloween problem"), and the documents it changes are exactly those that matched before it began.
+* **A document left as it was is not written**: when its new canonical bytes equal its old, no record, no feed unit, and it counts as matched, not changed.
+* **Expiry is kept**: an updated document expires when it did *(default; unlike a put, which replaces it with one that never expires)*.
+
+### Atomicity
+
+* **An update is a transaction**: on its own (none open), it begins and commits one: every document changed or none, across a crash too.
+* **Inside the caller's transaction** it is part of it. Everything that can refuse a document (types, sizes, unique values) is checked for every match before anything is written: computing each new document once to check it, and once more to write it, so the memory held is one document at a time. A failure after that (`HXQ_E_NOMEM`, `HXQ_E_IO` in the middle of the writes) cannot be taken back alone, so it **fails the transaction** *(default)*: every later write in it and its commit return that status, and only `hxq_docs_rollback` ends it.
+* **Unique indexes** are checked document by document in the order written, against the store as it then is: an update that would swap two documents' unique values is refused *(default; checks deferred to the commit would be a larger change)*. The check of the first pass sees the values the update's own earlier documents would take, so a refusal is never discovered in the second.
+* **The counts, the indexes** (multikey, compound, unique), **the feed** (one unit per changed document, the whole update one transaction's units) and **shared readers** follow, each as for puts; a cursor open makes an update `HXQ_E_BUSY`, as it does a put.
+
+### The API (`include/hxq_doc.h`)
+
+```c
+/* Actions, on a query (its expression builders give the values): */
+hxq_status hxq_query_set(hxq_query *q, const char *path, hxq_qn e);
+hxq_status hxq_query_unset(hxq_query *q, const char *path);
+hxq_status hxq_query_push(hxq_query *q, const char *path, hxq_qn e);
+hxq_status hxq_query_add(hxq_query *q, const char *path, hxq_qn e);
+hxq_status hxq_query_pull(hxq_query *q, const char *path, hxq_qn e);
+
+/* Every match of q (its filter, order, offset, limit): *matched, *changed. */
+hxq_status hxq_query_update(hxq_docs *docs, const char *coll, hxq_query *q,
+                            uint64_t *matched, uint64_t *changed);
+/* One document; flags: HXQ_UPDATE_UPSERT. *changed: 0 or 1. */
+hxq_status hxq_doc_update(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
+                          hxq_query *q, uint32_t flags, int *changed);
+HXQ_E_TYPE   /* a document whose shape an update cannot change so */
+```
+
+An update is a query with actions *(default)*: the actions' values are expressions, which are nodes of a query, and the filter and order an update selects with are a query's. A query with actions cannot be opened as a cursor, and one with groups, aggregates or projected items cannot have actions (`HXQ_E_INVALID`); `hxq_doc_update` uses only the actions (a filter given is `HXQ_E_INVALID`, not silently ignored). Parameters bind as for any query.
+
+### The QL and the tool
+
+* An update's text is its actions, separated by commas (`set` taking several assignments, `set a = 1, b = 2`), then optionally `where` and the filter, then `order by`, `limit`, `offset` as today *(default)*. A text that starts with `set`, `unset`, `push`, `add` or `pull` followed by a path is an update; anything else parses as today, so a field named `set` can still be filtered on (`set = 1`).
+* `hxql update DB COLL 'TEXT'` prints the matched and changed counts; `--id ID` updates one document (`--upsert`); parameters as `find` takes them.
+
+### Milestones (each a separate commit)
+
+61. **Updates in the C API**: the actions and their checks (`src/hxq_update.c`, new: a document's new canonical bytes from its old and the actions, never more than one document in memory besides the old), `hxq_query_update`, `hxq_doc_update`, upserts, the two passes and the failed transaction, `HXQ_E_TYPE`, `QUERY.md`'s "Updates" (normative: the meaning and the refusals). Tests:
+    * `tests/update.c` (new): a model of updates (`tests/update_model.h`, new: actions applied to the query model's documents, refusals included) against random documents and random actions with random expressions, filters, orders and limits, on collections with indexes (one-path, compound, multikey, unique) and without, through transactions (rolled back too, and failed ones), reopens, compactions (whole and in steps, updates between) and expiry with a test clock: every document the model's, every index entry for entry a build's, every count right; updates that refuse leave the store, its stats and the log's size exactly as before; the feed replayed gives the same documents; a snapshot taken before an update keeps the old ones; a document left as it was writes nothing; the Halloween case (an update of `n` matched through the index on `n`) changes each document once.
+    * the allocation sweep in `tests/update.c` (every allocation failing once and from each point, in and out of a caller's transaction: as before, or a failed transaction that rolls back to as before); `tests/crash.c`: power cuts in the middle of updates of many documents (each comes back all or none); `tests/docshared.c`: a shared reader sees an update whole at the writer's sync.
+62. **Updates in the QL and the tool**: the grammar, `hxql update`, README, AGENTS.md, an example (`examples/doc_counters.c`: page views counted with upserts, tags pushed and pulled, a price change over a filter). Tests: `tests/ql.c` (the grammar, every error with its offset, a field named `set`); `tests/update.c` runs its random updates again written in the QL (rendered from the model's actions); `tests/tool.c`: `update` with and without `--id`, its output and exit codes.
+
+Not in this phase: `[*]` in an action's path (every element changed), conditions on elements in `pull` (Phase 27's element match), update operators beyond these (`rename`, `min`/`max` of a value, `pop`), returning the changed documents, deferred unique checks (a swap), and savepoints inside a transaction.
