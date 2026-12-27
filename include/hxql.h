@@ -558,9 +558,11 @@ hxq_status hxq_checkpoint(hxq_db *db);
  * into a second index swapped in when done (the reader keeps the old,
  * intact file until then). On Windows a writer cannot compact while a
  * shared reader has the file open (HXQ_E_BUSY). An encrypted database's
- * reader needs its key; it follows a compaction that writes a new salt or
- * decrypts, but one under another key (hxq_compact_crypto) is HXQ_E_KEY,
- * the reader staying where it was until opened again with that key. HXQ_E_BUSY while an iterator or a docs handle
+ * reader needs its key, and follows the writer's compactions under it. One
+ * that encrypts, rekeys or decrypts (hxq_compact_crypto) is HXQ_E_KEY, the
+ * reader staying where it was until opened again with the new key, or with
+ * none: a reader with a key never takes a file that is not encrypted, whose
+ * bytes nothing vouches for. HXQ_E_BUSY while an iterator or a docs handle
  * is open on the reader; HXQ_E_INVALID on a handle that is not shared.
  *
  * Handles share nothing: a writer handle and shared readers in one

@@ -99,6 +99,14 @@ static const char *dump(hxq_db *db)
     return out;
 }
 
+/* The same keys and values in both? (dump has one buffer) */
+static int same_dump(hxq_db *a, hxq_db *b)
+{
+    static char one[1 << 16];
+    strcpy(one, dump(a));
+    return strcmp(one, dump(b)) == 0;
+}
+
 /* ---- a RAM storage the test can see into, grow, and make shrink ------------------ */
 
 typedef struct
@@ -675,7 +683,7 @@ static void a_writers_compaction_body(void)
     HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
     HXCHECK(strstr(dump(rd), "k1=newer;") != NULL);
     HXCHECK_EQ_INT(hxq_refresh(rd2), HXQ_OK);
-    HXCHECK_EQ_STR(dump(rd2), dump(rd));
+    HXCHECK(same_dump(rd2, rd));
     hxq_close(w);
     hxq_close(rd);
     hxq_close(rd2);
@@ -693,9 +701,9 @@ HXTEST(a_writers_compaction_encrypted)
 }
 
 /* A reader follows a writer's compactions that encrypt, rekey and
- * decrypt: with its key, it follows each copy it can read (a decrypted
- * one too); a rekeyed copy is HXQ_E_KEY, and the reader stays as it was
- * until opened again with the new key. */
+ * decrypt: it follows copies under its key; an encrypted, a rekeyed or a
+ * decrypted copy is HXQ_E_KEY, and the reader stays as it was until opened
+ * again with the new key, or with none. */
 HXTEST(a_reader_through_encrypting_compactions)
 {
     hxq_crypto a = tk_make(1), b = tk_make(2);
@@ -738,7 +746,7 @@ HXTEST(a_reader_through_encrypting_compactions)
     HXREQUIRE_EQ_INT(put_s(w, "k2", "salted"), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_sync(w), HXQ_OK);
     HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
-    HXCHECK_EQ_STR(dump(rd), dump(w));
+    HXCHECK(same_dump(rd, w));
     HXCHECK_EQ_INT(hxq_compact_crypto(w, &b), HXQ_OK); /* rekey */
     HXREQUIRE_EQ_INT(hxq_compact(w), HXQ_OK);
     HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_E_KEY);
@@ -746,12 +754,20 @@ HXTEST(a_reader_through_encrypting_compactions)
     hxq_close(rd);
     o.crypto = &b;
     HXREQUIRE_EQ_INT(hxq_open(path, &o, &rd), HXQ_OK);
-    HXCHECK_EQ_STR(dump(rd), dump(w));
-    HXCHECK_EQ_INT(hxq_compact_crypto(w, NULL), HXQ_OK); /* decrypt: followed */
+    HXCHECK(same_dump(rd, w));
+    HXCHECK_EQ_INT(hxq_compact_crypto(w, NULL), HXQ_OK); /* decrypt */
     HXREQUIRE_EQ_INT(put_s(w, "k3", "open"), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_compact(w), HXQ_OK);
-    HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
-    HXCHECK_EQ_STR(dump(rd), dump(w));
+    for (i = 0; i < 2; i++) { /* refused, however often: it has no tags */
+        HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_E_KEY);
+        HXCHECK(strstr(dump(rd), "k2=salted;") != NULL);
+        HXCHECK(strstr(dump(rd), "k3=open;") == NULL);
+    }
+    hxq_close(rd);
+    o.crypto = NULL;
+    HXREQUIRE_EQ_INT(hxq_open(path, &o, &rd), HXQ_OK);
+    HXCHECK(strstr(dump(rd), "k3=open;") != NULL);
+    HXCHECK(same_dump(rd, w));
     hxq_close(w);
     hxq_close(rd);
 }

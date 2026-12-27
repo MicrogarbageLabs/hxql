@@ -2725,18 +2725,12 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
     o.storage = nst;
     o.crypto = db->has_cfg ? &db->cfg : NULL;
     s = hxq_open(NULL, &o, &n);
-    if (s == HXQ_E_KEY && o.crypto) { /* a decrypting compaction's copy? */
-        o.crypto = NULL;
-        if (hxq_open(NULL, &o, &n) != HXQ_OK)
-            n = NULL; /* (no: the key it needs is not this one) */
-        else
-            s = HXQ_OK;
-    }
-    if (s != HXQ_OK) {
+    if (s != HXQ_OK) { /* (HXQ_E_KEY under another key, or with a key for a
+                          file not encrypted: nothing there has a tag) */
         nst->close(nst->ctx);
         return s;
     }
-    { /* the new file's key (its own salt), or none */
+    { /* the new file's key (its own salt) */
         crypt cr = db->cr;
         db->cr = n->cr;
         n->cr = cr;

@@ -365,6 +365,9 @@ hxq_compact_crypto(db, &new_key);   /* NULL: decrypt */
 hxq_compact(db);                    /* the database goes on under new_key */
 ```
 
+A shared reader then gets `HXQ_E_KEY` from `hxq_refresh`, and stays where it
+was until opened again with the new key, or with none.
+
 The cipher is [Monocypher](https://monocypher.org)'s, vendored in
 `third_party/monocypher` (see its README); hxql writes no cipher of its own.
 

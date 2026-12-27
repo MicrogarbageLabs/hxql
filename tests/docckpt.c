@@ -1664,13 +1664,14 @@ HXTEST(a_plain_refresh_before_a_docs_open)
 
 /* ---- incremental refresh ------------------------------------------------------- */
 
-static void a_refresh_follows_the_notes_body(void)
+/* Seeds first to first + 3 (two tests, which a runner can run at once). */
+static void refresh_follows(uint32_t first)
 {
     const char *p = test_path("docckpt3.db");
     char at_sync[1 << 15];
     uint32_t seed;
     int refreshes = 0, kept = 0;
-    for (seed = 1; seed <= 8; seed++) {
+    for (seed = first; seed < first + 4; seed++) {
         hxq_db *db = NULL, *rdb = NULL;
         hxq_docs *w = NULL, *r = NULL;
         int i, in_txn = 0, syncs = 0;
@@ -1730,18 +1731,39 @@ static void a_refresh_follows_the_notes_body(void)
     }
     wide = 0;
     hxtests_note("%d refreshes checked, %d kept a built index", refreshes, kept);
-    HXCHECK(refreshes > 600 && kept > 100);
+    HXCHECK(refreshes > 300 && kept > 50);
+}
+
+static void refresh_seeds_1_to_4(void)
+{
+    refresh_follows(1);
+}
+
+static void refresh_seeds_5_to_8(void)
+{
+    refresh_follows(5);
 }
 
 HXTEST(a_refresh_follows_the_notes, .timeout_ms = 300000)
 {
     test_key = NULL;
-    a_refresh_follows_the_notes_body();
+    refresh_seeds_1_to_4();
 }
 
 HXTEST(a_refresh_follows_the_notes_encrypted, .timeout_ms = 300000)
 {
-    tk_run(a_refresh_follows_the_notes_body);
+    tk_run(refresh_seeds_1_to_4);
+}
+
+HXTEST(a_refresh_follows_the_notes_more, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    refresh_seeds_5_to_8();
+}
+
+HXTEST(a_refresh_follows_the_notes_more_encrypted, .timeout_ms = 300000)
+{
+    tk_run(refresh_seeds_5_to_8);
 }
 
 /* ---- allocation failure ---------------------------------------------------------- */
