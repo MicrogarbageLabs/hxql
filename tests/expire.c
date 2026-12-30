@@ -485,6 +485,81 @@ HXTEST(rules)
 
 /* A damaged record is corrupt, expired or not: its expiry saying it has
  * gone never hides the damage. */
+static int edge_random(void *ctx, void *buf, size_t n)
+{
+    uint8_t *p = (uint8_t *)buf;
+    (void)ctx;
+    while (n--)
+        *p++ = (uint8_t)rnd();
+    return 0;
+}
+
+/* The expiry a record carries does not count against max_value_len: a
+ * value of exactly that length, and each a little shorter, is read back
+ * by every path, also after a reopen; one longer is refused. */
+HXTEST(values_at_the_limit_that_expire)
+{
+    enum { LIM = 100 };
+    int kind; /* plain, encrypted, compressing (some values do not shrink) */
+    for (kind = 0; kind < 3; kind++) {
+        char path[1024];
+        uint8_t v[LIM + 1], got[LIM + 8];
+        hxq_crypto key;
+        hxq_options o;
+        hxq_db *db = NULL, *copy = NULL;
+        uint32_t n, vl;
+        int pass, k;
+        now = 1000;
+        snprintf(path, sizeof path, "%s/edge%d.db", hxtests_dir(), kind);
+        remove(path);
+        memset(&key, 0, sizeof key);
+        key.random = edge_random;
+        hxq_options_init(&o);
+        o.flags = HXQ_OPEN_CREATE;
+        o.clock = test_clock;
+        o.max_value_len = LIM;
+        o.crypto = kind == 1 ? &key : NULL;
+        o.compress_min = kind == 2 ? 16 : 0;
+        for (k = 0; k <= LIM; k++)
+            v[k] = (uint8_t)(kind == 2 && k > 40 ? rnd() : (uint32_t)k);
+        HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
+        for (n = LIM - 12; n <= LIM; n++)
+            HXREQUIRE_EQ_INT(hxq_put_expiring(db, &n, 4, v, n, 5000), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_put_expiring(db, "x", 1, v, LIM + 1, 5000), HXQ_E_TOO_LARGE);
+        for (pass = 0; pass < 3; pass++) { /* as written, compacted, a replica */
+            hxq_db *at = db;
+            hxq_iter *it = NULL;
+            const void *kp;
+            uint32_t kl;
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+            o.flags = pass ? 0 : HXQ_OPEN_CHECK_ALL;
+            HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
+            at = db;
+            if (pass == 2) {
+                o.flags = HXQ_OPEN_RAM;
+                HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &copy), HXQ_OK);
+                HXCHECK_EQ_INT(hxq_replicate(db, copy, 0, NULL), HXQ_OK);
+                at = copy;
+            }
+            for (n = LIM - 12; n <= LIM; n++) {
+                HXCHECK_EQ_INT(hxq_get(at, &n, 4, got, sizeof got, &vl), HXQ_OK);
+                HXCHECK(vl == n && memcmp(got, v, n) == 0);
+            }
+            HXREQUIRE_EQ_INT(hxq_iter_open(at, &it), HXQ_OK);
+            for (k = 0; hxq_iter_next(it, &kp, &kl, &vl) == HXQ_OK; k++)
+                HXCHECK_EQ_INT(hxq_iter_value(it, got, sizeof got, &vl), HXQ_OK);
+            hxq_iter_close(it);
+            HXCHECK_EQ_INT(k, 13 + (pass == 2)); /* (a replica keeps its position in a key) */
+            if (pass == 0)
+                HXCHECK_EQ_INT(hxq_compact(db), HXQ_OK);
+        }
+        HXCHECK_EQ_INT(hxq_close(copy), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+        remove(path);
+    }
+}
+
 HXTEST(damage_is_not_hidden)
 {
     hxq_storage ram, copy;

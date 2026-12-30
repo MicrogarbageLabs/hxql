@@ -1264,6 +1264,160 @@ HXTEST(documents_through_power_cuts_encrypted, .timeout_ms = 120000)
 }
 #endif /* HXQ_ENABLE_DOCS */
 
+#ifdef HXQ_ENABLE_DOCS
+/* ---- updates through power cuts (milestone 61) ----------------------------------------- */
+
+#define UDOCS 12
+#define USTATES 40
+
+static int upd_cuts, upd_txns, upd_compactions;
+
+/* Updates of many documents, each its own transaction or several in one
+ * (rolled back now and then), syncs and compactions; the power goes, in
+ * the middle of an update's records most often. What comes back is the
+ * documents after a whole number of updates, those of the last sync at
+ * least, and the indexes a build's. */
+static void update_trial(uint32_t seed)
+{
+    static int st_n[USTATES][UDOCS]; /* after each update: every n */
+    hxq_storage st;
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    medium *cur = &live_m;
+    int now_n[UDOCS], saved[UDOCS];
+    int i, k, ns = 1, synced = 0, in_txn = 0, steps, found = -1;
+
+    rng = seed;
+    live_m.size = live_m.durable = 0;
+    live_m.marker_at = -1;
+    st = storage_of(&live_m);
+    hxq_options_init(&o);
+    o.crypto = test_key;
+    o.storage = &st;
+    o.flags = HXQ_OPEN_COMPOUND_INDEXES;
+    o.checkpoint_bytes = rnd() % 2;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create_unique(d, "u", "n"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "u", "t[*]"), HXQ_OK);
+    for (i = 0; i < UDOCS; i++) {
+        char id[16], j[40];
+        snprintf(id, sizeof id, "u%02d", i);
+        snprintf(j, sizeof j, "{\"n\":%d}", now_n[i] = 1000 - i); /* (up: never a clash) */
+        HXREQUIRE_EQ_INT(hxq_doc_put_json(d, "u", id, 3, j, strlen(j), NULL), HXQ_OK);
+    }
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    memcpy(st_n[0], now_n, sizeof now_n);
+    steps = 1 + (int)(rnd() % 24);
+    for (i = 0; i < steps && ns < USTATES; i++) {
+        uint32_t r = rnd() % 10;
+        if (r < 6) { /* the documents from `lo` on, 1 more each */
+            hxq_query *q = NULL;
+            uint64_t ch = 0, want = 0;
+            int lo = 985 + (int)(rnd() % 14);
+            HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+            hxq_query_where(q, hxq_q_cmp(q, "n", HXQ_GE, hxq_v_int(lo)));
+            hxq_query_set(q, "n", hxq_x_arith(q, HXQ_ADD, hxq_x_path(q, "n"),
+                                              hxq_x_value(q, hxq_v_int(1))));
+            hxq_query_add(q, "t", hxq_x_value(q, hxq_v_int(lo)));
+            HXREQUIRE_EQ_INT(hxq_query_update(d, "u", q, NULL, &ch), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
+            for (k = 0; k < UDOCS; k++)
+                if (now_n[k] >= lo) {
+                    now_n[k]++;
+                    want++;
+                }
+            HXREQUIRE_EQ_UINT(ch, want);
+        } else if (r == 6 && !in_txn) {
+            HXREQUIRE_EQ_INT(hxq_docs_begin(d), HXQ_OK);
+            memcpy(saved, now_n, sizeof saved);
+            in_txn = 1;
+        } else if (r <= 7 && in_txn) {
+            if (rnd() % 3) {
+                HXREQUIRE_EQ_INT(hxq_docs_commit(d), HXQ_OK);
+                upd_txns++;
+            } else {
+                HXREQUIRE_EQ_INT(hxq_docs_rollback(d), HXQ_OK);
+                memcpy(now_n, saved, sizeof saved);
+            }
+            in_txn = 0;
+        } else if (r == 8 && !in_txn && rnd() % 2) {
+            hxq_storage dst;
+            medium *to = cur == &live_m ? &alt_m : &live_m;
+            to->size = to->durable = 0;
+            to->marker_at = -1;
+            dst = storage_of(to);
+            HXREQUIRE_EQ_INT(hxq_docs_compact_to(d, &dst), HXQ_OK);
+            cur = to;
+            synced = ns - 1;
+            upd_compactions++;
+        } else if (!in_txn) {
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            synced = ns - 1;
+        }
+        if (!in_txn && memcmp(st_n[ns - 1], now_n, sizeof now_n) != 0)
+            memcpy(st_n[ns++], now_n, sizeof now_n);
+    }
+    crash(cur, &crashed_m);
+    hxq_docs_close(d);
+    hxq_close(db);
+
+    st = storage_of(&crashed_m);
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    for (i = 0; i < UDOCS; i++) {
+        char id[16], *j = NULL;
+        snprintf(id, sizeof id, "u%02d", i);
+        HXREQUIRE_EQ_INT(hxq_doc_get_json(d, "u", id, 3, &j, NULL), HXQ_OK);
+        HXREQUIRE(sscanf(j, "{\"n\":%d", &now_n[i]) == 1);
+        hxq_doc_free(d, j);
+    }
+    for (k = ns - 1; k >= synced && found < 0; k--)
+        if (memcmp(st_n[k], now_n, sizeof now_n) == 0)
+            found = k;
+    if (found < 0)
+        hxtests_note("seed %u: no whole update in [%d, %d] matches", seed, synced, ns - 1);
+    HXREQUIRE(found >= 0);
+    upd_cuts += found < ns - 1 || in_txn;
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "u"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_check(d, "u", 0), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_check(d, "u", 1), HXQ_OK);
+    hxq_docs_close(d);
+    hxq_close(db);
+}
+
+static void updates_through_power_cuts_body(void)
+{
+    uint32_t seed;
+    live_m.data = (uint8_t *)malloc(CAP);
+    alt_m.data = (uint8_t *)malloc(CAP);
+    crashed_m.data = (uint8_t *)malloc(CAP);
+    HXREQUIRE(live_m.data && alt_m.data && crashed_m.data);
+    upd_cuts = upd_txns = upd_compactions = 0;
+    for (seed = 1; seed <= 1200; seed++)
+        update_trial(seed * 2246822519u);
+    hxtests_note("1200 power cuts: %d lost an update whole; %d transactions of several, "
+                 "%d compactions",
+                 upd_cuts, upd_txns, upd_compactions);
+    HXCHECK(upd_cuts > 300 && upd_txns > 200 && upd_compactions > 200);
+    free(live_m.data);
+    free(alt_m.data);
+    free(crashed_m.data);
+}
+
+HXTEST(updates_through_power_cuts, .timeout_ms = 120000)
+{
+    test_key = NULL;
+    updates_through_power_cuts_body();
+}
+
+HXTEST(updates_through_power_cuts_encrypted, .timeout_ms = 120000)
+{
+    tk_run(updates_through_power_cuts_body);
+}
+#endif /* HXQ_ENABLE_DOCS */
+
 /* ---- replicas through power cuts ---------------------------------------------------- */
 
 /*

@@ -98,7 +98,8 @@ hxq_status hxq_docs_compact_abort(hxq_docs *docs);
  * hxq_begin, hxq_commit and hxq_rollback are HXQ_E_BUSY. A commit that
  * fails leaves the transaction open; a rollback's I/O error fails the
  * database handle. hxq_docs_commit and hxq_docs_rollback are HXQ_E_BUSY
- * while a cursor is open, HXQ_E_INVALID with no transaction open;
+ * while a cursor is open, HXQ_E_INVALID with no transaction open (a
+ * transaction that hxq_query_update failed can only be rolled back);
  * hxq_docs_close rolls an open one back. hxq_docs_compact is HXQ_E_BUSY
  * inside one.
  */
@@ -564,6 +565,73 @@ hxq_status hxq_query_groupx(hxq_query *q, hxq_qn e, const char *name);
  * names no field of the rows. */
 hxq_status hxq_query_having(hxq_query *q, hxq_qn node);
 
+/*
+ * Updates (docs/QUERY.md, "Updates"): a query with actions changes the
+ * documents it matches instead of giving them (hxq_query_update), or one
+ * document by id (hxq_doc_update). An action's value is an expression,
+ * computed from the document as it was before the update, so
+ * set a = b, set b = a swaps two fields:
+ *   hxq_query_set    the value of e at path, the maps on the way made if
+ *                    missing; e missing: as unset
+ *   hxq_query_unset  the field, or an array's element (the later ones move
+ *                    up), removed; nothing if absent
+ *   hxq_query_push   e's value appended to the array at path (made, if
+ *                    path is missing); nothing if e is missing
+ *   hxq_query_add    the same, unless an element equals it already
+ *   hxq_query_pull   every element equal to e's value removed; nothing if
+ *                    path or e is missing
+ * An array's indexes are those of the document as it was, whatever other
+ * elements are removed. A path with [*], or two actions on one path or on
+ * a path inside another's, is HXQ_E_INVALID; a failure other than
+ * HXQ_E_BUSY (a cursor of q open) is kept, as the builders' are.
+ */
+hxq_status hxq_query_set(hxq_query *q, const char *path, hxq_qn e);
+hxq_status hxq_query_unset(hxq_query *q, const char *path);
+hxq_status hxq_query_push(hxq_query *q, const char *path, hxq_qn e);
+hxq_status hxq_query_add(hxq_query *q, const char *path, hxq_qn e);
+hxq_status hxq_query_pull(hxq_query *q, const char *path, hxq_qn e);
+
+/*
+ * Run q's actions on every document it matches (its filter; order, offset
+ * and limit choose some): all of them or, if one cannot be changed, none.
+ * *matched: how many it matched; *changed: how many of them came out
+ * different, the only ones written (either may be NULL; both 0 after a
+ * failure). The matches are found first, their ids kept in memory, then
+ * changed in id order, so none is met twice. A document expires when it
+ * did before (no clock needed), and becomes no other id.
+ *
+ * With no transaction open the update is one of its own (HXQ_E_FORMAT
+ * below format 3, HXQ_E_BUSY with another docs handle attached). Inside
+ * one, every refusal is found before anything is written, and leaves the
+ * transaction open and as it was; but if memory or the storage fails after
+ * a first document was written, the transaction has failed: every later
+ * write in it and hxq_docs_commit return that status, and only
+ * hxq_docs_rollback (or a close) ends it.
+ *
+ * Refused: HXQ_E_TYPE for a document whose shape does not allow an action
+ * (a step into a value that is no map or array, an index past an array's
+ * end, push, add or pull on a value that is no array); HXQ_E_TOO_LARGE for
+ * one that would pass max_value_len or nest too deep; HXQ_E_EXISTS for a
+ * value of a unique index that another document has at that moment (so
+ * swapping two is refused). HXQ_E_INVALID: no actions, a parameter not
+ * bound, or q has groups, aggregates or select items (and hxq_query_open
+ * refuses a query with actions). HXQ_NOT_FOUND: no such collection.
+ * HXQ_E_BUSY while a cursor is open.
+ */
+hxq_status hxq_query_update(hxq_docs *docs, const char *coll, hxq_query *q,
+                            uint64_t *matched, uint64_t *changed);
+
+/* hxq_doc_update's flag: a document that is absent (or has expired) is
+ * made, the actions run on an empty map; it never expires. */
+#define HXQ_UPDATE_UPSERT 1u
+
+/* The same for the document id: HXQ_NOT_FOUND if it is absent or has
+ * expired, unless flags has HXQ_UPDATE_UPSERT. One write, so no
+ * transaction of its own. *changed (if not NULL): 1 if it was written. A
+ * filter, order, limit or offset in q is HXQ_E_INVALID, not ignored. */
+hxq_status hxq_doc_update(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
+                          hxq_query *q, uint32_t flags, int *changed);
+
 /* Give parameter i (as in hxq_v_param(i)) a value; HXQ_E_INVALID if no
  * node uses it, or v is itself a parameter. Rebinding is fine. */
 hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v);
@@ -571,7 +639,7 @@ hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v);
 /*
  * Run q over the collection: a cursor over the matching documents.
  * HXQ_NOT_FOUND if there is no such collection; HXQ_E_INVALID if a
- * parameter is not bound. With an order, every match is collected and
+ * parameter is not bound, or q has actions (hxq_query_update runs those). With an order, every match is collected and
  * sorted here (keeping only offset + limit of them when there is a
  * limit): the ids and order fields in memory, HXQ_E_NOMEM if they do not
  * fit. While a cursor is open, document writes are HXQ_E_BUSY, and so are

@@ -1477,7 +1477,7 @@ static hxq_status store(hxq_docs *d, const char *name, uint32_t nlen,
     }
     s = hxq__docs_ix_prepare(d, c, d->key, klen, d->buf.p, d->buf.n, &ch);
     if (s == HXQ_OK)
-        s = hxq__put_raw_exp(d->db, d->key, klen, d->buf.p, (uint32_t)d->buf.n, expires);
+        s = hxq__put_raw_keep(d->db, d->key, klen, d->buf.p, (uint32_t)d->buf.n, expires);
     if (s != HXQ_OK)
         goto undo;
     hxq__docs_ix_apply(d, c, d->key, klen, 1, &ch);
@@ -1493,6 +1493,24 @@ undo:
     if (made)
         coll_remove(d, idx);
     return s;
+}
+
+hxq_status hxq__docs_store(hxq_docs *d, const char *name, uint32_t nlen, const void *id,
+                           uint32_t idlen, uint64_t expires)
+{
+    return store(d, name, nlen, id, idlen, expires, NULL);
+}
+
+hxq_status hxq__docs_key(hxq_docs *d, const char *name, uint32_t nlen, const void *id,
+                         uint32_t idlen, uint32_t *klen)
+{
+    return doc_key(d, name, nlen, id, idlen, klen);
+}
+
+hxq_status hxq__docs_name(hxq_docs *d, const char *name, uint32_t *nlen)
+{
+    hxq_status s = name_ok(name, nlen);
+    return s == HXQ_OK ? fresh(d) : s;
 }
 
 /* May a document be written with this expiry (0: none)? A clock, and 8.0. */

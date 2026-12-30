@@ -26,6 +26,7 @@ static const char *const status_names[HXQ_STATUS_COUNT_] = {
     "stale position (the log was compacted)",
     "exists (a unique index has that value)",
     "wrong key (or a key missing, or given for a database not encrypted)",
+    "wrong type (an update cannot change a document of this shape)",
 };
 
 const char *hxq_status_str(hxq_status s)

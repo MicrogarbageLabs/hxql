@@ -462,6 +462,11 @@ typedef hxq_status (*hxq__section_fn)(void *ctx, const uint8_t **bytes, size_t *
  * byte 00 are the documents layer's. */
 hxq_status hxq__put_raw_exp(hxq_db *db, const void *key, uint32_t klen, const void *val,
                             uint32_t vlen, uint64_t expires);
+/* The same with the expiry a record already had: no clock needed. */
+hxq_status hxq__put_raw_keep(hxq_db *db, const void *key, uint32_t klen, const void *val,
+                             uint32_t vlen, uint64_t expires);
+/* The expiry of the PUT record at off (0: none). */
+hxq_status hxq__db_expiry_at(hxq_db *db, uint64_t off, uint64_t *at);
 /* A PUT's expiry at off (0: none). */
 hxq_status hxq__db_expiry(hxq_db *db, uint64_t off, const hxq_record *r, uint64_t *at);
 hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
@@ -506,6 +511,12 @@ void hxq__iter_strip(hxq_iter *it, uint32_t n);
 /* Expired keys too, from now on (as hxq__iter_open_all). */
 void hxq__iter_show_all(hxq_iter *it);
 int hxq__db_in_txn(const hxq_db *db);
+/* The open transaction can only be rolled back from now on: every write in
+ * it and its commit return `why`. */
+void hxq__db_txn_fail(hxq_db *db, hxq_status why);
+/* HXQ_OK, or what a write would return before looking at its arguments:
+ * HXQ_E_IO, HXQ_E_READONLY, a failed transaction's status. */
+hxq_status hxq__db_writable(const hxq_db *db);
 void hxq__db_state(const hxq_db *db, uint64_t *gen, uint64_t *end, uint64_t *epoch);
 hxq_status hxq__db_ns(hxq_db *db, int delta);
 hxq_status hxq__db_count_range(hxq_db *db, const void *lo, uint32_t lolen, const void *hi,

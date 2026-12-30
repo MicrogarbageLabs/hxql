@@ -34,6 +34,9 @@ arithmetic and a few functions over the document's values (section 3,
 end > start and price * qty >= 100 and lower(name) = "ann" order by price * qty desc
 ```
 
+A query built in C may also have actions, and then changes the documents
+it matches (section 7, "Updates").
+
 ```c
 hxq_query *q;
 hxq_cursor *cur;
@@ -650,3 +653,90 @@ true / false when it is empty), which the QL writes as a chain.
 `hxq_q_cmp(q, p, op, v)` is `hxq_q_cmpx(q, hxq_x_path(q, p), op,
 hxq_x_value(q, v))`; an expression node where a filter is wanted, or the
 other way, is `HXQ_E_INVALID`.
+
+## 7. Updates
+
+An update changes the documents a query matches, instead of giving them.
+It is a query with **actions**, built in C (`hxq_query_set` and the others)
+and run with `hxq_query_update` on every match, or with `hxq_doc_update`
+on one document by id. The code is `src/hxq_update.c`, the tests
+`tests/update.c`.
+
+```c
+/* n = coalesce(n, 0) + 1, and "seen" among the tags, where kind = "page" */
+hxq_query_set(q, "n", hxq_x_arith(q, HXQ_ADD, coalesce_n_0, one));
+hxq_query_add(q, "tags", hxq_x_value(q, hxq_v_text("seen")));
+hxq_query_where(q, hxq_q_cmp(q, "kind", HXQ_EQ, hxq_v_text("page")));
+hxq_query_update(docs, "pages", q, &matched, &changed);
+```
+
+### Actions
+
+Each has a path, and all but unset a value: an expression (section 3),
+computed **from the document as it was before the update**, whatever the
+other actions do. So `a` set to `b` and `b` set to `a` swaps them.
+
+* **set**: the value is put at the path, in place of any value there. Maps
+  missing on the way are made (`a.b.c` set to 1 in `{}` gives
+  `{"a": {"b": {"c": 1}}}`); arrays are not, and an element must exist to
+  be set. If the value is missing, the path is **unset**: `n + 1` leaves a
+  document without `n` without one, `coalesce(n, 0) + 1` starts it at 1.
+* **unset**: the field is removed, or the array's element, those after it
+  moving up. Nothing happens if there is no value at the path.
+* **push**: the value is appended to the array at the path; if the path is
+  missing, it is made as set would make it, an array of that value alone.
+* **add**: as push, but nothing happens if an element already equals the
+  value.
+* **pull**: every element equal to the value is removed from the array at
+  the path, which stays, empty if need be. Nothing happens if the path is
+  missing.
+
+With a missing value, push, add and pull do nothing. Equality is `=`'s (`1`
+equals `1.0`), and two arrays or two maps are equal when they compare so
+in an order.
+
+A path has no `[*]`. Two actions may not have the same path, nor one a path
+inside the other's (`a` and `a.b`): `HXQ_E_INVALID` when the second is
+given. For the rest their order does not matter: an array's indexes are
+those of the document as it was, so unsetting `a[0]` and `a[1]` removes
+the first two elements, in whichever order they were given.
+
+### Refusals
+
+A document that an action cannot change refuses the whole update, and
+nothing is written:
+
+* `HXQ_E_TYPE`: set, push or add with a path that steps into a value that
+  is not a map (for a name) or an array (for an index), or to an element
+  that does not exist; push, add or pull on a value that is not an array.
+  `null` is a value, not a missing one. (Where there is nothing to remove,
+  unset and pull find nothing, whatever is in the way.)
+* `HXQ_E_TOO_LARGE`: the new document is over `max_value_len`, or nests
+  deeper than 32.
+* `HXQ_E_EXISTS`: the new document has a value of a unique index that
+  another document has. Documents are changed in id order, and each is
+  checked against the others as they are at that moment: those before it
+  changed, those after it not yet. So an update that swaps two documents'
+  unique values is refused, and one that adds 1 to each of 1, 2, 3 is
+  refused or not by the order of their ids.
+
+When several documents refuse, the status is the first one's, in id order.
+
+### Which documents, and what is written
+
+* The matches are the query's: its filter, then its order, offset and
+  limit. They are all found before any document is changed, so a document
+  is changed once, also when the change moves it in the index the matches
+  were read from, and one that matches only because of the update is not
+  changed.
+* A document whose canonical bytes come out as they were is not written: it
+  counts as matched, not as changed.
+* A document that expires goes on expiring when it did. Expired ones are not
+  matched; `hxq_doc_update` finds them absent.
+* `HXQ_UPDATE_UPSERT`: the actions of `hxq_doc_update` on an absent document
+  run on an empty map, and the result is stored, even if it is empty.
+* The update takes effect whole or not at all, across a crash too. In a
+  transaction of the caller's it is part of that; every refusal above
+  leaves it open and as it was. Only a failure of memory or storage after
+  the first write (`HXQ_E_NOMEM`, `HXQ_E_IO`) fails the transaction: its
+  later writes and its commit return that status, until it is rolled back.

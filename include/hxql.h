@@ -44,6 +44,8 @@ typedef enum hxq_status
                         unique index (hxq_index_create_unique) */
     HXQ_E_KEY,       /* an encrypted database's key is wrong or missing, or
                         a key was given for one that is not encrypted */
+    HXQ_E_TYPE,      /* a document's shape is not one an update can change so
+                        (hxq_query_update, hxq_doc.h) */
     HXQ_STATUS_COUNT_
 } hxq_status;
 

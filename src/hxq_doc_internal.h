@@ -360,6 +360,17 @@ hxq_status hxq__docs_ix_build_one(hxq_docs *d, const hxq__collection *c, hxq__ci
  * through hxq__docs_ix_prepare builds its collection's unique indexes and
  * is HXQ_E_EXISTS if it would give another document's value. */
 hxq_status hxq__docs_ix_dups(hxq_docs *d, const hxq__cindex *x);
+/* For an update's check of its unique values before it writes (hxq_update.c):
+ * build c's unique indexes that are not built; is a path's value missing in
+ * key k of np paths; do documents a and b have equal values at x's paths;
+ * an index of entries of its own (put: HXQ_E_NOMEM leaves it as it was). */
+hxq_status hxq__docs_ix_build_unique(hxq_docs *d, hxq__collection *c);
+int hxq__ikey_missing(const uint8_t *k, uint32_t np);
+hxq_status hxq__ix_same_values(const hxq__cindex *x, const uint8_t *a, size_t an,
+                               const uint8_t *b, size_t bn, int *same);
+hxq__dix *hxq__dix_new(hxq_mem *mem, size_t width);
+void hxq__dix_free(hxq_mem *mem, hxq__dix *x);
+hxq_status hxq__dix_put(hxq_mem *mem, hxq__dix *x, const uint8_t *k, uint64_t off);
 /* Through a compaction (milestone 45): while the store writes the copy's
  * checkpoint, x->mapped is x->ix at the copy's offsets (replacing any
  * there), or NULL if an entry does not map (HXQ_OK still) or memory ran
@@ -453,6 +464,19 @@ int hxq__path_eq(const hxq_path *a, const hxq_path *b);
 hxq_status hxq__docs_coll(hxq_docs *d, const char *name,
                           const hxq__collection **c);
 
+/* 00 'd' name 00 id into d->key, *klen (HXQ_E_INVALID for no id,
+ * HXQ_E_TOO_LARGE); the document record at off into b (expired or not);
+ * d->buf, a canonical map, stored as id with that expiry (one the document
+ * already had needs no clock). */
+hxq_status hxq__docs_key(hxq_docs *d, const char *name, uint32_t nlen, const void *id,
+                         uint32_t idlen, uint32_t *klen);
+hxq_status hxq__docs_read(hxq_docs *d, uint64_t off, hxq_buf *b);
+hxq_status hxq__docs_store(hxq_docs *d, const char *name, uint32_t nlen, const void *id,
+                           uint32_t idlen, uint64_t expires);
+/* A collection's name checked, and its length; a shared reader's
+ * collections current. */
+hxq_status hxq__docs_name(hxq_docs *d, const char *name, uint32_t *nlen);
+
 /* Is key k[0..kl) a document of the collection name[0..nlen)? */
 int hxq__docs_in_coll(const uint8_t *k, uint32_t kl, const char *name,
                       uint32_t nlen);
@@ -501,6 +525,30 @@ int hxq__query_leaf_row(const hxq_query *q, hxq_qn leaf);
 /* hxq_query_groupx, hxq_query_selectx with the name as name[0..nlen). */
 hxq_status hxq__query_groupx_n(hxq_query *q, hxq_qn e, const char *name, size_t nlen);
 hxq_status hxq__query_selectx_n(hxq_query *q, hxq_qn e, const char *name, size_t nlen);
+/* An update's actions (milestone 61). act_n: hxq_query_set and the others
+ * with the path as path[0..plen) (e unused for unset). update_ok: can q run
+ * as an update (one: of one document, by id)? act_values: every action's
+ * value on doc[0..n), canonical, into vals. act: the i-th action, as given
+ * or in the order to remove in (a later element of an array before an
+ * earlier one), with its value (v NULL: missing, or an unset).
+ * open_update: hxq_query_open, for a query with actions. */
+enum { HXQ__ACT_SET, HXQ__ACT_UNSET, HXQ__ACT_PUSH, HXQ__ACT_ADD, HXQ__ACT_PULL };
+typedef struct hxq__act
+{
+    int kind;
+    const hxq_path *path;
+    const uint8_t *v;
+    size_t vn;
+} hxq__act;
+hxq_status hxq__query_act_n(hxq_query *q, int kind, const char *path, size_t plen, hxq_qn e,
+                            size_t *path_err);
+hxq_status hxq__query_update_ok(const hxq_docs *docs, const hxq_query *q, int one);
+hxq_status hxq__query_act_values(hxq_query *q, const uint8_t *doc, size_t n, hxq_buf *vals);
+uint32_t hxq__query_acts(const hxq_query *q);
+void hxq__query_act(const hxq_query *q, uint32_t i, int removing, const hxq_buf *vals,
+                    hxq__act *a);
+hxq_status hxq__query_open_update(hxq_docs *docs, const char *coll, hxq_query *q,
+                                  hxq_cursor **out);
 /* Has q a group path or an aggregate? */
 int hxq__query_is_agg(const hxq_query *q);
 hxq_status hxq__query_order_n(hxq_query *q, const char *path, size_t plen,

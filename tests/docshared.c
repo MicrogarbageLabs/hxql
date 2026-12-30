@@ -312,7 +312,7 @@ static uint32_t rnd(void)
     return rng;
 }
 
-static int loaded_runs, compared_ix, at_once, at_once_ix;
+static int loaded_runs, compared_ix, at_once, at_once_ix, updates;
 
 /* wide: compound and multikey indexes too (10.0, which saves them as 7.0
  * does), and documents with an array t */
@@ -342,7 +342,19 @@ static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions
         sprintf(id, "i%u", rnd() % 12);
         if (k < 76)
             synced = 0; /* (a write, or a transaction's end) */
-        if (k < 40 && wide && rnd() % 2) { /* an array t: 0 to 3 values, some equal */
+        if (k >= 58 && k < 62) { /* an update of many: a reader sees it whole */
+            hxq_query *q = NULL;
+            hxq_status s;
+            HXREQUIRE_EQ_INT(hxq_query_new(w, &q), HXQ_OK);
+            hxq_query_where(q, hxq_q_cmp(q, "n", HXQ_LT, hxq_v_int((int64_t)(rnd() % 40))));
+            hxq_query_set(q, "n", hxq_x_arith(q, HXQ_ADD, hxq_x_path(q, "n"),
+                                              hxq_x_value(q, hxq_v_int(1))));
+            hxq_query_push(q, "t", hxq_x_value(q, hxq_v_int((int64_t)(rnd() % 5))));
+            s = hxq_query_update(w, c, q, NULL, NULL);
+            HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
+            HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
+            updates += s == HXQ_OK;
+        } else if (k < 40 && wide && rnd() % 2) { /* an array t: 0 to 3 values, some equal */
             uint32_t m = rnd() % 4, e;
             int at = sprintf(j, "{\"n\":%u,\"s\":\"%c\",\"t\":[", rnd() % 40,
                              (char)('a' + rnd() % 3));
@@ -453,6 +465,8 @@ static void random_runs_against_the_writer_body(void)
     hxtests_note("%d refreshes right after a compaction (7.0), with %d indexes from its copy",
                  at_once, at_once_ix);
     hxtests_note("%d multikey indexes compared with the writer's", multi_compared);
+    hxtests_note("%d updates of many documents by the writer", updates);
+    HXCHECK(updates > 150);
     HXCHECK(refreshes > 800);
     HXCHECK(multi_compared > 30);
 #ifndef _WIN32

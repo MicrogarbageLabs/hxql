@@ -91,6 +91,19 @@ its milestones in order, one commit each.
   (`qv`), computed items in the canonical form; `tests/query.c` runs them
   and computed projection items against it, `tests/dindex.c` pins that
   only plain paths take the aggregate plans.
+- Updates (milestone 61, `src/hxq_update.c`; `docs/QUERY.md`, "Updates",
+  is normative): `tests/update.c` runs random updates of one document and
+  of every match against `tests/update_model.h` (documents as trees, the
+  actions on them another way than the code's splicing of bytes; its
+  arithmetic is `num_model.h`'s), with and without indexes (a unique one
+  too), in transactions and out, through reopens, compactions, expiry,
+  snapshots and a replica. In a caller's transaction every refusal must be
+  found by the check pass, before anything is written (the log's size is
+  compared): the model test commits what a refusal left open. A failure
+  after a write fails the transaction (`hxq__db_txn_fail`; the allocation
+  sweep). `tests/crash.c` cuts the power in the middle of updates, and
+  `tests/docshared.c`'s writer makes them under its readers. A rule
+  changed there changes QUERY.md, the model and the code together.
 - Encryption at rest (format 11.0, milestones 59-60): `tests/crypto.c`
   checks the cipher (`src/hxq_crypto.c`: RFC 8439's AEAD over Monocypher)
   against RFC 8439's vectors and tags pinned from another implementation;

@@ -991,6 +991,45 @@ static hxq_status tup_add(hxq_docs *d, tuples *u, const hxq__cindex *x, const ui
     return HXQ_OK;
 }
 
+hxq_status hxq__docs_ix_build_unique(hxq_docs *d, hxq__collection *c)
+{
+    return build(d, c, 1);
+}
+
+int hxq__ikey_missing(const uint8_t *k, uint32_t np)
+{
+    return key_missing(k, np);
+}
+
+hxq_status hxq__ix_same_values(const hxq__cindex *x, const uint8_t *a, size_t an,
+                               const uint8_t *b, size_t bn, int *same)
+{
+    return same_values(x, a, an, b, bn, same);
+}
+
+hxq_status hxq__docs_read(hxq_docs *d, uint64_t off, hxq_buf *b)
+{
+    return read_doc(d, off, b);
+}
+
+hxq__dix *hxq__dix_new(hxq_mem *mem, size_t width)
+{
+    return dix_new(mem, width);
+}
+
+void hxq__dix_free(hxq_mem *mem, hxq__dix *x)
+{
+    dix_free(mem, x);
+}
+
+hxq_status hxq__dix_put(hxq_mem *mem, hxq__dix *x, const uint8_t *k, uint64_t off)
+{
+    hxq_status s = dix_reserve(mem, x);
+    if (s == HXQ_OK)
+        dix_insert(x, k, off);
+    return s;
+}
+
 hxq_status hxq__docs_ix_dups(hxq_docs *d, const hxq__cindex *x)
 {
     static const uint8_t first[HXQ_IKEY_MAX] = { 0 };

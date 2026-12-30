@@ -120,7 +120,7 @@ for writing.
 | 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0 and later), `5` CHECKPOINT (4.0), `6` KEY (11.0) |
 | 1 | 1 | record flags: 0; on a PUT, bit 0 (1) from 5.0: its value is compressed; bit 1 (2) from 6.0: it expires |
 | 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC, a COMMIT or a CHECKPOINT) |
-| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; at least 44 for a CHECKPOINT; 11.0: 28 more for a PUT, a DELETE and a CHECKPOINT, and 56 for a KEY) |
+| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; at least 44 for a CHECKPOINT; 6.0: 8 more for a PUT that expires; 11.0: 28 more for a PUT, a DELETE and a CHECKPOINT, and 56 for a KEY) |
 | 8 | 8 | transaction id: 0 for a single write; from 3.0, nonzero puts a PUT or DELETE in that transaction (1.0 and 2.0 readers ignore the field, and their writers write 0) |
 | 16 | 4 | CRC32C over header bytes 0..15, then the key, then the value |
 | 20 | `klen` | key |
@@ -150,7 +150,7 @@ anything after it. Any one of them failing means the stream is corrupt:
   transaction id other than 0
 * a COMMIT with `klen` other than 0, `vlen` other than 8, or a transaction
   id of 0
-* `vlen` is over 2^30
+* `vlen` is over 2^30 (not counting a PUT's expiry or seal)
 * a DELETE with `vlen` other than 0
 * `20 + klen + vlen` runs past the end of the stream. A record that would be
   cut off is treated the same way: a torn write at the tail is corrupt, not

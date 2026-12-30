@@ -260,6 +260,15 @@ one.
 * **Or for a few fields.** `age >= 30 select name, address.city as city`
   gives each matching document (with its id) as just those fields, in
   the query's order and on its index (`hxq_query_field` in C).
+* **Change documents in place.** An update is a query with actions:
+  `hxq_query_set(q, "n", ...)`, `_unset`, `_push`, `_add` (push unless
+  it is there) and `_pull`, each value an expression over the document as
+  it was, so `n = n + 1` is a counter with no read first.
+  `hxq_query_update(d, "books", q, &matched, &changed)` changes every
+  match of its filter, all of them or none; `hxq_doc_update` changes one
+  document by id, or makes it (`HXQ_UPDATE_UPSERT`). Indexes, expiry, the
+  feed and snapshots follow as for puts (docs/QUERY.md, "Updates"; in C
+  only for now).
 * **Compact when it pays.** Overwrites and deletes add records, so the log
   grows. `hxq_get_stats` gives the log's size and what the live records
   need; `hxq_compact` rewrites the log with only those (a temp file renamed

@@ -120,6 +120,7 @@ struct hxq_db
     uint64_t txn_start; /* where it began: the log is cut back to here */
     int txn_dirty;      /* db->dirty when it began */
     int txn_docs;       /* the documents layer began it, and ends it */
+    hxq_status txn_err; /* HXQ_OK, or why it can only be rolled back */
     undo_entry *undo;   /* its writes, in order */
     size_t nundo, undo_cap;
     int readonly;
@@ -1959,6 +1960,7 @@ static void txn_end(hxq_db *db)
     db->nundo = db->undo_cap = 0;
     db->txn = 0;
     db->txn_docs = 0;
+    db->txn_err = HXQ_OK;
 }
 
 /* docs: the documents layer begins it (and a docs handle may be
@@ -2028,6 +2030,8 @@ hxq_status hxq__commit_raw(hxq_db *db)
         return s;
     if (db->failed)
         return HXQ_E_IO;
+    if (db->txn_err != HXQ_OK)
+        return db->txn_err;
     if (db->end == db->txn_start) { /* nothing written */
         txn_end(db);
         return HXQ_OK;
@@ -2282,6 +2286,14 @@ hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
 hxq_status hxq__put_raw_exp(hxq_db *db, const void *key, uint32_t klen, const void *val,
                             uint32_t vlen, uint64_t expires)
 {
+    if (expires && db && !db->opt.clock)
+        return HXQ_E_INVALID; /* nothing would ever expire */
+    return hxq__put_raw_keep(db, key, klen, val, vlen, expires);
+}
+
+hxq_status hxq__put_raw_keep(hxq_db *db, const void *key, uint32_t klen, const void *val,
+                             uint32_t vlen, uint64_t expires)
+{
     undo_entry u;
     uint64_t off;
     uint8_t *packed = NULL, flags = 0; /* a compressed value: what is stored */
@@ -2293,9 +2305,9 @@ hxq_status hxq__put_raw_exp(hxq_db *db, const void *key, uint32_t klen, const vo
     hxq_status s = check_key(db, key, klen);
     if (s != HXQ_OK)
         return s;
+    if (db->txn_err != HXQ_OK)
+        return db->txn_err;
     if (expires) {
-        if (!db->opt.clock)
-            return HXQ_E_INVALID; /* nothing would ever expire */
         if (db->major < HXQ_FORMAT_EXPIRY)
             return HXQ_E_FORMAT; /* until a compaction with a clock */
         hxq__put_u64(pre, expires);
@@ -2364,6 +2376,8 @@ hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen)
     hxq_status s = check_key(db, key, klen);
     if (s != HXQ_OK)
         return s;
+    if (db->txn_err != HXQ_OK)
+        return db->txn_err;
     if (db->notes)
         notes_drop(db);
     sec_bytes_drop(db);
@@ -2925,6 +2939,17 @@ void hxq__iter_show_all(hxq_iter *it)
 int hxq__db_in_txn(const hxq_db *db)
 {
     return db->txn != 0;
+}
+
+void hxq__db_txn_fail(hxq_db *db, hxq_status why)
+{
+    if (db->txn && db->txn_err == HXQ_OK)
+        db->txn_err = why;
+}
+
+hxq_status hxq__db_writable(const hxq_db *db)
+{
+    return db->failed ? HXQ_E_IO : db->readonly ? HXQ_E_READONLY : db->txn_err;
 }
 
 void hxq__db_state(const hxq_db *db, uint64_t *gen, uint64_t *end, uint64_t *epoch)
@@ -4997,6 +5022,15 @@ hxq_status hxq__db_read_live_at(hxq_db *db, uint64_t off, uint8_t *key, uint32_t
                                 void *val, uint32_t cap, uint32_t *vlen)
 {
     return read_at(db, off, key, klen, val, cap, vlen, 1);
+}
+
+hxq_status hxq__db_expiry_at(hxq_db *db, uint64_t off, uint64_t *at)
+{
+    uint8_t hdr[HXQ_RECORD_HEADER_SIZE];
+    hxq_record r;
+    hxq_status s = read_header(db, off, hdr, &r);
+    *at = 0;
+    return s == HXQ_OK ? record_expiry(db, off, &r, at) : s;
 }
 
 int hxq__db_has_clock(const hxq_db *db)

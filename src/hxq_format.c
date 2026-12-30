@@ -217,6 +217,7 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
                               uint32_t max_value, uint64_t remaining,
                               hxq_record *r)
 {
+    uint32_t own;
     if (remaining < HXQ_RECORD_HEADER_SIZE)
         return HXQ_E_CORRUPT;
     r->op = in[0];
@@ -272,13 +273,15 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
     }
     if (r->op != HXQ_OP_PUT && r->op != HXQ_OP_DELETE)
         return HXQ_E_CORRUPT;
-    if (r->klen == 0 || r->vlen - r->seal > HXQ_MAX_VALUE_CAP ||
+    /* the value as it was given: without the seal, or the expiry before it */
+    own = r->vlen - r->seal - ((r->flags & HXQ_REC_EXPIRES) ? HXQ_EXPIRY_SIZE : 0);
+    if (r->klen == 0 || own > HXQ_MAX_VALUE_CAP ||
         (r->op == HXQ_OP_DELETE && r->vlen != r->seal))
         return HXQ_E_CORRUPT;
-    /* 64-bit sums: klen + vlen + 20 is at most 2^30 + 2^16 + 20 + 28 */
+    /* 64-bit sums: klen + vlen + 20 is at most 2^30 + 2^16 + 20 + 28 + 8 */
     if ((uint64_t)HXQ_RECORD_HEADER_SIZE + r->klen + r->vlen > remaining)
         return HXQ_E_CORRUPT;
-    if (r->klen > max_key || r->vlen - r->seal > max_value)
+    if (r->klen > max_key || own > max_value)
         return HXQ_E_TOO_LARGE;
     return HXQ_OK;
 }

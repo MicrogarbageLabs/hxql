@@ -113,6 +113,19 @@ typedef struct qagg
     uint32_t nlen;
 } qagg;
 
+/* An update's action (milestone 61): its value is computed for each
+ * document (hxq__query_act_values), at off..off+len of the caller's
+ * buffer (len MISSING: missing, or none: unset). */
+typedef struct qact
+{
+    uint8_t kind;  /* HXQ__ACT_* */
+    uint32_t path;
+    int32_t expr;  /* -1: unset */
+    uint32_t last; /* act[last] is the i-th action in removing order (paths
+                      descending: a later element before an earlier one) */
+    size_t off, len;
+} qact;
+
 struct hxq_query
 {
     hxq_docs *d;
@@ -134,6 +147,8 @@ struct hxq_query
     uint32_t nagg, cagg;
     qfield *fld;      /* select's plain items */
     uint32_t nfld, cfld;
+    qact *act;        /* an update's actions, in the order given */
+    uint32_t nact, cact;
     hxq_buf names;    /* the rows' field names */
     qparam *par; /* one for each parameter used, in order of first use */
     uint32_t npar, cpar, max_param;
@@ -428,6 +443,7 @@ hxq_status hxq_query_free(hxq_query *q)
     hxq__free(q->mem, q->grp, (size_t)q->cgrp * sizeof *q->grp);
     hxq__free(q->mem, q->agg, (size_t)q->cagg * sizeof *q->agg);
     hxq__free(q->mem, q->fld, (size_t)q->cfld * sizeof *q->fld);
+    hxq__free(q->mem, q->act, (size_t)q->cact * sizeof *q->act);
     hxq__free(q->mem, q->par, (size_t)q->cpar * sizeof *q->par);
     hxq__buf_free(&q->names);
     hxq__buf_free(&q->pool);
@@ -1571,6 +1587,142 @@ hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v)
     return HXQ_OK;
 }
 
+/* ---- an update's actions (milestone 61) -------------------------------------------------- */
+
+/* The order of paths, for removing: by their steps in turn, elements by
+ * index; a prefix first. *inside: one is the other, or a prefix of it. */
+static int path_order(const hxq_path *a, const hxq_path *b, int *inside)
+{
+    uint32_t i, n = a->nseg < b->nseg ? a->nseg : b->nseg;
+    *inside = 0;
+    for (i = 0; i < n; i++) {
+        const hxq_pseg *x = &a->seg[i], *y = &b->seg[i];
+        int c;
+        if (!x->name != !y->name)
+            return x->name ? 1 : -1;
+        if (!x->name) {
+            if (x->index != y->index)
+                return x->index < y->index ? -1 : 1;
+            continue;
+        }
+        if (x->len != y->len)
+            return x->len < y->len ? -1 : 1;
+        c = memcmp(x->name, y->name, x->len);
+        if (c)
+            return c;
+    }
+    *inside = 1;
+    return a->nseg < b->nseg ? -1 : a->nseg > b->nseg;
+}
+
+hxq_status hxq__query_act_n(hxq_query *q, int kind, const char *path, size_t plen, hxq_qn e,
+                            size_t *path_err)
+{
+    uint32_t pi, i, at;
+    hxq_status s;
+    if (!q)
+        return HXQ_E_INVALID;
+    if (q->cursors)
+        return HXQ_E_BUSY;
+    if (q->err != HXQ_OK)
+        return q->err;
+    if (kind != HXQ__ACT_UNSET && (!operand_ok(q, e) || (q->node[e].flags & XF_AGG))) {
+        fail(q, HXQ_E_INVALID); /* (a path with [*] names several values) */
+        return q->err;
+    }
+    if (GROW(q, act, cact, (uint64_t)q->nact + 1) != 0) {
+        fail(q, HXQ_E_NOMEM);
+        return q->err;
+    }
+    s = add_path(q, path, plen, &pi, path_err, 0);
+    if (s != HXQ_OK) {
+        fail(q, s);
+        return s;
+    }
+    at = q->nact; /* its place in the removing order */
+    for (i = 0; i < q->nact; i++) {
+        int inside, c = path_order(q->path[pi], q->path[q->act[q->act[i].last].path], &inside);
+        if (inside) { /* on one path, or inside another's: which came first would matter */
+            fail(q, HXQ_E_INVALID);
+            return q->err;
+        }
+        if (c > 0 && at == q->nact)
+            at = i;
+    }
+    for (i = q->nact; i > at; i--)
+        q->act[i].last = q->act[i - 1].last;
+    q->act[at].last = q->nact;
+    q->act[q->nact].kind = (uint8_t)kind;
+    q->act[q->nact].path = pi;
+    q->act[q->nact].expr = kind == HXQ__ACT_UNSET ? -1 : e;
+    q->nact++;
+    return HXQ_OK;
+}
+
+static hxq_status act(hxq_query *q, int kind, const char *path, hxq_qn e)
+{
+    if (q && !path && q->err == HXQ_OK && !q->cursors)
+        fail(q, HXQ_E_INVALID);
+    return hxq__query_act_n(q, kind, path, path ? strlen(path) : 0, e, NULL);
+}
+
+hxq_status hxq_query_set(hxq_query *q, const char *path, hxq_qn e)
+{
+    return act(q, HXQ__ACT_SET, path, e);
+}
+
+hxq_status hxq_query_unset(hxq_query *q, const char *path)
+{
+    return act(q, HXQ__ACT_UNSET, path, -1);
+}
+
+hxq_status hxq_query_push(hxq_query *q, const char *path, hxq_qn e)
+{
+    return act(q, HXQ__ACT_PUSH, path, e);
+}
+
+hxq_status hxq_query_add(hxq_query *q, const char *path, hxq_qn e)
+{
+    return act(q, HXQ__ACT_ADD, path, e);
+}
+
+hxq_status hxq_query_pull(hxq_query *q, const char *path, hxq_qn e)
+{
+    return act(q, HXQ__ACT_PULL, path, e);
+}
+
+hxq_status hxq__query_update_ok(const hxq_docs *docs, const hxq_query *q, int one)
+{
+    uint32_t i;
+    if (!docs || !q || q->d != docs)
+        return HXQ_E_INVALID;
+    if (q->err != HXQ_OK)
+        return q->err;
+    if (!q->nact || is_agg(q) || q->nfld || q->hroot >= 0)
+        return HXQ_E_INVALID;
+    if (one && (q->root >= 0 || q->nord || q->has_limit || q->offset))
+        return HXQ_E_INVALID; /* which document is given: these would be ignored */
+    for (i = 0; i < q->npar; i++)
+        if (!q->par[i].p)
+            return HXQ_E_INVALID;
+    return HXQ_OK;
+}
+
+uint32_t hxq__query_acts(const hxq_query *q)
+{
+    return q->nact;
+}
+
+void hxq__query_act(const hxq_query *q, uint32_t i, int removing, const hxq_buf *vals,
+                    hxq__act *a)
+{
+    const qact *x = &q->act[removing ? q->act[i].last : i];
+    a->kind = x->kind;
+    a->path = q->path[x->path];
+    a->v = x->len == MISSING ? NULL : vals->p + x->off;
+    a->vn = x->len == MISSING ? 0 : x->len;
+}
+
 /* ---- evaluating ------------------------------------------------------------------------- */
 
 static void operand(const hxq_query *q, uint32_t vi, const uint8_t **p, size_t *n)
@@ -1950,6 +2102,30 @@ static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
         return s;
     r = leaf_holds(q, nd, f, size);
     *out = ne ? !r : r;
+    return HXQ_OK;
+}
+
+hxq_status hxq__query_act_values(hxq_query *q, const uint8_t *doc, size_t n, hxq_buf *vals)
+{
+    uint32_t i;
+    q->xs.n = 0;
+    vals->n = 0;
+    for (i = 0; i < q->nact; i++) {
+        qact *a = &q->act[i];
+        xv v;
+        hxq_status s;
+        a->len = MISSING;
+        if (a->expr < 0)
+            continue;
+        s = xeval(q, (uint32_t)a->expr, doc, n, NULL, &v);
+        if (s == HXQ_OK && v.where != XV_MISSING) {
+            a->off = vals->n;
+            s = hxq__cbor_canon(q->mem, xv_ptr(q, &v), v.n, HXQ_DOC_MAX_DEPTH, vals, NULL);
+            a->len = vals->n - a->off;
+        }
+        if (s != HXQ_OK)
+            return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
+    }
     return HXQ_OK;
 }
 
@@ -3764,7 +3940,7 @@ static hxq_status fold(hxq_query *q)
 
 /* A cursor on the database (ds NULL) or on a document snapshot. */
 static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hxq_query *q,
-                             hxq_cursor **out)
+                             int update, hxq_cursor **out)
 {
     const hxq__collection *col;
     hxq_cursor *c;
@@ -3778,6 +3954,8 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
     if (q) {
         if (q->err != HXQ_OK)
             return q->err;
+        if (q->nact && !update)
+            return HXQ_E_INVALID; /* an update: hxq_query_update runs it */
         for (i = 0; i < q->npar; i++)
             if (!q->par[i].p)
                 return HXQ_E_INVALID;
@@ -3878,7 +4056,13 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
 hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
                           hxq_cursor **out)
 {
-    return query_open(docs, NULL, coll, q, out);
+    return query_open(docs, NULL, coll, q, 0, out);
+}
+
+hxq_status hxq__query_open_update(hxq_docs *docs, const char *coll, hxq_query *q,
+                                  hxq_cursor **out)
+{
+    return query_open(docs, NULL, coll, q, 1, out);
 }
 
 hxq_status hxq_doc_scan(hxq_docs *docs, const char *coll, hxq_cursor **out)
@@ -3892,7 +4076,7 @@ hxq_status hxq_dsnap_query_open(hxq_dsnap *s, const char *coll, hxq_query *q, hx
         *out = NULL;
     if (!s)
         return HXQ_E_INVALID;
-    return query_open(s->d, s, coll, q, out);
+    return query_open(s->d, s, coll, q, 0, out);
 }
 
 hxq_status hxq_dsnap_scan(hxq_dsnap *s, const char *coll, hxq_cursor **out)
