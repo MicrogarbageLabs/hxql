@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is done. Phase 24 (section 30: expressions, milestones 57-58) is done. The road to 1.0 (section 31: Phases 25-29, milestones 59-73) is planned; Phase 25 (section 32: encryption at rest, milestones 59-60) is done. Phase 26 (section 33: partial updates, milestones 61-62) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is done. Phase 24 (section 30: expressions, milestones 57-58) is done. The road to 1.0 (section 31: Phases 25-29, milestones 59-73) is planned; Phase 25 (section 32: encryption at rest, milestones 59-60) is done. Phase 26 (section 33: partial updates, milestones 61-62) is done. Phase 27 (section 34: element match and unwind, milestones 63-64) is planned. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -2381,3 +2381,83 @@ An update is a query with actions *(default)*: the actions' values are expressio
     * Tests: 3,932 random updates run from their text against the model (234 more, with a quoted name in a value, from the builders); 23 planted bugs in the parser and the tool, all caught.
 
 Not in this phase: `[*]` in an action's path (every element changed), conditions on elements in `pull` (Phase 27's element match), update operators beyond these (`rename`, `min`/`max` of a value, `pop`), returning the changed documents, deferred unique checks (a swap), and savepoints inside a transaction.
+
+## 34. Phase 27: element match and unwind
+
+Decided (2026-12-29): Phase 27 lets a query speak of **one element** of an array. A filter can ask for an element that meets several conditions at once (`any(items, sku = "x" and qty > 2)`), and rows can be computed per element instead of per document (`group by tags[*] select count(*)`, `sum(items[*].price * items[*].qty)`). It is the third phase of the road to 1.0 (section 31). The choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### First: a multikey index changes results (a bug, found while planning)
+
+Two ranges on one `[*]` path may be met by two elements: `t[*] > 5 and t[*] < 3` selects `{"t": [1, 10]}`. The planner narrows one key range by both (`narrow`, `path_keys` in `src/hxq_query.c`), as is right for a path with one value, so on an index of `t[*]` it reads no key and the document is lost; so it is for ranges of two classes (`t[*] < 5 and t[*] > "a"`) and for a closed range that no single element is in. It has been so since multikey indexes (milestone 56), and an update's matches are lost with it. The random tests did not find it, and `tests/dindex.c` pins one such plan (`t[*] > 3 and t[*] < 1`: no range) on documents that do not show it.
+
+**The fix, a commit of its own before milestone 63**: on a `[*]` path only one range condition narrows the index (the first, as for `=`), the rest being checked on each document; `QUERY.md` section 5 says so. Tests: the cases above in `tests/dindex.c`, alone and past a prefix of a compound index, each a full read's; `tests/query.c`'s multikey rounds draw pairs of ranges on one `[*]` path often enough to fail without the fix; an update through such a filter in `tests/update.c`. `any` (below) is then how a query asks for both of one element, and gets the narrow range back.
+
+Done: `narrow` stops at the first range on a path with `[*]`. Every new test fails without it (`multikey_plans`, `indexes_give_the_same_results` with 450 pairs of ranges, `matches_by_two_elements`). A query with a closed range on a `[*]` path now reads the documents of its first range, not only those of both: write the narrower one first until `any` comes.
+
+### No format step
+
+Nothing new is written. Any database can be asked, and the multikey indexes of format 10.0 serve as they are.
+
+### One element meeting conditions: `any`
+
+```
+any(items, sku = "x" and qty > 2)
+author = "ann" and any(scores, @ >= 5 and @ < 7)
+not any(items, not qty > 0)                            (every element)
+any(orders, any(lines, sku = ?) and total > 100)
+```
+
+* **`any(p, f)`** is a condition: true when the value at `p` is an array and some element of it satisfies the filter `f`. Not an array, or empty: false. If `p` has `[*]`, any of the arrays it reaches will do.
+* **Paths in `f` start at the element**: `sku` is the element's field. **`@` is the element itself** *(default)*: `@ > 3` for an array of numbers, `@[0]` for one of arrays, and `@.sku` is `sku`. `@` is no name byte, so no query uses it today; outside `any`, `each` and `pull` it is an error, and a field so named is `"@"`.
+* `f` is any filter: expressions (`price * qty > 100`, one element's), `[*]` paths, `in`, `exists`, an `any` inside. **It cannot name the document's own fields** *(default)*: `any(items, price > budget)` compares two fields of the element.
+* `any` is a word only right before `(`, where it is an error today (`no such function`). It is refused in `having`, and as a value.
+* **On an index**: the conditions joined by `and` at the top of `f`, on a path `r`, are conditions on `p[*].r` (`p[*]` for `@`), and a multikey index of that path serves them as it does the same condition outside. **Ranges inside one `any` on a path without `[*]` narrow together**, since one value meets them all. Conditions of two `any`s never combine. One entry per document found is still read once.
+
+### Rows per element
+
+```
+group by tags[*] select count(*) as posts order by posts desc
+kind = "order" group by items[*].sku select sum(items[*].price * items[*].qty) as revenue
+select name, items[*].sku as sku order by items[*].price desc limit 10
+group by items[*].sku select sum(items[*].qty) as n each(items, price > 100)
+```
+
+* **A `[*]` path in `group by` or `select` unwinds its array**: the rows are computed from one **line** per element of each matching document, not one per document. In a line, every `[*]` path means the same element, so `items[*].price * items[*].qty` is that element's product; a path without `[*]` is the document's, the same in each of its lines. So `count(*)` counts elements, and `["a", "a"]` counts twice.
+* **One array a query** *(default)*: every `[*]` path in the rows must be the same up to its `[*]`, and have only one; another is an error ("one array at a time"), not a product.
+* **A document with no element there gives no line** *(default; as SQL's join and MongoDB's unwind do)*: missing, empty or not an array.
+* **The filter still chooses documents**, before unwinding: `items[*].price > 100 group by items[*].sku` counts every item of an order that has a dear one. **`each(p, f)`**, a clause *(default)*, chooses the lines: `f` is a filter on the element, as in `any`. `each(p)` alone unwinds with no condition. It needs `select` or `group by`, at most once, and is a word only before `(` where a clause may begin.
+* **A projection** gives a row per line, its document's id on each. `order by` may take `[*]` paths of the same array when the query unwinds already; ties go by id, then by the element's place. `limit` and `offset` count rows.
+* **Names**: a plain item or group is named by its text, `items[*].sku`, as today; `having` and the rows' `order by` name a group path by the same path.
+* **Without `select` or `group by`** nothing changes: `[*]` in `order by` stays an error.
+* **Plans** *(default)*: the filter uses an index as today, and so do `each`'s conditions (a document with no such element gives nothing: they are `any(p, f)` for the plan). The plans that answer an aggregate from an index's end or order are not used when a query unwinds: a multikey index has one entry for `["a", "a"]`, which is two lines.
+* **Memory** is as for rows and orders today, counted in lines.
+
+### `pull` with a condition
+
+* **`pull items (qty = 0 or gone = true)`** removes every element that satisfies a filter on the element *(default)*, where `pull` takes a value today. The brackets are needed: `pull t (n + 1)` is a value and `pull t (n > 1)` a condition, told apart by what they are. **A condition reads the element, a value the document as it was**, and `QUERY.md` says so beside both.
+
+### The C API (`include/hxq_doc.h`)
+
+```c
+/* Some element of the array at path satisfies f, whose paths start at the
+ * element ("@": the element itself). */
+hxq_qn hxq_q_elem(hxq_query *q, const char *path, hxq_qn f);
+/* Rows per element of the array at path, of those that satisfy f
+ * (hxq_q_all(q, NULL, 0): every one). */
+hxq_status hxq_query_each(hxq_query *q, const char *path, hxq_qn f);
+/* hxq_query_pull also takes a condition: a filter on the element. */
+```
+
+`hxq_q_any` is taken (an `or` of a list), hence `hxq_q_elem`. A node may be used both inside and outside an element: its paths start where it is used. So a path with `@` is refused where the query is run or its filter set, not where it is made. `[*]` in groups, items and aggregates, refused by the builders today, is accepted there.
+
+### Milestones (each a separate commit, after the fix above)
+
+63. **Element match**: `any` and `@` (parser, builders, evaluation at an element), the planner's use of its conditions, `pull` with a condition, `QUERY.md`, README, AGENTS.md, the tool's help. Tests:
+    * `tests/query_model.h` learns `any` over arrays of scalars and of maps, nested ones, and `@` (off, every older round draws as it did); `tests/query.c` runs random filters with it, in the QL too, on databases with multikey indexes (alone and in compound ones) and without, plans counted, in expiring rounds;
+    * `tests/dindex.c`: the plans pinned (`=`, `in`, ranges narrowed together inside one `any` and never across two, after a compound prefix), each a full read's;
+    * `tests/ql.c`: the grammar, every error with its offset, a field named `any`, `each` or `"@"`; `tests/update_model.h` and `tests/update.c`: random conditions in `pull`, from C and from the text; `tests/docsnap.c`: a snapshot's queries; the allocation sweeps run one of each.
+64. **Unwind**: `[*]` in `group by` and `select`, `each`, orders of a projection's lines, `QUERY.md`, README, AGENTS.md, the tool, an example (`examples/doc_orders.c`: orders with items; revenue by sku, the dearest lines, an order with one item both large and late). Tests:
+    * `tests/agg_model.h` learns lines (off, every older round draws as it did): random groups, aggregates, expressions, items over the rows, `having`, orders and `each` against the model, row for row, in the QL too, with and without indexes; projections of lines with ties, limits and offsets;
+    * `tests/dindex.c`: `each` read through an index, and no aggregate index plan for an unwinding query (`["a", "a"]` pinned); `tests/ql.c`: the grammar and the errors (two arrays, two `[*]`, `each` without rows); `tests/docsnap.c`, `tests/tool.c`; the allocation sweeps.
+
+Not in this phase: naming the document's fields inside `any` or `each`, several arrays or nested ones unwound in one query, a line for a document with no element (an outer unwind), an element's place as a value, an index over two paths of one element (`items[*].sku, items[*].qty`: a format step), aggregates read from a multikey index, `[*]` in the path of an update's action, and functions over arrays (`sum(items[*].qty)` of one document inside a filter).
