@@ -1323,6 +1323,74 @@ HXTEST(document_commands)
                    "{\"id\": 0, \"doc\": {\"n\":3}}\n");
 }
 
+HXTEST(updates)
+{
+    static const char *const docs[3] = { "{\"n\":1,\"t\":[\"a\"]}", "{\"n\":2}",
+                                         "{\"n\":3,\"t\":\"b\"}" };
+    int i;
+    fresh("up.db");
+    for (i = 0; i < 3; i++)
+        HXCHECK_EQ_INT(run(NULL, DB("up.db"), "doc-insert", "c", docs[i], NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "c", "set n = n * 10 where n >= 2", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "matched 2, changed 2\n");
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "c", "set n = 30", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "matched 3, changed 2\n");
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "c", "unset n where n = 0", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "matched 0, changed 0\n");
+    /* one refuses: none changes */
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "c", "push t \"x\"", NULL), 1);
+    HXCHECK_EQ_STR(out_buf, "");
+    HXCHECK(strstr(err_buf, "hxql: update: wrong type") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "find", "c", "exists(t[1])", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "");
+    /* one document */
+    HXCHECK_EQ_INT(run(NULL, "--id", "#1", DB("up.db"), "update", "c", "add t \"x\"", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "changed 1\n");
+    HXCHECK_EQ_INT(run(NULL, "--id", "#1", DB("up.db"), "update", "c", "add t \"x\"", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "changed 0\n");
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "doc-get", "c", "#1", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"n\":30,\"t\":[\"a\",\"x\"]}\n");
+    HXCHECK_EQ_INT(run(NULL, "--id", "z", DB("up.db"), "update", "c", "set n = 1", NULL), 1);
+    HXCHECK(strstr(err_buf, "not found") != NULL);
+    for (i = 1; i <= 2; i++) {
+        HXCHECK_EQ_INT(run(NULL, "--id", "z", "--upsert", DB("up.db"), "update", "c",
+                           "set n = coalesce(n, 0) + 1", NULL), 0);
+        HXCHECK_EQ_STR(out_buf, "changed 1\n");
+    }
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "doc-get", "c", "z", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"n\":2}\n");
+    /* an upsert makes the database, as doc-put does; an update does not */
+    fresh("up2.db");
+    HXCHECK_EQ_INT(run(NULL, DB("up2.db"), "update", "c", "set n = 1", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, "--id", "a", "--upsert", DB("up2.db"), "update", "c", "set n = 1",
+                       NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("up2.db"), "find", "c", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": \"a\", \"doc\": {\"n\":1}}\n");
+    /* what is wrong */
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "c", "set n 1", NULL), 1);
+    HXCHECK_EQ_STR(err_buf, "hxql: update: expected '=' at byte 6\n");
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "c", "n = 1", NULL), 1);
+    HXCHECK(strstr(err_buf, "it takes actions") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "c", "set n = ?", NULL), 1);
+    HXCHECK(strstr(err_buf, "no parameters") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "nobody", "set n = 1", NULL), 1);
+    HXCHECK(strstr(err_buf, "not found") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--id", "z", DB("up.db"), "update", "c", "set n = 9 where n = 2",
+                       NULL), 1);
+    HXCHECK(strstr(err_buf, "with --id no where") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "find", "c", "set n = 9", NULL), 1);
+    HXCHECK(strstr(err_buf, "are for update") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--readonly", DB("up.db"), "update", "c", "set n = 9", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "find", "c", "n = 9", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "");
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "update", "c", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--id", "#x", DB("up.db"), "update", "c", "set n = 1", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--upsert", DB("up.db"), "update", "c", "set n = 1", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--id", "z", DB("up.db"), "find", "c", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--upsert", DB("up.db"), "find", "c", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "check", NULL), 0);
+}
+
 /* Random documents (JSON keeps everything in them: no byte strings or
  * NaN) under every kind of id: exported, imported into a new database,
  * equal through the API, byte for byte. */

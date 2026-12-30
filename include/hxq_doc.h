@@ -654,6 +654,14 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
  *
  *   age >= 30 and (name = ? or tags[0] in ["a", "b"]) order by age desc limit 10
  *
+ * or, from a text that starts with actions, an update for hxq_query_update
+ * or hxq_doc_update (hxq_query_open refuses it):
+ *
+ *   set n = n + 1, unset draft, push tags ? where n < 10 order by t limit 5
+ *
+ * (so a text from someone who may only read is run with hxq_query_open,
+ * never with hxq_query_update: it may bring actions of its own).
+ *
  * text[0..len) need not be NUL-terminated. Then bind its parameters and
  * open it as any other. HXQ_E_SYNTAX if it does not parse: *err_at (if
  * not NULL) is the offset of the byte where it went wrong, and *err_msg

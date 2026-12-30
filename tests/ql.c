@@ -1,7 +1,8 @@
 /*
  * ql: the query language (hxq_ql.c): every grammar rule against known
  * results, literals, parameters, keywords and blanks, every error with
- * its position and message, random bytes and random token soup parsed
+ * its position and message, updates (their grammar, and the filters on
+ * fields named as their words), random bytes and random token soup parsed
  * without a crash or a leak, and allocation failure at every step. (That
  * text and builder forms agree on random queries is checked in query.c.)
  *
@@ -1333,6 +1334,194 @@ HXTEST(errors_say_where)
     hxq_close(db);
 }
 
+/* ---- updates ------------------------------------------------------------------------------------- */
+
+/* The update text on the document "x" of a collection holding json alone:
+ * what it is then, or the error. */
+static const char *up(hxq_docs *d, const char *json, const char *text)
+{
+    hxq_query *q = NULL;
+    size_t at = 0, len = 0;
+    const char *msg = "";
+    char *got = NULL;
+    hxq_status s;
+    putj(d, "u", "x", json);
+    s = hxq_query_parse(d, text, strlen(text), &q, &at, &msg);
+    if (s == HXQ_E_SYNTAX) {
+        snprintf(result, sizeof result, "syntax error at %zu: %s", at, msg);
+        return result;
+    }
+    if (s == HXQ_OK)
+        s = hxq_query_update(d, "u", q, NULL, NULL);
+    hxq_query_free(q);
+    if (s == HXQ_OK)
+        s = hxq_doc_get_json(d, "u", "x", 1, &got, &len);
+    if (s == HXQ_OK)
+        snprintf(result, sizeof result, "%.*s", (int)len, got);
+    else
+        snprintf(result, sizeof result, "<%s>", hxq_status_str(s));
+    hxq_doc_free(d, got);
+    return result;
+}
+
+HXTEST(updates)
+{
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    uint64_t m = 0, n = 0;
+    static const char text[] = "set v = ?, w = ?3 where n < ? order by n desc limit 2 offset 1";
+    int i;
+
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "set n = n + 1"), "{\"n\":2}");
+    HXCHECK_EQ_STR(up(d, "{}", "set n = coalesce(n, 0) + 1"), "{\"n\":1}");
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "SET n=n*2-1"), "{\"n\":1}");
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "\n set\tn = -n "), "{\"n\":-1}");
+    HXCHECK_EQ_STR(up(d, "{\"a\":1,\"b\":2}", "set a = b, b = a"), "{\"a\":2,\"b\":1}");
+    HXCHECK_EQ_STR(up(d, "{\"a\":1,\"b\":2}", "set a = b, set b = a"), "{\"a\":2,\"b\":1}");
+    HXCHECK_EQ_STR(up(d, "{\"a\":1,\"b\":2,\"c\":3}", "unset a, c"), "{\"b\":2}");
+    HXCHECK_EQ_STR(up(d, "{\"a\":1,\"b\":2}", "unset a, set b = null, c.d = \"x\""),
+                   "{\"b\":null,\"c\":{\"d\":\"x\"}}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1]}", "push t \"a\", add u 2, add t 1.0"),
+                   "syntax error at 25: a second action on this path, or inside it");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1],\"v\":[3,4,3]}", "push t \"a\", add u 2, pull v 3.0"),
+                   "{\"t\":[1,\"a\"],\"u\":[2],\"v\":[4]}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1]}", "push t -1"), "{\"t\":[1,-1]}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1]}", "add t (1 + 1)"), "{\"t\":[1,2]}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1,2]}", "set t[1] = t"), "{\"t\":[1,[1,2]]}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":1}", "push t 1"), "<wrong type (an update cannot change a "
+                                                    "document of this shape)>");
+    /* where, and then the clauses */
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "set n = 5 where n = 1"), "{\"n\":5}");
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "set n = 5 WHERE not n = 1 or n > 3"), "{\"n\":1}");
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "set n = 5 limit 0"), "{\"n\":1}");
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "unset n order by n limit 1"), "{}");
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "push t n where exists(n) offset 1 order by n"),
+                   "{\"n\":1}");
+    /* fields with the words' names */
+    HXCHECK_EQ_STR(up(d, "{}", "set set = 1, unset = 2, where = 3"),
+                   "{\"set\":1,\"unset\":2,\"where\":3}");
+    HXCHECK_EQ_STR(up(d, "{\"set\":1,\"a\":2}", "unset set where a = 2"), "{\"a\":2}");
+    HXCHECK_EQ_STR(up(d, "{\"set\":1,\"a\":2}", "unset a, set"), "{}");
+    HXCHECK_EQ_STR(up(d, "{\"set\":1,\"a\":2}", "unset a, \"set\" where a = 2"), "{}");
+    HXCHECK_EQ_STR(up(d, "{\"where\":1}", "set a = where where where = 1"),
+                   "{\"a\":1,\"where\":1}");
+    HXCHECK_EQ_STR(up(d, "{}", "set \"limit\" = 1, \"a b\".c = 2"),
+                   "{\"a b\":{\"c\":2},\"limit\":1}");
+    HXCHECK_EQ_STR(up(d, "{}", "set 1 = 2"), "{\"1\":2}");
+    /* and filters on them, as ever */
+    putj(d, "f", "s", "{\"set\":1,\"push\":[1],\"b\":5}");
+    putj(d, "f", "p", "{\"set\":4,\"pull\":{\"x\":2},\"where\":3}");
+    HXCHECK_EQ_STR(ql(d, "f", "set = 1"), "s");
+    HXCHECK_EQ_STR(ql(d, "f", "set != 1"), "p");
+    HXCHECK_EQ_STR(ql(d, "f", "set in [4]"), "p");
+    HXCHECK_EQ_STR(ql(d, "f", "set IN[4]"), "p");
+    HXCHECK_EQ_STR(ql(d, "f", "set + 1 > 4"), "p");
+    HXCHECK_EQ_STR(ql(d, "f", "set -b < 0"), "s"); /* 1 - 5 */
+    HXCHECK_EQ_STR(ql(d, "f", "set -1 = 3"), "p");
+    HXCHECK_EQ_STR(ql(d, "f", "set * 2 = 8"), "p");
+    HXCHECK_EQ_STR(ql(d, "f", "push[0] = 1"), "s");
+    HXCHECK_EQ_STR(ql(d, "f", "pull.x = 2"), "p");
+    HXCHECK_EQ_STR(ql(d, "f", "where = 3"), "p");
+    HXCHECK_EQ_STR(ql(d, "f", "(set = 1)"), "s");
+    HXCHECK_EQ_STR(ql(d, "f", "settle = 1"), "");
+
+    /* parameters, in the order of the text; it is no query to read */
+    for (i = 0; i < 6; i++) {
+        char id[16], json[32];
+        snprintf(id, sizeof id, "p%d", i);
+        snprintf(json, sizeof json, "{\"n\":%d}", i);
+        putj(d, "p", id, json);
+    }
+    HXREQUIRE_EQ_INT(hxq_query_parse(d, text, sizeof text - 1, &q, NULL, NULL), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_text("new")), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_bind(q, 3, hxq_v_null()), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_update(d, "p", q, &m, &n), HXQ_E_INVALID); /* ?4 */
+    HXCHECK_EQ_INT(hxq_query_bind(q, 4, hxq_v_int(5)), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_open(d, "p", q, &cur), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_doc_update(d, "p", "p0", 2, q, 0, NULL), HXQ_E_INVALID); /* a filter */
+    HXCHECK_EQ_INT(hxq_query_update(d, "p", q, &m, &n), HXQ_OK);
+    HXCHECK(m == 2 && n == 2);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    HXCHECK_EQ_STR(ql(d, "p", "v = \"new\" and w = null"), "p2,p3");
+
+    /* a query with no actions is no update */
+    HXREQUIRE_EQ_INT(hxq_query_parse(d, "n = 1", 5, &q, NULL, NULL), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_update(d, "p", q, NULL, NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+HXTEST(update_errors_say_where)
+{
+#define VERBS "expected 'set', 'unset', 'push', 'add' or 'pull'"
+#define SECOND "a second action on this path, or inside it"
+    static const struct
+    {
+        const char *text;
+        size_t at;
+        const char *msg;
+    } e[] = {
+        { "set", 3, "expected an operator or 'in'" }, /* (a filter, as ever) */
+        { "set a", 5, "expected '='" },
+        { "set a 1", 6, "expected '='" },
+        { "set a =", 7, "expected a value" },
+        { "set a = 1,", 10, "expected a path" },
+        { "set a = 1, = 2", 11, "expected a path" },
+        { "set a = = 2", 8, "expected a value" },
+        { "set limit = 3", 4, "a keyword is not a field name: quote it" },
+        { "set a = limit", 8, "expected a value" },
+        { "set a = [1]", 8, "expected a value" },
+        { "set a = (b > 1)", 8, "a condition is not a value" },
+        { "set a = b = 1", 10, "expected ',', 'where', 'order by', 'limit' or 'offset'" },
+        { "set a = 1 and b = 2", 10, "expected ',', 'where', 'order by', 'limit' or 'offset'" },
+        { "set a = t[*]", 9, "[*] not in an expression" },
+        { "set a[*] = 1", 5, "[*] not in an action's path" },
+        { "set a = count(*)", 8, "no such function" },
+        { "set a..b = 1", 6, "bad path" },
+        { "set a = 1, b = 2, a = 3", 18, SECOND },
+        { "set a = 1, unset a.b", 17, SECOND },
+        { "unset a[0].b, a", 14, SECOND },
+        { "unset", 5, "expected an operator or 'in'" },
+        { "unset a b", 8, "expected ',', 'where', 'order by', 'limit' or 'offset'" },
+        { "unset a = 1", 8, "expected ',', 'where', 'order by', 'limit' or 'offset'" },
+        { "push t", 6, "expected a value" },
+        { "push t = 1", 7, "expected a value" },
+        { "push t 1, 2", 10, VERBS },
+        { "add t 1, u 2", 9, VERBS },
+        { "pull t 1,", 9, VERBS },
+        { "set a = 1 where", 15, "expected a path" },
+        { "set a = 1 where b", 17, "expected an operator or 'in'" },
+        { "set a = 1 where b = 1, c = 2", 21,
+          "expected 'and', 'or', 'order by', 'limit' or 'offset'" },
+        { "set a = 1 where b = 1 where c = 1", 22,
+          "expected 'and', 'or', 'order by', 'limit' or 'offset'" },
+        { "set a = 1 limit 3 where b = 1", 18, "expected 'order by', 'limit' or 'offset'" },
+        { "set a = 1 limit 3 limit 4", 18, "a second 'limit'" },
+        { "set a = 1 group by b", 10, "an update gives no rows" },
+        { "set a = 1 select b", 10, "an update gives no rows" },
+        { "unset a where b = 1 having b = 1", 20, "an update gives no rows" },
+        { "b = 1 set a = 1", 6,
+          "expected 'and', 'or', 'order by', 'group by', 'select', 'having', 'limit' or "
+          "'offset'" },
+    };
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    size_t k;
+    for (k = 0; k < sizeof e / sizeof e[0]; k++) {
+        char want[256];
+        snprintf(want, sizeof want, "syntax error at %zu: %s", e[k].at, e[k].msg);
+        if (strcmp(ql(d, "t", e[k].text), want) != 0)
+            hxtests_note("for \"%s\"", e[k].text);
+        HXCHECK_EQ_STR(result, want);
+    }
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* ---- random input ------------------------------------------------------------------------------ */
 
 static uint32_t rng = 12345;
@@ -1376,6 +1565,7 @@ HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
         "[*]", "a[*]", "t[*].v", "[*][*]",
         "+", "-", "*", "/", "%", "abs(", "lower(", "coalesce(", "a + 1", "-(", "1-2", "-a",
         "length(s)", "(a)", "a%2",
+        "set", "unset a", "push t 1", "add", "pull", "where", "set b = 1", "set b =", ", c = 2",
     };
     counting c;
     hxq_allocator al = counting_allocator(&c, -1);
@@ -1424,9 +1614,53 @@ static const char big_query[] =
     "and a != 103 and (a != 104 or a = 1.5) and n.x in [0, 1, 2, 3, 2.5, true] "
     "order by n.x desc, a asc limit 9 offset 2";
 
+/* ... and an update of the same documents (its paths and actions grow) */
+static const char big_update[] =
+    "set a = a + 1, m.x = coalesce(b, ?, \"never\"), m.y = -a * 2, z = \"z\", unset n.x, "
+    "push t a, add u ?, pull w 1, set e = 1, f = 2, g = 3, h = 4, i = 5, j = 6 "
+    "where a >= 3 and b in [\"x\", ?] order by n.x desc, a limit 9 offset 2";
+
 static char expected[sizeof result];
 
-static int script(long fail, int once, int record)
+/* The update parsed under failures, and run: as `record`ed. */
+static hxq_status update_script(hxq_docs *d, counting *c, int once, int record, int *nomems)
+{
+    static char want[8192], got[8192];
+    hxq_query *q = NULL;
+    hxq_status s = hxq_query_parse(d, big_update, sizeof big_update - 1, &q, NULL, NULL);
+    int i;
+    size_t at = 0;
+    if (s == HXQ_E_NOMEM) {
+        ++*nomems;
+        HXCHECK(q == NULL);
+        if (once)
+            s = hxq_query_parse(d, big_update, sizeof big_update - 1, &q, NULL, NULL);
+    }
+    if (s != HXQ_OK)
+        return s;
+    c->paused = 1;
+    for (i = 1; i <= 3; i++)
+        HXCHECK_EQ_INT(hxq_query_bind(q, (uint32_t)i, hxq_v_text("y")), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_update(d, "c", q, NULL, NULL), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    for (i = 0; i < 30; i++) {
+        char id[16], *json = NULL;
+        size_t len = 0;
+        snprintf(id, sizeof id, "d%02d", i);
+        HXCHECK_EQ_INT(hxq_doc_get_json(d, "c", id, 3, &json, &len), HXQ_OK);
+        at += (size_t)snprintf(got + at, sizeof got - at, "%.*s\n", (int)len, json);
+        hxq_doc_free(d, json);
+    }
+    if (record) {
+        memcpy(want, got, sizeof want);
+        HXCHECK(strstr(got, "\"never\"") == NULL && strstr(got, "\"u\":[\"y\"]") != NULL);
+    } else {
+        HXCHECK_EQ_STR(got, want);
+    }
+    return HXQ_OK;
+}
+
+static int script(long fail, int once, int record, int update)
 {
     counting c;
     hxq_allocator al = counting_allocator(&c, -1);
@@ -1451,14 +1685,17 @@ static int script(long fail, int once, int record)
     c.calls = 0;
     c.fail_after = fail;
     c.fail_once = once;
-    s = hxq_query_parse(d, big_query, sizeof big_query - 1, &q, NULL, NULL);
-    if (s == HXQ_E_NOMEM) {
+    s = update ? update_script(d, &c, once, record, &nomems)
+               : hxq_query_parse(d, big_query, sizeof big_query - 1, &q, NULL, NULL);
+    if (s == HXQ_E_NOMEM && !update) {
         nomems++;
         HXCHECK(q == NULL);
         if (once) /* again: it works, as if nothing had happened */
             s = hxq_query_parse(d, big_query, sizeof big_query - 1, &q, NULL, NULL);
     }
-    if (s == HXQ_OK) {
+    if (update) {
+        HXCHECK(s == HXQ_OK || s == HXQ_E_NOMEM);
+    } else if (s == HXQ_OK) {
         c.paused = 1; /* the parse is what is being tested */
         HXCHECK_EQ_INT(hxq_query_bind(q, 1, hxq_v_text("y")), HXQ_OK);
         run(d, "c", q, 0);
@@ -1482,17 +1719,20 @@ static int script(long fail, int once, int record)
 HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
 {
     long fail;
-    int once;
-    HXREQUIRE(script(-1, 0, 1));
+    int once, update;
+    HXREQUIRE(script(-1, 0, 1, 0));
+    HXREQUIRE(script(-1, 0, 1, 1));
     HXCHECK(expected[0] != 0 && expected[0] != '<');
     hxtests_note("results: %s", expected);
-    for (once = 0; once < 2; once++) {
-        for (fail = 0; fail < 5000; fail++)
-            if (script(fail, once, 0))
-                break;
-        HXCHECK(fail < 5000);
-        hxtests_note("%s: %ld allocation points", once ? "once" : "from there on", fail);
-    }
+    for (update = 0; update < 2; update++)
+        for (once = 0; once < 2; once++) {
+            for (fail = 0; fail < 5000; fail++)
+                if (script(fail, once, 0, update))
+                    break;
+            HXCHECK(fail > 20 && fail < 5000);
+            hxtests_note("%s, %s: %ld allocation points", update ? "an update" : "a query",
+                         once ? "once" : "from there on", fail);
+        }
 }
 
 HXTESTS_MAIN()

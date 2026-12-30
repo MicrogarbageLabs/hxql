@@ -1,8 +1,8 @@
 /*
  * update_model.h - a model of updates (docs/QUERY.md, "Updates"): documents
  * as trees of values, random ones, random expressions, conditions and
- * actions built both through the builders and here, and the actions run
- * on a tree. Its arithmetic is tests/num_model.h's; two values are
+ * actions built both through the builders and here, and written in the QL,
+ * and the actions run on a tree. Its arithmetic is tests/num_model.h's; two values are
  * compared by their bytes (hxq__cbor_cmp, which tests/query.c checks).
  *
  * It works another way than src/hxq_update.c, which splices bytes and
@@ -644,6 +644,133 @@ static void um_bind(hxq_query *q)
 }
 
 static const char *const um_by[3] = { "n", "o", "u" };
+
+/* ---- the update in the QL ------------------------------------------------------------------ */
+
+typedef struct utext
+{
+    char s[4096];
+    size_t n;
+    int bad; /* it has no text: a quoted name where a value is read */
+} utext;
+
+static void ut(utext *t, const char *s)
+{
+    size_t n = strlen(s);
+    if (t->n + n >= sizeof t->s)
+        abort();
+    memcpy(t->s + t->n, s, n + 1);
+    t->n += n;
+}
+
+static void ut_value(utext *t, const uv *v)
+{
+    char b[64];
+    switch (v->t) {
+    case 'z': ut(t, "null"); return;
+    case 'b': ut(t, v->b ? "TRUE" : "false"); return;
+    case 's': /* (none has a quote or a backslash) */
+        ut(t, "\"");
+        ut(t, v->s);
+        ut(t, "\"");
+        return;
+    default:
+        if (v->num.t == 'f') { /* halves: exact, and a double by its point */
+            snprintf(b, sizeof b, "%.1f", v->num.f);
+        } else if (v->num.t == 'u') {
+            snprintf(b, sizeof b, "%llu", (unsigned long long)v->num.u);
+        } else {
+            snprintf(b, sizeof b, "%lld", (long long)v->num.i);
+        }
+        ut(t, b);
+    }
+}
+
+static void ut_expr(utext *t, const ux *e)
+{
+    static const char *const op[3] = { " + ", " - ", "*" };
+    char b[16];
+    switch (e->kind) {
+    case U_LIT:
+        if (e->param) { /* (numbered in the text's order) */
+            snprintf(b, sizeof b, e->param % 2 ? "?" : "?%d", e->param);
+            ut(t, b);
+        } else {
+            ut_value(t, e->lit);
+        }
+        return;
+    case U_PATH:
+        t->bad |= um_paths[e->path][0] == '"';
+        ut(t, um_paths[e->path]);
+        return;
+    case U_LENGTH: ut(t, "length("); break;
+    case U_COALESCE: ut(t, "Coalesce( "); break;
+    default: ut(t, "("); break;
+    }
+    ut_expr(t, e->a);
+    if (e->b) {
+        ut(t, e->kind == U_COALESCE ? "," : op[e->op]);
+        ut_expr(t, e->b);
+    }
+    ut(t, ")");
+}
+
+/* u as a text, written one way or another by `how`. */
+static void um_text(const update *u, unsigned how, utext *t)
+{
+    static const char *const word[2][5] = { { "set", "unset", "push", "add", "pull" },
+                                            { "SET", "Unset", "pusH", "ADD", "Pull" } };
+    static const char *const ops[6] = { " = ", " != ", "<", "<=", ">", " >= " };
+    char b[64];
+    int i;
+    t->n = 0;
+    t->s[0] = 0;
+    t->bad = 0;
+    for (i = 0; i < u->n; i++) {
+        const uact *a = &u->a[i];
+        if (i)
+            ut(t, how & 1 ? "," : " , ");
+        if (!i || a->kind > HXQ__ACT_UNSET || a->kind != u->a[i - 1].kind || how & 2) {
+            ut(t, word[how >> 2 & 1][a->kind]);
+            ut(t, " ");
+        }
+        ut(t, um_paths[a->path]);
+        if (a->kind == HXQ__ACT_SET)
+            ut(t, how & 1 ? "=" : " = ");
+        else if (a->e)
+            ut(t, "\n");
+        if (a->e)
+            ut_expr(t, a->e);
+    }
+    if (u->where)
+        ut(t, how & 4 ? " WHERE " : " where ");
+    if (u->where == 1 || u->where == 3) {
+        ut(t, u->where == 1 ? um_by[u->wpath] : "t[*]");
+        ut(t, ops[u->where == 1 ? u->wop : 0]);
+        ut_value(t, u->wv);
+    } else if (u->where == 2) {
+        ut(t, "exists(");
+        ut(t, um_by[u->wpath]);
+        ut(t, ")");
+    }
+    if (u->offset >= 0 && how & 1) {
+        snprintf(b, sizeof b, " offset %d", u->offset);
+        ut(t, b);
+    }
+    if (u->order) {
+        ut(t, " order by ");
+        ut(t, um_by[u->order - 1]);
+        ut(t, u->desc ? " desc" : "");
+    }
+    if (u->limit >= 0) {
+        snprintf(b, sizeof b, " limit %d", u->limit);
+        ut(t, b);
+    }
+    if (u->offset >= 0 && !(how & 1)) {
+        snprintf(b, sizeof b, " offset %d", u->offset);
+        ut(t, b);
+    }
+}
 
 /* Does doc satisfy the update's filter? */
 static int um_holds(const update *u, const uv *doc)

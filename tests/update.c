@@ -5,7 +5,8 @@
  * in transactions and out, through reopens, compactions, expiry: every
  * document the model's, every index a build's, a refusal leaving the
  * store and the log as they were; a snapshot, and a replica through the
- * feed. Then the rules one by one, a transaction that memory fails in the
+ * feed; and all of it again with the updates written in the QL. Then the
+ * rules one by one, a transaction that memory fails in the
  * middle of an update, and every allocation failing.
  *
  * Public domain (CC0). No warranty.
@@ -184,7 +185,34 @@ typedef struct tally
 {
     int many, changed, refused[HXQ_STATUS_COUNT_], one, upserts, in_txn, in_txn_refused;
     int unchanged, compactions, reopens, rollbacks, snaps, expired;
+    int texts, untold; /* run from their text; with none, from the builders */
 } tally;
+
+static int in_ql; /* run the updates from their text */
+
+/* With in_ql: *q again, parsed from u's text, its parameters bound. */
+static void retell(hxq_docs *d, hxq_query **q, const update *u, int step, tally *t)
+{
+    static utext x;
+    hxq_query *p = NULL;
+    size_t at = 0;
+    const char *msg = "";
+    if (!in_ql)
+        return;
+    um_text(u, (unsigned)step, &x);
+    if (x.bad) {
+        t->untold++;
+        return;
+    }
+    if (hxq_query_parse(d, x.s, x.n, &p, &at, &msg) != HXQ_OK) {
+        hxtests_note("at %d: %s: %s", (int)at, msg, x.s);
+        HXREQUIRE(0);
+    }
+    HXCHECK_EQ_INT(hxq_query_free(*q), HXQ_OK);
+    *q = p;
+    um_bind(p);
+    t->texts++;
+}
 
 /* u on the model: the status, *nm, *nc; w changed only if HXQ_OK. */
 static hxq_status model_update(world *w, const update *u, int uniq, int *nm, int *nc)
@@ -294,6 +322,7 @@ static void random_round(int round, tally *t)
             um_actions(q, &u);
             um_matches(q, &u);
             um_bind(q);
+            retell(d, &q, &u, step, t);
             want = model_update(&w, &u, uniq, &nm, &nc);
             s = hxq_query_update(d, "c", q, &gm, &gc);
             HXCHECK_EQ_INT(s, want);
@@ -321,6 +350,7 @@ static void random_round(int round, tally *t)
             HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
             um_actions(q, &u);
             um_bind(q);
+            retell(d, &q, &u, step, t);
             from = there ? uv_copy(w.doc[i]) : uv_new('m');
             want = there || up ? um_apply(&u, from, MAXV, &made) : HXQ_NOT_FOUND;
             if (want == HXQ_OK) {
@@ -445,12 +475,24 @@ static void random_updates_body(void)
             t.refused[HXQ_E_TOO_LARGE] > 20);
     HXCHECK(t.upserts > 100 && t.expired > 10 && t.compactions > 50 && t.reopens > 10 &&
             t.rollbacks > 30 && t.snaps > 10);
+    if (in_ql) {
+        hxtests_note("%d run from their text, %d have none", t.texts, t.untold);
+        HXCHECK(t.texts > 3000 && t.untold < 1000);
+    }
 }
 
 HXTEST(random_updates_against_a_model, .timeout_ms = 300000)
 {
     test_key = NULL;
     random_updates_body();
+}
+
+HXTEST(random_updates_in_the_ql_against_a_model, .timeout_ms = 300000)
+{
+    test_key = NULL;
+    in_ql = 1;
+    random_updates_body();
+    in_ql = 0;
 }
 
 HXTEST(random_updates_against_a_model_encrypted, .timeout_ms = 300000)

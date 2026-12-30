@@ -34,8 +34,12 @@ arithmetic and a few functions over the document's values (section 3,
 end > start and price * qty >= 100 and lower(name) = "ann" order by price * qty desc
 ```
 
-A query built in C may also have actions, and then changes the documents
-it matches (section 7, "Updates").
+A text of actions changes the documents it matches instead (an update,
+section 7):
+
+```
+set price = price * 1.1, unset draft, add tags "sale" where kind = "book" and price < 20
+```
 
 ```c
 hxq_query *q;
@@ -86,13 +90,24 @@ only right before `(` (blanks between allowed); a name before `(` that is
 no function is an error (`no such function`). A query whose only clause would be a `having` at the
 start writes another clause first, as their order is free.
 
+Nor are the words of updates reserved: `set`, `unset`, `push`, `add` and
+`pull` begin an action only at the start of the text, or after an
+action's comma, and only when a path follows (section 7); `where` is a
+word only after the actions. `set = 1`, `push[0] > 2` and `where = 3`
+are filters on fields so named.
+
 A **name byte** is an ASCII letter or digit, `_`, `$`, `-`, or any byte
 from 0x80 up.
 
 ## 2. Grammar
 
 ```
+text       = query | update
 query      = blanks [ filter ] { clause }                      (each clause at most once)
+update     = action { "," action } [ "where" filter ] { clause }    (order by, limit, offset)
+action     = "set" set { "," set } | "unset" path { "," path }
+           | ( "push" | "add" | "pull" ) path expr
+set        = path "=" expr
 clause     = "order" "by" key { "," key }
            | "limit" count
            | "offset" count
@@ -650,6 +665,11 @@ identical results (the tests check this on random queries):
 
 The builders also have `hxq_q_all` / `hxq_q_any` (an and / or of a list,
 true / false when it is empty), which the QL writes as a chain.
+An update's actions, where the QL has them before `where`, may be given at
+any time (`set n = n + 1, unset d where x > 1`: `hxq_query_set(q, "n",
+hxq_x_arith(q, HXQ_ADD, ...))`, `hxq_query_unset(q, "d")`,
+`hxq_query_where(q, ...)`; `hxq_query_push`, `_add` and `_pull` for the
+others).
 `hxq_q_cmp(q, p, op, v)` is `hxq_q_cmpx(q, hxq_x_path(q, p), op,
 hxq_x_value(q, v))`; an expression node where a filter is wanted, or the
 other way, is `HXQ_E_INVALID`.
@@ -657,10 +677,17 @@ other way, is `HXQ_E_INVALID`.
 ## 7. Updates
 
 An update changes the documents a query matches, instead of giving them.
-It is a query with **actions**, built in C (`hxq_query_set` and the others)
-and run with `hxq_query_update` on every match, or with `hxq_doc_update`
-on one document by id. The code is `src/hxq_update.c`, the tests
-`tests/update.c`.
+It is a query with **actions**, written in the QL or built in C
+(`hxq_query_set` and the others), and run with `hxq_query_update` on every
+match, or with `hxq_doc_update` on one document by id (its actions alone:
+no `where` or clause). `hxq_query_open` refuses it. The code is
+`src/hxq_update.c`, the tests `tests/update.c` and `tests/ql.c`.
+
+```
+set n = coalesce(n, 0) + 1, add tags "seen" where kind = "page"
+```
+
+or
 
 ```c
 /* n = coalesce(n, 0) + 1, and "seen" among the tags, where kind = "page" */
@@ -669,6 +696,39 @@ hxq_query_add(q, "tags", hxq_x_value(q, hxq_v_text("seen")));
 hxq_query_where(q, hxq_q_cmp(q, "kind", HXQ_EQ, hxq_v_text("page")));
 hxq_query_update(docs, "pages", q, &matched, &changed);
 ```
+
+### In the QL
+
+An update is its actions, separated by commas, then `where` and a filter
+(none: every document), then `order by`, `limit` and `offset` in any order:
+
+```
+set a = b, b = a                                       (one set, two assignments)
+unset draft, old.name, set state = "published" where reviewed = true
+push tags "new", pull seen ? where tags[*] = "old"
+add tags "top" order by votes desc limit 10
+```
+
+* After `set` and `unset` the word may be left out while the actions go on
+  as they were; `push`, `add` and `pull` are written each time, so that
+  `push t 1, 2` is an error, not a second path.
+* **What is an update**: a text that starts with one of the five words and
+  a path after it, which no filter does. The path is not `in`, does not
+  start with `-` (`set -1 > 2` is a filter on `set`), and one that starts
+  with `[` has a blank before it (`set[0] = 1` is a filter). The same tells
+  a word from a field's name after a comma: in `set a = 1, set = 2` and
+  `unset a, set` the second `set` is a field. One right before `where` or a
+  clause's word reads as an action, and is quoted: `unset a, "set" where
+  b = 1`.
+* A path is written as in a filter: a reserved word, or a name with blanks,
+  is quoted (`set "limit" = 3`).
+* A value is an expression whose every operand is **read as a value**
+  (section 2, "Reading operands"): `set a = "b"` is the text, `set a = b`
+  the field `b`. So a field whose own name needs quotes, or is a value
+  word, cannot be read there; in C `hxq_x_path` takes any path. An
+  aggregate or a condition is no value.
+* `group by`, `select` and `having` are errors (`an update gives no rows`).
+* Parameters are numbered through the whole text, the actions' first.
 
 ### Actions
 
@@ -697,8 +757,8 @@ in an order.
 
 A path has no `[*]`. Two actions may not have the same path, nor one a path
 inside the other's (`a` and `a.b`): `HXQ_E_INVALID` when the second is
-given. For the rest their order does not matter: an array's indexes are
-those of the document as it was, so unsetting `a[0]` and `a[1]` removes
+given (in the QL, a syntax error at its path). For the rest their order
+does not matter: an array's indexes are those of the document as it was, so unsetting `a[0]` and `a[1]` removes
 the first two elements, in whichever order they were given.
 
 ### Refusals

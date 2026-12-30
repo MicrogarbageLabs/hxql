@@ -102,7 +102,11 @@ its milestones in order, one commit each.
   compared): the model test commits what a refusal left open. A failure
   after a write fails the transaction (`hxq__db_txn_fail`; the allocation
   sweep). `tests/crash.c` cuts the power in the middle of updates, and
-  `tests/docshared.c`'s writer makes them under its readers. A rule
+  `tests/docshared.c`'s writer makes them under its readers. In the QL
+  (milestone 62): the random updates run again from their text (`um_text`;
+  one with a quoted name where a value is read has none), `tests/ql.c`
+  has the grammar, its errors, and the filters on fields named `set`,
+  `push`, ..., which must go on parsing as filters. A rule
   changed there changes QUERY.md, the model and the code together.
 - Encryption at rest (format 11.0, milestones 59-60): `tests/crypto.c`
   checks the cipher (`src/hxq_crypto.c`: RFC 8439's AEAD over Monocypher)

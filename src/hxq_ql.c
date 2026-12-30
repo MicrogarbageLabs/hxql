@@ -6,7 +6,9 @@
  * A recursive-descent parser straight over the bytes (no token list).
  * The aggregate clauses' words (group, select, as, count...) are not
  * reserved: each is one only where a filter could not go on, so every
- * query that parsed before they came means what it meant.
+ * query that parsed before they came means what it meant. Nor are an
+ * update's (set, unset, push, add, pull, where): a text is an update when
+ * it begins with an action's word and a path, which no filter does.
  * String and number literals are JSON's, read by the JSON reader, so they
  * mean in a query exactly what they mean in a document. Nesting (brackets
  * and `not`) is limited to HXQ_QUERY_MAX_DEPTH, which bounds the
@@ -1149,15 +1151,86 @@ static hxq_status select_(ql *p)
     return HXQ_OK;
 }
 
+/* in the order of HXQ__ACT_* */
+static const char *const act_words[] = { "set", "unset", "push", "add", "pull", NULL };
+
+/* An action's word at i with a path after it: which (-1: none). Not
+ * before `in`, '-' or a '[' that touches it: set in [1], set -1 > 2 and
+ * set[0] = 1 are filters. */
+static int act_at(const ql *p, size_t i)
+{
+    int k;
+    for (k = 0; act_words[k]; k++)
+        if (word_at(p, i, act_words[k])) {
+            size_t end = i + strlen(act_words[k]), j = after_word(p, end, 0);
+            uint8_t c = j < p->n ? p->s[j] : 0;
+            if (c == '"' || (c == '[' && j > end))
+                return k;
+            return j < p->n && c != '-' && name_byte(c) && !word_at(p, j, "in") ? k : -1;
+        }
+    return -1;
+}
+
+/* action {, action}: set and unset go on without their word (set a = 1,
+ * b = 2) */
+static hxq_status actions(ql *p)
+{
+    int kind = -1;
+    do {
+        size_t start = 0, len = 0, star, perr = (size_t)-1;
+        hxq_status s;
+        int k;
+        xr v;
+        ws(p);
+        k = act_at(p, p->i);
+        if (k >= 0) {
+            p->i += strlen(act_words[k]);
+            kind = k;
+        } else if (kind != HXQ__ACT_SET && kind != HXQ__ACT_UNSET) {
+            return bad(p, p->i, "expected 'set', 'unset', 'push', 'add' or 'pull'");
+        }
+        s = path_span(p, &start, &len);
+        if (s != HXQ_OK)
+            return s;
+        star = hxq__path_star_at((const char *)p->s + start, len);
+        if (star != (size_t)-1)
+            return bad(p, start + star, "[*] not in an action's path");
+        xr_init(&v, -1, p->i);
+        if (kind == HXQ__ACT_SET && !punct(p, '='))
+            return bad(p, p->i, "expected '='");
+        if (kind != HXQ__ACT_UNSET) {
+            s = arith(p, 0, &v);
+            if (s == HXQ_OK)
+                s = a_value(p, &v);
+            if (s != HXQ_OK)
+                return s;
+        }
+        s = hxq__query_act_n(p->q, kind, (const char *)p->s + start, len, v.n, &perr);
+        if (s == HXQ_E_INVALID)
+            return perr == (size_t)-1
+                       ? bad(p, start, "a second action on this path, or inside it")
+                       : bad(p, start + perr, "bad path");
+        if (s != HXQ_OK)
+            return s;
+    } while (punct(p, ','));
+    return HXQ_OK;
+}
+
 static hxq_status query(ql *p)
 {
     hxq_status s = HXQ_OK;
+    int update, had_where = 0;
     int had_order = 0, had_limit = 0, had_offset = 0, had_group = 0, had_select = 0;
     int had_having = 0;
     size_t having_at = 0;
     uint64_t v;
     ws(p);
-    if (p->i < p->n && !clause_at(p, p->i)) {
+    update = act_at(p, p->i) >= 0;
+    if (update) {
+        s = actions(p);
+        had_where = s == HXQ_OK && keyword(p, "where");
+    }
+    if (update ? had_where : p->i < p->n && !clause_at(p, p->i)) {
         hxq_qn root;
         s = filter(p, &root);
         if (s == HXQ_OK)
@@ -1185,6 +1258,14 @@ static hxq_status query(ql *p)
             s = count(p, &v);
             if (s == HXQ_OK)
                 s = hxq_query_offset(p->q, v);
+        } else if (update) {
+            if (word_at(p, at, "group") || word_at(p, at, "select") || word_at(p, at, "having"))
+                return bad(p, at, "an update gives no rows");
+            return bad(p, at, had_order || had_limit || had_offset
+                                  ? "expected 'order by', 'limit' or 'offset'"
+                              : had_where
+                                  ? "expected 'and', 'or', 'order by', 'limit' or 'offset'"
+                                  : "expected ',', 'where', 'order by', 'limit' or 'offset'");
         } else if (keyword(p, "group")) {
             if (had_group++)
                 return bad(p, at, "a second 'group by'");

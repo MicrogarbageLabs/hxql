@@ -8,7 +8,7 @@
  * backup FILE, encrypt, decrypt, rekey; and,
  * built with documents (HXQ_ENABLE_DOCS), collections, find COLL [QUERY],
  * doc-get COLL ID, doc-put COLL ID JSON, doc-insert COLL JSON,
- * doc-delete COLL ID, index-create COLL PATHS, index-drop COLL PATHS,
+ * doc-delete COLL ID, update COLL TEXT, index-create COLL PATHS, index-drop COLL PATHS,
  * export COLL, import COLL.
  *
  * Keys and values are given as text, or as x: and hex digits; document
@@ -60,13 +60,18 @@
     "  doc-put COLL ID JSON  store a document\n"                                      \
     "  doc-insert COLL JSON  store a document under the next number id\n"            \
     "  doc-delete COLL ID    delete a document\n"                                     \
+    "  update COLL TEXT      change every document matched, all or none:\n"          \
+    "                        set n = n + 1, unset x, push tags \"a\" where n > 3\n" \
+    "                        order by n limit 10 (also add, a push unless there, and\n" \
+    "                        pull); with --id ID, the actions alone, on that document\n" \
     "  index-create COLL PATHS | index-drop COLL PATHS\n"                             \
     "                        PATHS: a path, or several (\"a, b\": --compound)\n"     \
     "                        (a path tags[*]: an entry per element, --compound)\n"  \
     "                        (--unique: no two documents with one value there)\n"  \
     "  export COLL           a collection's documents as JSON lines\n"                \
     "  import COLL           JSON lines from standard input, in one transaction\n"    \
-    "ids: text, x:HEX, or #N for a number id\n"
+    "ids: text, x:HEX, or #N for a number id\n"                                       \
+    "--id ID: update changes that document; --upsert: made first if it is absent\n"
 #else
 #  define USAGE_DOCS ""
 #endif
@@ -74,7 +79,7 @@
 #define USAGE_HEAD                                                                         \
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
     "            [--clock] [--now T] [--expires T | --ttl N] [--ns NAME]\n"            \
-    "            [--save-indexes] [--compound] [--unique]\n"                            \
+    "            [--save-indexes] [--compound] [--unique] [--id ID [--upsert]]\n"                            \
     "            [--key-file FILE] [--new-key-file FILE]\n"                             \
     "            DATABASE COMMAND [ARGS]\n"                                               \
     "commands:\n"                                                                      \
@@ -144,6 +149,8 @@ typedef struct cli
     int save_ix;           /* --save-indexes */
     int compound;          /* --compound */
     int unique;            /* --unique */
+    const char *id;        /* --id ID: update's document */
+    int upsert;            /* --upsert */
     int has_key, has_new;  /* --key-file, --new-key-file */
     hxq_crypto key, new_key;
     hxq_ns *nsh;           /* its handle */
@@ -1419,6 +1426,19 @@ static int list_collections(cli *c, const char *prefix)
     return s == HXQ_NOT_FOUND ? 0 : fail(c, c->cmd, s);
 }
 
+/* text parsed into *q: 0, or 1 with the reason printed. */
+static int parse_text(cli *c, const char *text, hxq_query **q)
+{
+    size_t at = 0;
+    const char *msg = "";
+    hxq_status s = hxq_query_parse(c->docs, text, strlen(text), q, &at, &msg);
+    if (s == HXQ_E_SYNTAX) {
+        fprintf(c->err, "hxql: %s: %s at byte %lu\n", c->cmd, msg, (unsigned long)at);
+        return 1;
+    }
+    return s == HXQ_OK ? 0 : fail(c, c->cmd, s);
+}
+
 /* find COLL [QUERY] and export COLL. */
 static int cmd_find(cli *c, const char *coll, const char *text)
 {
@@ -1429,20 +1449,15 @@ static int cmd_find(cli *c, const char *coll, const char *text)
     size_t len;
     hxq_status s;
     int r = 0;
-    if (text) {
-        size_t at = 0;
-        const char *msg = "";
-        s = hxq_query_parse(c->docs, text, strlen(text), &q, &at, &msg);
-        if (s == HXQ_E_SYNTAX) {
-            fprintf(c->err, "hxql: %s: %s at byte %lu\n", c->cmd, msg, (unsigned long)at);
-            return 1;
-        }
-        if (s != HXQ_OK)
-            return fail(c, c->cmd, s);
-    }
+    if (text && parse_text(c, text, &q) != 0)
+        return 1;
     s = hxq_query_open(c->docs, coll, q, &cur);
     if (s != HXQ_OK) { /* NOT_FOUND here: no such collection */
         hxq_query_free(q);
+        if (s == HXQ_E_INVALID && text)
+            fprintf(c->err, "hxql: %s: a query has no parameters (?) here, and actions (set, "
+                            "...) are for update\n",
+                    c->cmd);
         return fail(c, c->cmd, s);
     }
     while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
@@ -1466,6 +1481,41 @@ static int cmd_find(cli *c, const char *coll, const char *text)
     if (!r && s != HXQ_NOT_FOUND)
         r = fail(c, c->cmd, s);
     return r;
+}
+
+/* update COLL TEXT: every match, or --id's document. */
+static int cmd_update(cli *c, const char *coll, const char *text)
+{
+    hxq_query *q = NULL;
+    uint64_t matched = 0, changed = 0;
+    int one = 0;
+    bytes id;
+    hxq_status s;
+    id.p = NULL;
+    id.n = 0;
+    if (c->id && arg_id(c->id, &id) != 0)
+        return usage(c, "bad id");
+    if (parse_text(c, text, &q) != 0) {
+        free(id.p);
+        return 1;
+    }
+    s = c->id ? hxq_doc_update(c->docs, coll, id.p, (uint32_t)id.n, q,
+                               c->upsert ? HXQ_UPDATE_UPSERT : 0, &one)
+              : hxq_query_update(c->docs, coll, q, &matched, &changed);
+    free(id.p);
+    hxq_query_free(q);
+    if (s == HXQ_E_INVALID)
+        fprintf(c->err, "hxql: update: it takes actions (set, unset, push, add, pull), no "
+                        "parameters (?)%s\n",
+                c->id ? ", and with --id no where, order by, limit or offset" : "");
+    if (s != HXQ_OK)
+        return fail(c, "update", s);
+    if (c->id)
+        fprintf(c->out, "changed %d\n", one);
+    else
+        fprintf(c->out, "matched %llu, changed %llu\n", (unsigned long long)matched,
+                (unsigned long long)changed);
+    return 0;
 }
 
 static int cmd_doc_get(cli *c, const char *coll, const char *ida)
@@ -2207,7 +2257,7 @@ static const command commands[] = {
     { "collections", 0, 0, 0, 1 }, { "find", 1, 2, 0, 1 },      { "doc-get", 2, 2, 0, 1 },
     { "doc-put", 3, 3, 2, 1 },     { "doc-insert", 2, 2, 2, 1 }, { "doc-delete", 2, 2, 1, 1 },
     { "index-create", 2, 2, 2, 1 }, { "index-drop", 2, 2, 1, 1 }, { "export", 1, 1, 0, 1 },
-    { "import", 1, 1, 2, 1 },
+    { "import", 1, 1, 2, 1 },       { "update", 2, 2, 1, 1 },
 #endif
 };
 
@@ -2352,6 +2402,8 @@ static int run_command(cli *c, char **args, int nargs)
         return (s = hxq_index_drop(c->docs, args[0], args[1])) == HXQ_OK
                    ? 0
                    : fail(c, "index-drop", s);
+    if (is(c, "update"))
+        return cmd_update(c, args[0], args[1]);
     if (is(c, "import"))
         return cmd_import(c, args[0]);
 #endif
@@ -2392,6 +2444,13 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
             c.compound = 1;
         else if (strcmp(argv[i], "--unique") == 0)
             c.unique = 1;
+        else if (strcmp(argv[i], "--upsert") == 0)
+            c.upsert = 1;
+        else if (strcmp(argv[i], "--id") == 0) {
+            if (i + 1 >= argc)
+                return usage(&c, "--id takes a document's id");
+            c.id = argv[++i];
+        }
         else if (strcmp(argv[i], "--ns") == 0) {
             if (i + 1 >= argc || !argv[i + 1][0])
                 return usage(&c, "--ns takes a namespace's name");
@@ -2464,8 +2523,14 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
         return usage(&c, "wrong number of arguments");
 
     flags = cmd->writes == 2 ? HXQ_OPEN_CREATE : cmd->writes ? 0 : HXQ_OPEN_READONLY;
+    if (c.upsert) /* (update --id, checked below: as doc-put) */
+        flags = HXQ_OPEN_CREATE;
     if (is(&c, "check"))
         flags |= HXQ_OPEN_CHECK_ALL;
+    if ((c.id || c.upsert) && !is(&c, "update"))
+        return usage(&c, "--id and --upsert are for update");
+    if (c.upsert && !c.id)
+        return usage(&c, "--upsert needs --id");
     if (c.ns && !is(&c, "get") && !is(&c, "put") && !is(&c, "delete") && !is(&c, "keys") &&
         !is(&c, "range") && !is(&c, "dump") && !is(&c, "load"))
         return usage(&c, "--ns is for get, put, delete, keys, range, dump and load");
