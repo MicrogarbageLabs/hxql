@@ -3539,7 +3539,9 @@ typedef struct rangeat
     int empty, cls;
 } rangeat;
 
-/* A range on the path narrows [lo, hi]. */
+/* A range on the path narrows [lo, hi]. On a path with [*] only the first
+ * does: another may be met by another element (t[*] > 5 and t[*] < 3 by
+ * [1, 10]), so no key need be in both. */
 static int narrow(const hxq_query *q, const qnode *leaf, void *ctx)
 {
     rangeat *ra = (rangeat *)ctx;
@@ -3562,12 +3564,13 @@ static int narrow(const hxq_query *q, const qnode *leaf, void *ctx)
         memcpy(ra->lo, key, HXQ_IKEY);
     if ((leaf->op == HXQ_LT || leaf->op == HXQ_LE) && memcmp(key, ra->hi, HXQ_IKEY) < 0)
         memcpy(ra->hi, key, HXQ_IKEY);
-    return 0;
+    return ra->path->nstar != 0;
 }
 
-/* The keys of path p the ranges on it allow (they are all and-ed), into
- * lo and hi (16 bytes each): every key when there is none. With
- * skip_missing, not the missing values' (class 0). 0: no key at all. */
+/* The keys of path p the ranges on it allow (all and-ed; on a path with
+ * [*], the first alone), into lo and hi (16 bytes each): every key when
+ * there is none. With skip_missing, not the missing values' (class 0). 0:
+ * no key at all. */
 static int path_keys(const hxq_query *q, const hxq_path *p, int skip_missing, uint8_t *lo,
                      uint8_t *hi)
 {

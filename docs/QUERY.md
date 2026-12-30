@@ -533,7 +533,9 @@ top-level `and`s on its paths. On an index of paths `p1, ..., pk` it uses:
   values are read. Past the first path, a prefix whose `in` lists make
   more than 256 combinations uses fewer of its paths;
 * then ranges (`<`, `<=`, `>`, `>=`) on path `j + 1`, combined: only their
-  part of each combination is read;
+  part of each combination is read (on a path with `[*]` the first range
+  alone: `t[*] > 5 and t[*] < 3` may be met by two elements of one array,
+  so the others are only checked on each document read);
 * and an `order by` whose first key is `p1`, or (with one combination)
   any of `p1` to `p(j+1)`: documents are read in that order, and with a
   `limit` reading stops early.

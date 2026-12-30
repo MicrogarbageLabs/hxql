@@ -1128,7 +1128,7 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
 {
     static char text[16384], want[8200], got[8200], plain[8200];
     int round, t, i, used = 0, grouped = 0, queries = 0, writes = 0, wide = 0, wide_grouped = 0;
-    int multi_used = 0, xqueries = 0, xused = 0;
+    int multi_used = 0, xqueries = 0, xused = 0, pairs = 0;
     for (round = 0; round < 14; round++) {
         /* rounds 3 and 5: both with the ordered index (the indexed one
          * builds its indexes from the collection's keys alone); 4, 5 and
@@ -1223,6 +1223,22 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
                     f = and_cond(q1, f, &m, p, r == 0, r < 4 ? HXQ_EQ : 2 + (int)(rnd() % 4));
                 }
                 HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+            }
+            /* two ranges on one [*] path, each way: two elements may meet
+             * them, so an index may take only one; sometimes after an = */
+            if (multi >= 0 && t % 4 == 1) {
+                int p = NPATH + (int)(rnd() % NSTAR), up = (int)(rnd() % 2);
+                HXREQUIRE_EQ_INT(hxq_query_free(q1), HXQ_OK); /* (its parameters too) */
+                q1 = nq(d[0]);
+                nmn = nmx = nbind = 0;
+                m = -1;
+                f = -1;
+                if (rnd() % 3 == 0)
+                    f = and_cond(q1, f, &m, (int)(rnd() % 3), 0, HXQ_EQ);
+                f = and_cond(q1, f, &m, p, 0, (up ? HXQ_GT : HXQ_LT) + (int)(rnd() % 2));
+                f = and_cond(q1, f, &m, p, 0, (up ? HXQ_LT : HXQ_GT) + (int)(rnd() % 2));
+                HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+                pairs++;
             }
             for (i = 1; i <= nbind; i++)
                 HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
@@ -1353,7 +1369,8 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
     HXCHECK(xused > xqueries / 4);
     hxtests_note("%d through an index of several paths, %d of them in its order", wide,
                  wide_grouped);
-    hxtests_note("%d through a multikey index", multi_used);
+    hxtests_note("%d through a multikey index; %d with two ranges on a [*] path", multi_used,
+                 pairs);
     HXCHECK(used > queries / 4);
     HXCHECK(grouped > queries / 20);
     HXCHECK(wide > 600 && wide_grouped > 60);

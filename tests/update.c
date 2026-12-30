@@ -792,6 +792,37 @@ HXTEST(each_match_changes_once)
     hxq_close(db);
 }
 
+/* An update through a multikey index changes every match: two ranges on
+ * t[*] may be met by two elements. */
+HXTEST(matches_by_two_elements)
+{
+    hxq_db *db = NULL;
+    hxq_docs *d = NULL;
+    hxq_options o;
+    hxq_query *q;
+    uint64_t m = 0, ch = 0;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
+    put(d, "a", "{\"t\":[1,10]}");
+    put(d, "b", "{\"t\":[4]}");
+    put(d, "c", "{\"t\":[9,2,2]}");
+    q = query(d);
+    hxq_query_where(q, hxq_q_and(q, hxq_q_cmp(q, "t[*]", HXQ_GT, hxq_v_int(5)),
+                                 hxq_q_cmp(q, "t[*]", HXQ_LT, hxq_v_int(3))));
+    hxq_query_set(q, "n", lit(q, 1));
+    HXCHECK_EQ_INT(hxq_query_update(d, "c", q, &m, &ch), HXQ_OK);
+    HXCHECK(m == 2 && ch == 2);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    HXCHECK_EQ_STR(get(d, "a"), "{\"n\":1,\"t\":[1,10]}");
+    HXCHECK_EQ_STR(get(d, "b"), "{\"t\":[4]}");
+    HXCHECK_EQ_STR(get(d, "c"), "{\"n\":1,\"t\":[9,2,2]}");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* Unique values are checked document by document, in id order; inside a
  * transaction before anything is written, with the same answers. */
 HXTEST(unique_values)

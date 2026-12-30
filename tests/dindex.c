@@ -1711,7 +1711,21 @@ HXTEST(multikey_plans)
         { "t[*] in []", "index t[*] mode 0 ranges 0" },
         { "t[*] > 1", "index t[*] mode 0 ranges 1" },
         { "t[*] >= 0 and t[*] < 3", "index t[*] mode 0 ranges 1" },
-        { "t[*] > 3 and t[*] < 1", "index t[*] mode 0 ranges 0" },
+        /* two ranges there may be met by two elements: the first alone
+         * narrows the keys read */
+        { "t[*] > 3 and t[*] < 1", "index t[*] mode 0 ranges 1" },
+        { "t[*] > 3 and t[*] < 3", "index t[*] mode 0 ranges 1" },
+        { "t[*] < 3 and t[*] > 3", "index t[*] mode 0 ranges 1" },
+        { "t[*] > 1 and t[*] < 2", "index t[*] mode 0 ranges 1" },
+        { "t[*] < 3 and t[*] > \"a\"", "index t[*] mode 0 ranges 1" },
+        { "t[*] > \"a\" and t[*] <= 1", "index t[*] mode 0 ranges 1" },
+        { "a = 2 and t[*] > 3 and t[*] < 3", "index a, t[*] mode 0 ranges 1" },
+        { "a in [0, 1, 2] and t[*] < 3 and t[*] > 3", "index a, t[*] mode 0 ranges 3" },
+        { "t[*].v > 2 and t[*].v < 1", "index t[*].v, a mode 0 ranges 1" },
+        { "t[*] > 3 and t[*] < 3 select count(*)", "index t[*] mode 3 ranges 1" },
+        /* ... but not on a path with one value */
+        { "a > 0 and a < 2", "index a, t[*] mode 0 ranges 1" },
+        { "a > 2 and a < 1", "index a, t[*] mode 0 ranges 0" },
         { "t[*] > \"abcdefghijklmnopq0\"", "index t[*] mode 0 ranges 1" },
         { "t[*] = \"abcdefghijklmnopq2\"", "index t[*] mode 0 ranges 1" },
         { "t[*] = 2 and a = 2", "index a, t[*] mode 0 ranges 1" },
@@ -1788,8 +1802,10 @@ HXTEST(multikey_plans)
             hxtests_note("%s: %s", q, plan);
             HXCHECK(0);
         }
-        if (strlen(plain) < 3 && strstr(q, "in []") == NULL && strstr(q, "< 1") == NULL)
+        if (strlen(plain) < 3 && strstr(q, "in []") == NULL && strstr(q, "< 1") == NULL) {
             hxtests_note("%s: few results (%s)", q, plain);
+            HXCHECK(strstr(q, "< 3") == NULL && strstr(q, "> 3") == NULL);
+        }
     }
     /* documents in a range or an in list several times come once */
     HXCHECK_EQ_STR(ql(d, "t", "t[*] in [0, 1, 2, 3, 4] and a = 1", plan),
