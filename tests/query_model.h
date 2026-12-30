@@ -213,12 +213,21 @@ static void w_text(wbuf *w, const char *s)
 #define NDOC 120
 #define NPATH 4
 #define NSTAR 2 /* [*] paths, after the fields (milestone 55; qm_arrays) */
-static const char *const paths[NPATH + NSTAR] = { "a", "b", "n.x", "c", "t[*]", "t[*].v" };
+/* Paths of an element of t, in any(t, ...) (milestone 63; qm_elems). */
+#define EPATH (NPATH + NSTAR)
+#define NELEM 5
+static const char *const paths[EPATH + NELEM] = { "a", "b", "n.x", "c", "t[*]", "t[*].v",
+                                                  "@", "@.v", "v", "w", "@.w" };
 
 /* With qm_arrays, documents may have t: an array of values, an array of
  * maps {"v": value} (or {}), or a value that is not an array; filters
  * then name t[*] and t[*].v too. Off, nothing is drawn for them. */
 static int qm_arrays;
+
+/* With qm_elems (and qm_arrays), t's maps may have w too, and filters
+ * any(t, f), f a filter on an element. Off, nothing is drawn for them. */
+static int qm_elems;
+static int in_elem; /* drawing such an f */
 
 typedef struct mdoc
 {
@@ -228,6 +237,7 @@ typedef struct mdoc
     int nkind;      /* n: none, a map with x, a map without, a number */
     int tkind;      /* t: none, values, maps with v, a value (qm_arrays) */
     int nt, t[3];   /* its elements' values (-1 in maps: no v), or t[0] */
+    int w[3];       /* the maps' w (-1: none; qm_elems) */
     int dead;       /* deleted */
     uint64_t exp;   /* expires at (0: never) */
 } mdoc;
@@ -271,6 +281,7 @@ static void qm_fill(mdoc *m)
     if (m->nkind == 1)
         m->f[2] = (int)(rnd() % NPOOL);
     m->tkind = m->nt = 0;
+    m->w[0] = m->w[1] = m->w[2] = -1;
     if (qm_arrays) {
         int e;
         m->tkind = (int)(rnd() % 4);
@@ -279,6 +290,9 @@ static void qm_fill(mdoc *m)
                                        itself not an array: a scalar */
             m->t[e] = m->tkind == 2 && rnd() % 4 == 0 ? -1
                       : (int)(rnd() % (m->tkind == 3 || rnd() % 3 ? NOPERAND : NPOOL));
+        for (e = 0; qm_elems && m->tkind == 2 && e < m->nt; e++)
+            if (rnd() % 4)
+                m->w[e] = (int)(rnd() % NOPERAND);
     }
 }
 
@@ -298,10 +312,14 @@ static void qm_encode(const mdoc *m, wbuf *w)
             for (k = 0; k < m->nt; k++) {
                 if (m->tkind == 1) {
                     w_value(w, m->t[k]);
-                } else if (m->t[k] < 0) {
-                    w_head(w, 5, 0);
-                } else {
-                    w_head(w, 5, 1);
+                    continue;
+                }
+                w_head(w, 5, (uint64_t)(m->t[k] >= 0) + (m->w[k] >= 0));
+                if (m->w[k] >= 0) {
+                    w_text(w, "w");
+                    w_value(w, m->w[k]);
+                }
+                if (m->t[k] >= 0) {
                     w_text(w, "v");
                     w_value(w, m->t[k]);
                 }
@@ -335,8 +353,9 @@ static void qm_encode(const mdoc *m, wbuf *w)
 }
 
 /* The model's filter tree. M_CMPX compares expressions xl and xr (xl may
- * be a path with [*]); M_INX is expression xl in the list v. */
-enum { M_CMP, M_IN, M_EXISTS, M_AND, M_OR, M_NOT, M_CMPX, M_INX };
+ * be a path with [*]); M_INX is expression xl in the list v; M_ELEM is
+ * any(t, kid 0). */
+enum { M_CMP, M_IN, M_EXISTS, M_AND, M_OR, M_NOT, M_CMPX, M_INX, M_ELEM };
 typedef struct mnode
 {
     int kind, op, path, nv, nk;
@@ -392,7 +411,7 @@ static hxq_qn gen_x(hxq_query *q, int depth, int konst, int *x)
     if (depth == 0 || r < 4) {
         if (!konst && rnd() % 2) {
             e->kind = X_PATH;
-            e->path = (int)(rnd() % NPATH);
+            e->path = in_elem ? EPATH + 1 + (int)(rnd() % (NELEM - 1)) : (int)(rnd() % NPATH);
             return hxq_x_path(q, paths[e->path]);
         }
         e->kind = X_LIT;
@@ -569,6 +588,7 @@ static const char *qv_text(const qv *v, size_t *n)
 }
 
 static qv (*qm_colv)(int col);
+static void m_values(const mdoc *doc, int path, int *v, int *n);
 
 static qv m_xeval(int x, const mdoc *doc)
 {
@@ -577,6 +597,11 @@ static qv m_xeval(int x, const mdoc *doc)
     exn na, nb;
     switch (e->kind) {
     case X_PATH:
+        if (e->path >= EPATH) { /* v or w of the element */
+            int v[3], n;
+            m_values(doc, e->path, v, &n);
+            return n ? qv_pool(v[0]) : qv_missing();
+        }
         return doc->f[e->path] >= 0 ? qv_pool(doc->f[e->path]) : qv_missing();
     case X_COL:
     case X_AGG:
@@ -695,6 +720,13 @@ static int qv_order(const qv *a, const qv *b)
     return a->cls ? qv_cmp(a, b) : 0;
 }
 
+static int gen_path(void)
+{
+    if (in_elem)
+        return EPATH + (int)(rnd() % NELEM);
+    return (int)(rnd() % (qm_arrays ? NPATH + NSTAR : NPATH));
+}
+
 /* A random filter, built in both: its model node through *m. */
 static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
 {
@@ -702,6 +734,16 @@ static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
     int r = (int)(rnd() % 10), i, p;
     memset(x, 0, sizeof *x);
     memset(param_of[*m], 0, sizeof param_of[*m]);
+    if (qm_elems && !in_elem && rnd() % 3 == 0) { /* any(t, ...) */
+        int kid;
+        hxq_qn n;
+        x->kind = M_ELEM;
+        in_elem = 1;
+        n = gen_filter(q, 1 + (int)(rnd() % 2), &kid);
+        in_elem = 0;
+        mn[*m].kid[0] = kid;
+        return hxq_q_elem(q, "t", n);
+    }
     if ((depth == 0 || r < 4) && qm_exprs && rnd() % 2) {
         /* expressions compared: a path (with [*] too) and one of operands
          * alone (computed at the open: an index can answer it), or any two;
@@ -716,7 +758,7 @@ static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
                 mx *e = &mxs[a = nmx++];
                 memset(e, 0, sizeof *e);
                 e->kind = X_PATH;
-                e->path = (int)(rnd() % (qm_arrays ? NPATH + NSTAR : NPATH));
+                e->path = gen_path();
                 ka = hxq_x_path(q, paths[e->path]);
                 kb = gen_x(q, 2, 1, &b);
             } else {
@@ -752,7 +794,7 @@ static hxq_qn gen_filter(hxq_query *q, int depth, int *m)
         }
     }
     if (depth == 0 || r < 4) {
-        x->path = (int)(rnd() % (qm_arrays ? NPATH + NSTAR : NPATH));
+        x->path = gen_path();
         r = (int)(rnd() % 8);
         if (r < 5) {
             hxq_value v;
@@ -830,6 +872,11 @@ static void render(int i, char *out, size_t cap, size_t *at)
         PUT("not ");
         render(x->kid[0], out, cap, at);
         return;
+    case M_ELEM:
+        PUT(rnd() % 2 ? "any(t, " : "ANY ( t,");
+        render(x->kid[0], out, cap, at);
+        PUT(")");
+        return;
     case M_EXISTS:
         PUT("exists( %s )", paths[x->path]);
         return;
@@ -867,6 +914,7 @@ static void render(int i, char *out, size_t cap, size_t *at)
 /* The values a path reaches in doc (pool indexes; MAPV: a map, which no
  * operand equals): *n of them. */
 #define MAPV (-2)
+static int m_elem; /* the element an any(t, ...) is at */
 static void m_values(const mdoc *doc, int path, int *v, int *n)
 {
     int k;
@@ -878,6 +926,13 @@ static void m_values(const mdoc *doc, int path, int *v, int *n)
     }
     if (doc->tkind != 1 && doc->tkind != 2)
         return; /* none, or not an array: nothing */
+    if (path >= EPATH) { /* of the element m_elem: itself, its v or w */
+        k = path == EPATH ? (doc->tkind == 1 ? doc->t[m_elem] : MAPV)
+            : doc->tkind != 2 ? -1 : path <= EPATH + 2 ? doc->t[m_elem] : doc->w[m_elem];
+        if (k != -1)
+            v[(*n)++] = k;
+        return;
+    }
     for (k = 0; k < doc->nt; k++) {
         if (path == NPATH) /* t[*]: the elements */
             v[(*n)++] = doc->tkind == 1 ? doc->t[k] : MAPV;
@@ -932,6 +987,12 @@ static int m_eval(int i, const mdoc *doc)
         return 0;
     case M_NOT:
         return !m_eval(x->kid[0], doc);
+    case M_ELEM:
+        for (k = 0; k < (doc->tkind == 1 || doc->tkind == 2 ? doc->nt : 0) && !any; k++) {
+            m_elem = k;
+            any = m_eval(x->kid[0], doc);
+        }
+        return any;
     case M_CMPX: {
         qv b = m_xeval(x->xr, doc);
         const mx *l = &mxs[x->xl];

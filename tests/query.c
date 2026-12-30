@@ -850,17 +850,21 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
 {
     static char want[8200], got[8200];
     int round, t, checked = 0, nonempty = 0, parsed = 0, hidden = 0, starred = 0;
-    int exprs = 0, xorders = 0;
-    for (round = 0; round < 14; round++) {
+    int exprs = 0, xorders = 0, elems = 0;
+    for (round = 0; round < 18; round++) {
         /* rounds 4, 5, 7, 10 and 13: the ordered index built, so scans walk
          * the collection's keys alone, in id order; 6, 7, 10 and 12:
          * documents expire; 8 to 10, 12 and 13: documents have arrays,
-         * filters [*] (milestone 55); 11 to 13: expressions (milestone 57) */
+         * filters [*] (milestone 55); 11 to 13: expressions (milestone 57);
+         * from 14: any(t, ...) too (milestone 63), 15 and 17 with
+         * expressions, 16 and 17 expiring */
         hxq_db *db;
         hxq_docs *d;
-        expiring = round == 6 || round == 7 || round == 10 || round == 12;
+        expiring = round == 6 || round == 7 || round == 10 || round == 12 ||
+                   round >= 16;
         qm_arrays = round >= 8 && round != 11;
-        qm_exprs = round >= 11;
+        qm_exprs = round >= 11 && round != 14 && round != 16;
+        qm_elems = round >= 14;
         qm_now = 200;
         db = open_ram_flags(round >= 4 && round != 6 && round != 8 && round != 9 &&
                                     round != 11 && round != 12
@@ -892,6 +896,11 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
             for (i = 0; i < nmn; i++)
                 if (mn[i].kind <= M_EXISTS && mn[i].path >= NPATH) {
                     starred++;
+                    break;
+                }
+            for (i = 0; i < nmn; i++)
+                if (mn[i].kind == M_ELEM) {
+                    elems++;
                     break;
                 }
             for (i = 0; i < nmn; i++)
@@ -1030,12 +1039,15 @@ HXTEST(random_filters_against_a_model, .timeout_ms = 120000)
     }
     expiring = 0;
     qm_arrays = 0;
+    qm_elems = 0;
     qm_exprs = 0;
     ord_x[0] = ord_x[1] = -1;
     hxtests_note("%d filters checked, %d of them selecting something; %d parsed from text; "
                  "%d with [*]; %d comparing expressions, %d orders by one",
                  checked, nonempty, parsed, starred, exprs, xorders);
     HXCHECK(exprs > 600 && xorders > 150);
+    hxtests_note("%d with any()", elems);
+    HXCHECK(elems > 700);
     hxtests_note("expired documents hidden, summed over the expiring rounds' queries: %d",
                  hidden);
     HXCHECK(hidden > 1000);
@@ -1128,24 +1140,28 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
 {
     static char text[16384], want[8200], got[8200], plain[8200];
     int round, t, i, used = 0, grouped = 0, queries = 0, writes = 0, wide = 0, wide_grouped = 0;
-    int multi_used = 0, xqueries = 0, xused = 0, pairs = 0;
-    for (round = 0; round < 14; round++) {
+    int multi_used = 0, xqueries = 0, xused = 0, pairs = 0, elem_used = 0;
+    for (round = 0; round < 18; round++) {
         /* rounds 3 and 5: both with the ordered index (the indexed one
          * builds its indexes from the collection's keys alone); 4, 5 and
          * 8: documents expire (the indexes hold them, the queries do not);
          * 6 to 8: compound indexes, and more conditions on their paths;
          * 9 to 11: multikey indexes (10 and 11 expire, 11 ordered too);
          * 12 and 13: expressions (milestone 57), on indexes of one path and
-         * compound ones (13 expires, with arrays) */
+         * compound ones (13 expires, with arrays); 14 to 17: any(t, ...)
+         * (milestone 63) on multikey indexes (15 with expressions, 17
+         * expires) */
         hxq_db *db1, *db2;
         hxq_docs *d[2];
         int compound = round >= 6 && round < 9 ? round - 6 : round == 13 ? 1 : -1;
-        int multi = round >= 9 && round < 12 ? round - 9 : -1;
+        int multi = round >= 9 && round < 12 ? round - 9 : round >= 14 ? (round - 14) % 3 : -1;
         int ordered = round == 3 || round == 5 || round == 11;
-        expiring = round == 4 || round == 5 || round == 8 || (round >= 10 && round != 12);
+        expiring = round == 4 || round == 5 || round == 8 || (round >= 10 && round < 14 && round != 12) ||
+                   round == 17;
         /* [*] beside indexed paths, or on them */
         qm_arrays = round == 2 || round == 5 || round == 7 || multi >= 0 || round == 13;
-        qm_exprs = round >= 12;
+        qm_exprs = round == 12 || round == 13 || round == 15;
+        qm_elems = round >= 14;
         qm_now = 200;
         db1 = open_ram_flags(ordered ? HXQ_OPEN_ORDERED : 0);
         db2 = open_ram_flags((ordered ? HXQ_OPEN_ORDERED : 0) |
@@ -1240,6 +1256,45 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
                 HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
                 pairs++;
             }
+            /* and all of them of one element, which narrow together: one
+             * to three conditions in an any(), beside another or an = */
+            if (qm_elems && t % 4 == 3) {
+                int n = 1 + (int)(rnd() % 2), had = 0;
+                hxq_qn all[3];
+                int kid[3];
+                HXREQUIRE_EQ_INT(hxq_query_free(q1), HXQ_OK);
+                q1 = nq(d[0]);
+                nmn = nmx = nbind = 0;
+                if (rnd() % 2) {
+                    kid[0] = -1;
+                    all[0] = and_cond(q1, -1, &kid[0], (int)(rnd() % EPATH), 0,
+                                      rnd() % 2 ? HXQ_EQ : 2 + (int)(rnd() % 4));
+                    had = 1;
+                }
+                for (n += had; had < n; had++) {
+                    int e, p = EPATH + (int)(rnd() % NELEM), conds = 1 + (int)(rnd() % 3);
+                    hxq_qn ef = -1;
+                    kid[had] = -1;
+                    for (e = 0; e < conds; e++)
+                        ef = and_cond(q1, ef, &kid[had],
+                                      rnd() % 4 ? p : EPATH + (int)(rnd() % NELEM),
+                                      rnd() % 6 == 0,
+                                      rnd() % 4 ? 2 + (int)(rnd() % 4) : HXQ_EQ);
+                    all[had] = hxq_q_elem(q1, "t", ef);
+                    memset(&mn[nmn], 0, sizeof mn[nmn]);
+                    memset(param_of[nmn], 0, sizeof param_of[nmn]);
+                    mn[nmn].kind = M_ELEM;
+                    mn[nmn].kid[0] = kid[had];
+                    kid[had] = nmn++;
+                }
+                f = hxq_q_all(q1, all, (uint32_t)n);
+                memset(&mn[nmn], 0, sizeof mn[nmn]);
+                mn[nmn].kind = M_AND;
+                mn[nmn].nk = n;
+                memcpy(mn[nmn].kid, kid, (size_t)n * sizeof *kid);
+                m = nmn++;
+                HXREQUIRE_EQ_INT(hxq_query_where(q1, f), HXQ_OK);
+            }
             for (i = 1; i <= nbind; i++)
                 HXREQUIRE_EQ_INT(hxq_query_bind(q1, (uint32_t)i, pv_value(binds[i])), HXQ_OK);
             at = 0;
@@ -1290,6 +1345,9 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
             wide_grouped += ixp && strchr(ixp, ',') != NULL && mode == 2;
             if (ixp && strstr(ixp, "[*]")) { /* a multikey index: never its order */
                 multi_used++;
+                for (i = 0; i < nmn && mn[i].kind != M_ELEM; i++)
+                    ;
+                elem_used += i < nmn;
                 HXCHECK(mode != 2);
             }
             if (qm_exprs) {
@@ -1361,6 +1419,7 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
     }
     expiring = 0;
     qm_arrays = 0;
+    qm_elems = 0;
     qm_exprs = 0;
     ord_x[0] = ord_x[1] = -1;
     hxtests_note("%d queries (%d through an index, %d of them in its order), %d writes",
@@ -1374,7 +1433,8 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
     HXCHECK(used > queries / 4);
     HXCHECK(grouped > queries / 20);
     HXCHECK(wide > 600 && wide_grouped > 60);
-    HXCHECK(multi_used > 300);
+    hxtests_note("%d of them with an any()", elem_used);
+    HXCHECK(multi_used > 300 && elem_used > 400);
 }
 
 /* ---- projections (milestone 51) -------------------------------------------------------------- */
@@ -2161,7 +2221,8 @@ static int qscript(long fail, int once, int record)
         hxq_cursor_close(cur);
     }
     { /* [*] (milestone 55): a filter on array elements, on the index of a */
-        static const char text[] = "t[*] in [1, 3] and t[*] != \"z\" and a >= 2 order by n.x";
+        static const char text[] = "t[*] in [1, 3] and t[*] != \"z\" and a >= 2 and "
+                                   "any(t, @ >= 1 and @ + 0 < 1 + 3) order by n.x";
         static char got[512];
         hxq_query *q3 = NULL;
         STEP(hxq_query_parse(d, text, sizeof text - 1, &q3, NULL, NULL));

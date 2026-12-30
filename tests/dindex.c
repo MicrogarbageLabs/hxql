@@ -1726,6 +1726,36 @@ HXTEST(multikey_plans)
         /* ... but not on a path with one value */
         { "a > 0 and a < 2", "index a, t[*] mode 0 ranges 1" },
         { "a > 2 and a < 1", "index a, t[*] mode 0 ranges 0" },
+        /* any() (milestone 63): its conditions are of one element, so its
+         * ranges narrow together, and with no other's */
+        { "any(t, @ = 1)", "index t[*] mode 0 ranges 1" },
+        { "any(t, @ in [1, 3, 4])", "index t[*] mode 0 ranges 3" },
+        { "any(t, @ >= 3 and @ < 4)", "index t[*] mode 0 ranges 1" },
+        { "any(t, @ > 2 and @ < 1)", "index t[*] mode 0 ranges 0" },
+        { "any(t, @ > 2 and @ < \"a\")", "index t[*] mode 0 ranges 0" },
+        { "any(t, @ > 3) and t[*] < 3", "index t[*] mode 0 ranges 1" },
+        { "t[*] < 3 and any(t, @ > 3)", "index t[*] mode 0 ranges 1" },
+        { "any(t, @ < 3) and any(t, @ > 3)", "index t[*] mode 0 ranges 1" },
+        { "any(t, @ > 1 + 2)", "index t[*] mode 0 ranges 1" },
+        { "any(t, @ = 1 / 0)", NULL },
+        { "any(t, v = 3)", "index t[*].v, a mode 0 ranges 1" },
+        { "any(t, @.v in [0, 3]) and a = 1", "index t[*].v, a mode 0 ranges 2" },
+        { "a = 1 and any(t, @ in [1, 4])", "index a, t[*] mode 0 ranges 2" },
+        { "a = 2 and any(t, @ >= 1 and @ <= 2)", "index a, t[*] mode 0 ranges 1" },
+        { "any(t, @ = 1 or @ = 2)", NULL },
+        { "any(t, not @ = 1)", NULL },
+        { "any(t, @ != 1)", NULL },
+        { "any(t, exists(v))", NULL },
+        { "any(t, @ + 0 = 1)", NULL },
+        { "not any(t, @ = 1)", NULL },
+        { "any(t, @ = 1) or any(t, @ = 2)", NULL },
+        { "any(t, any(@, @ = 1))", NULL }, /* t[*][*] */
+        { "any(t[*], @ = 1)", NULL },
+        { "any(t, a = 1)", NULL }, /* t[*].a, not a */
+        { "any(t, @ = 1) order by a", "index t[*] mode 1 ranges 1" },
+        { "any(t, @ = 1) select max(a)", "index t[*] mode 3 ranges 1" },
+        { "any(t, exists(@)) select max(a)", NULL }, /* no end: it may not match */
+        { "any(t, exists(@)) select count(distinct a)", NULL },
         { "t[*] > \"abcdefghijklmnopq0\"", "index t[*] mode 0 ranges 1" },
         { "t[*] = \"abcdefghijklmnopq2\"", "index t[*] mode 0 ranges 1" },
         { "t[*] = 2 and a = 2", "index a, t[*] mode 0 ranges 1" },
@@ -1806,6 +1836,29 @@ HXTEST(multikey_plans)
             hxtests_note("%s: few results (%s)", q, plain);
             HXCHECK(strstr(q, "< 3") == NULL && strstr(q, "> 3") == NULL);
         }
+    }
+    { /* an any() of no condition is one all the same: no end of an index */
+        hxq_query *q = NULL;
+        hxq_cursor *cur = NULL;
+        const void *doc;
+        size_t len;
+        char *json = NULL;
+        int mode;
+        putj(d, "e", "x", "{\"a\":9}");
+        putj(d, "e", "y", "{\"a\":4,\"t\":[0]}");
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "e", "a"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_where(q, hxq_q_elem(q, "t", hxq_q_all(q, NULL, 0))), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_agg(q, HXQ_AGG_MAX, "a", "m"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "e", q, &cur), HXQ_OK);
+        hxq__cursor_plan(cur, &mode, NULL);
+        HXCHECK_EQ_INT(mode, 3);
+        HXREQUIRE_EQ_INT(hxq_cursor_next(cur, NULL, NULL, &doc, &len), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+        HXCHECK_EQ_STR(json, "{\"m\":4}");
+        hxq_doc_free(d, json);
+        hxq_cursor_close(cur);
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
     }
     /* documents in a range or an in list several times come once */
     HXCHECK_EQ_STR(ql(d, "t", "t[*] in [0, 1, 2, 3, 4] and a = 1", plan),

@@ -168,10 +168,15 @@ static hxq_status put_at(hxq_buf *b, const hxq_path *path, const place *w, const
     return s == HXQ_OK ? recount(b, w->box, w->count + 1) : s;
 }
 
-/* The array at w: v appended (unless `once` and an element equals it), or
- * pulled out: every element that equals it. */
-static hxq_status change_array(hxq_buf *b, const place *w, int kind, const uint8_t *v, size_t vn)
+/* The array at w: the action's value appended (an add: unless an element
+ * equals it), or pulled out: every element that equals it, or satisfies
+ * the pull's condition. (No other action is at or inside the path, so the
+ * elements are the old document's.) */
+static hxq_status change_array(hxq_query *q, hxq_buf *b, const place *w, const hxq__act *a)
 {
+    int kind = a->kind;
+    const uint8_t *v = a->v;
+    size_t vn = a->vn;
     hxq_chead h;
     size_t at, to, k;
     uint64_t i, left = 0;
@@ -186,7 +191,10 @@ static hxq_status change_array(hxq_buf *b, const place *w, int kind, const uint8
             int same;
             if (size_at(b, at, &k) != HXQ_OK)
                 return HXQ_E_CORRUPT;
-            same = hxq__cbor_cmp(b->p + at, k, v, vn) == 0;
+            if (a->cond < 0)
+                same = hxq__cbor_cmp(b->p + at, k, v, vn) == 0;
+            else if ((s = hxq__query_elem(q, a->cond, b->p + at, k, &same)) != HXQ_OK)
+                return s;
             if (kind == HXQ__ACT_ADD && same)
                 return HXQ_OK;
             if (kind == HXQ__ACT_ADD || same)
@@ -267,7 +275,7 @@ static hxq_status make(upd *u, const hxq_buf *old, hxq_buf *out)
     }
     for (i = 0; i < n; i++) { /* what gives values */
         hxq__query_act(u->q, i, 0, &u->vals, &a);
-        if (!a.v)
+        if (!a.v && a.cond < 0)
             continue; /* (removals: below; nothing to push, add or pull) */
         s = find(out, a.path, &w);
         if (s != HXQ_OK)
@@ -275,7 +283,7 @@ static hxq_status make(upd *u, const hxq_buf *old, hxq_buf *out)
         if (a.kind == HXQ__ACT_SET) {
             s = put_at(out, a.path, &w, a.v, a.vn, &u->tmp);
         } else if (w.what == AT_VALUE) {
-            s = change_array(out, &w, a.kind, a.v, a.vn);
+            s = change_array(u->q, out, &w, &a);
         } else if (a.kind != HXQ__ACT_PULL) { /* a new array of it */
             u->new2.n = 0;
             if (hxq__buf_byte(&u->new2, 0x81) != 0 || hxq__buf_put(&u->new2, a.v, a.vn) != 0) {
@@ -642,6 +650,8 @@ hxq_status hxq_doc_update(hxq_docs *docs, const char *coll, const void *id, uint
         if (hxq__buf_put(&u.old, &empty, 1) != 0)
             s = HXQ_E_NOMEM;
     }
+    if (s == HXQ_OK)
+        s = hxq__query_fold(q); /* (no open does it) */
     if (s == HXQ_OK)
         s = make(&u, &u.old, &docs->buf);
     if (s == HXQ_OK && (!off || !same_doc(&u.old, &docs->buf))) {

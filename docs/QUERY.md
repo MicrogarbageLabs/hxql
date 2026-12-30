@@ -86,8 +86,8 @@ right after `count(` with a path after it (`count(distinct)` and
 `count(distinct.x)` count a field called `distinct`). Anywhere else each
 is a name (`group = 1`, `select > 2`, `having = 1` and `count = 3`
 compare fields). The functions' names (`abs`, `lower`, ...) are words
-only right before `(` (blanks between allowed); a name before `(` that is
-no function is an error (`no such function`). A query whose only clause would be a `having` at the
+only right before `(` (blanks between allowed), and so is `any`; a name
+before `(` that is no function is an error (`no such function`). A query whose only clause would be a `having` at the
 start writes another clause first, as their order is free.
 
 Nor are the words of updates reserved: `set`, `unset`, `push`, `add` and
@@ -107,6 +107,7 @@ query      = blanks [ filter ] { clause }                      (each clause at m
 update     = action { "," action } [ "where" filter ] { clause }    (order by, limit, offset)
 action     = "set" set { "," set } | "unset" path { "," path }
            | ( "push" | "add" | "pull" ) path expr
+           | "pull" path "(" filter ")"                      (a condition on the element)
 set        = path "=" expr
 clause     = "order" "by" key { "," key }
            | "limit" count
@@ -128,6 +129,7 @@ and-expr   = not-expr { "and" not-expr }
 not-expr   = "not" not-expr | primary
 primary    = "(" filter ")"
            | "exists" "(" path ")"
+           | "any" "(" path "," filter ")"                    (one element of an array)
            | expr "in" "[" [ value { "," value } ] "]"
            | expr op expr                                     (one op: a < b < c is an error)
 op         = "=" | "!=" | "<" | "<=" | ">" | ">="
@@ -180,7 +182,7 @@ A path names a value inside a document, the same way everywhere in hxql:
 
 ```
 path     = step0 { "." segment | "[" index "]" | "[*]" }
-step0    = segment | "[" index "]" | "[*]"
+step0    = segment | "[" index "]" | "[*]" | "@"           ("@" only of an element)
 segment  = name-byte { name-byte } | quoted
 quoted   = '"' { any byte but '"' and '\', or '\"', or '\\' } '"'
 index    = "0" | digit1-9 { digit }                        (at most 2^32 - 1)
@@ -188,7 +190,10 @@ index    = "0" | digit1-9 { digit }                        (at most 2^32 - 1)
 
 `a.b.c`, `items[2]`, `items[0].name`, `"odd.name".x`, `"order"`,
 `tags[*]`, `items[*].price`, `m[*][*]`. No blanks inside a path. `[*]` is
-each element of an array (Filters, below); only a filter takes a path
+each element of an array (Filters, below), and `@` the element an `any`
+is at: `@`, `@.a` (the same as `a` there), `@[0]`; anywhere but in an
+`any` or a pull's condition it is an error, and a field so named is
+`"@"`. Only a filter takes a path
 with it: in `order by`, `group by`, `select` and `having` it is an error
 ("[*] only in a filter", "[*] not in having"), and so it is from the C
 builders (`HXQ_E_INVALID`). A quoted `"[*]"` is a field so named. A quoted segment takes any bytes (it is how a reserved word,
@@ -255,6 +260,18 @@ it reaches any; and `p != v` is still exactly `not (p = v)`: no value it
 reaches equals `v`. Each condition stands alone: `items[*].a = 1 and
 items[*].b = 2` holds when one element has `a` 1 and another (or the
 same) `b` 2.
+
+**`any(p, f)`** asks for one element that meets several conditions: it is
+true when the value at `p` is an array and some element of it satisfies
+the filter `f`, all of it: `any(items, a = 1 and b = 2)`. When `p` is
+missing, empty or not an array it is false; when `p` has `[*]`, any of
+the arrays it reaches will do. **The paths in `f` start at the element**:
+`a` is the element's field, never the document's (which `f` cannot name),
+and `@` the element itself (`any(tags, @ >= "a" and @ < "b")`). `f` may be
+any filter, with expressions (`any(items, price * qty > 100)`, the two of
+one element), `[*]` and an `any` inside, whose paths start at its own
+element. `not any(p, not f)` is true when every element satisfies `f` (or
+there is none). `any` is not a value, and is refused in `having`.
 
 * `path op value` is true when the value at `path` is present, has the
   same class as `value`, and compares as `op` says. Otherwise it is false.
@@ -483,7 +500,7 @@ a time.
 ### Nesting
 
 A filter is a tree. A comparison, `in` or `exists` is one level above its
-expressions; each `not` adds one, and so does each `and` inside an `or`
+expressions; each `not` and `any` adds one, and so does each `and` inside an `or`
 or `or` inside an `and`. In an expression a path or value is none, and
 each operator, negation or function one above its operands (so `a = 0 +
 1 + ... + 1` with 64 `+` is 65 levels). Brackets add nothing, and neither
@@ -492,7 +509,7 @@ its parts however long it is. A tree deeper than 64 levels
 is refused (`HXQ_E_SYNTAX`, "nested too deep", from the QL;
 `HXQ_E_TOO_LARGE` from the builders). So that a pathological text cannot
 exhaust the stack, the parser also refuses more than 64 brackets, `not`s,
-negations and functions open at once.
+`any`s, negations and functions open at once.
 
 ## 4. Errors
 
@@ -548,6 +565,16 @@ indexed path; otherwise an `order by` whose first key is an indexed path;
 otherwise ranges on an indexed path.
 
 `!=`, `exists`, `not` and conditions under an `or` do not use an index.
+
+**`any(p, f)`** among those `and`s brings the conditions joined by `and` at
+the top of `f`: one on a path `r` is a condition on `p[*].r` (on `p[*]`
+for `@`), and uses a multikey index of that path as the same condition
+written with `[*]` does: `any(items, sku = "x" and qty > 2)` reads an index
+of `items[*].sku`. All of them are of one element, so **its ranges on one
+path are combined**: `any(t, @ >= 10 and @ < 20)` reads only the keys from
+10 to 20, where `t[*] >= 10 and t[*] < 20` reads every one from 10 on.
+Ranges of two `any`s, or of one and a condition outside, are not combined:
+the first alone (with those of its `any`) narrows what is read.
 
 **Expressions**: a comparison of a path with an expression of values and
 parameters alone is computed when the query opens and is then `path op
@@ -649,6 +676,7 @@ identical results (the tests check this on random queries):
 | `-x`, `abs(x)`, `coalesce(x, y)`    | `hxq_x_neg(q, x)`, `hxq_x_fn(q, HXQ_FN_ABS, &x, 1)`, `hxq_x_fn(q, HXQ_FN_COALESCE, xy, 2)` |
 | `a % 7 in [0, 6]`                   | `hxq_q_inx(q, hxq_x_arith(q, HXQ_MOD, ...), (hxq_value[]){...}, 2)` |
 | `exists(x)`                         | `hxq_q_exists(q, "x")`                                     |
+| `any(p, a = 1 and @.b > 2)`         | `hxq_q_elem(q, "p", hxq_q_and(q, hxq_q_cmp(q, "a", ...), hxq_q_cmp(q, "@.b", ...)))` |
 | `f and g`, `f or g`, `not f`        | `hxq_q_and(q, f, g)`, `hxq_q_or(q, f, g)`, `hxq_q_not(q, f)` |
 | *(the whole filter)*                | `hxq_query_where(q, node)`                                 |
 | `order by a desc, b`                | `hxq_query_order(q, "a", 1); hxq_query_order(q, "b", 0)`   |
@@ -729,6 +757,12 @@ add tags "top" order by votes desc limit 10
   the field `b`. So a field whose own name needs quotes, or is a value
   word, cannot be read there; in C `hxq_x_path` takes any path. An
   aggregate or a condition is no value.
+* `pull` also takes a condition on the element, in brackets (an `any` or
+  `exists` needs none): `pull items (qty = 0 or gone = true)`, `pull t (@ >
+  3)`. Its paths start at the element, a value's at the document: `pull t
+  (n)` pulls the elements equal to the document's `n`, `pull t (n = 2)` those
+  whose own `n` is 2. Right after that bracket an operand is read as a
+  value: a name that needs quotes goes after `@.` there (`(@."a b" = 1)`).
 * `group by`, `select` and `having` are errors (`an update gives no rows`).
 * Parameters are numbered through the whole text, the actions' first.
 
@@ -751,7 +785,8 @@ other actions do. So `a` set to `b` and `b` set to `a` swaps them.
   value.
 * **pull**: every element equal to the value is removed from the array at
   the path, which stays, empty if need be. Nothing happens if the path is
-  missing.
+  missing. Given a condition instead of a value, it removes every element
+  that satisfies it, as `any` would test it (section 3, Filters).
 
 With a missing value, push, add and pull do nothing. Equality is `=`'s (`1`
 equals `1.0`), and two arrays or two maps are equal when they compare so

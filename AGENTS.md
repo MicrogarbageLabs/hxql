@@ -166,6 +166,15 @@ its milestones in order, one commit each.
   runs random queries on them (`qm_arrays`), and `tests/docckpt.c`,
   `tests/docshared.c`, `tests/docs.c` (its allocation sweep) and
   `tests/crash.c` carry them entry for entry a build's.
+- One element (milestone 63: `any(p, f)`, `hxq_q_elem`, `@`):
+  `tests/query_model.h`'s `qm_elems` (off, every older round draws as it
+  did) has filters on an element of `t`; `tests/query.c` runs them in the QL
+  and on multikey indexes, `tests/docsnap.c` on snapshots, `tests/ql.c`
+  the grammar, nested ones and the errors. The planner takes the
+  conditions of an `any` with the node it is in (`conds_of`,
+  `cond_path`): ranges on a `[*]` path narrow together only within one
+  `any` (`tests/dindex.c` pins the plans). A `pull`'s condition is one
+  too: `um_conds` in `tests/update_model.h`.
 - `tests/unique.c` covers unique indexes (9.0): random writes against a
   model of which ones a unique index refuses (`HXQ_E_EXISTS`, the store
   and log unchanged), the documents a reference database's that took

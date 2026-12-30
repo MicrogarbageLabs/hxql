@@ -105,6 +105,8 @@ typedef struct hxq_path
 {
     uint32_t nseg;
     uint32_t nstar; /* its [*] steps */
+    int elem;       /* written with @ first: of an array's element (nseg 0:
+                       the element itself) */
     hxq_pseg *seg;  /* nseg of them, in the same block */
     size_t bytes;   /* the block's size, for free */
 } hxq_path;
@@ -113,6 +115,9 @@ typedef struct hxq_path
  * *err_at (if not NULL) at the offending byte, HXQ_E_NOMEM. */
 hxq_status hxq__path_parse(hxq_mem *mem, const char *text, size_t len,
                            hxq_path **out, size_t *err_at);
+/* The same, and @ (the element), @.a, @[0]: a filter's paths. */
+hxq_status hxq__path_parse_elem(hxq_mem *mem, const char *text, size_t len,
+                                hxq_path **out, size_t *err_at);
 void hxq__path_free(hxq_mem *mem, hxq_path *path);
 
 /* Where the first [*] of a path's text is (the '['), or (size_t)-1. */
@@ -459,6 +464,8 @@ const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges);
 
 /* Do two parsed paths name the same value? */
 int hxq__path_eq(const hxq_path *a, const hxq_path *b);
+/* The same for n steps. */
+int hxq__segs_eq(const hxq_pseg *a, const hxq_pseg *b, uint32_t n);
 
 /* The collection called name: HXQ_E_INVALID (bad name), HXQ_NOT_FOUND. */
 hxq_status hxq__docs_coll(hxq_docs *d, const char *name,
@@ -502,6 +509,8 @@ hxq_qn hxq__q_leaf(hxq_query *q, int kind, hxq_op op, const char *path,
 /* hxq_x_path with the path as text[0..plen) (*path_err as above). */
 hxq_qn hxq__x_path(hxq_query *q, const char *path, size_t plen, size_t *path_err);
 
+/* hxq_q_elem with the path as path[0..plen). */
+hxq_qn hxq__q_elem(hxq_query *q, const char *path, size_t plen, hxq_qn f, size_t *path_err);
 /* hxq_query_order with the path as text[0..plen). */
 /* Aggregates, for the QL: paths and names with lengths (*path_err
  * (size_t)-1: the name was refused, not the path); is a name taken; the
@@ -539,11 +548,16 @@ typedef struct hxq__act
     const hxq_path *path;
     const uint8_t *v;
     size_t vn;
+    int32_t cond; /* >= 0: a pull of the elements that satisfy it (v NULL) */
 } hxq__act;
 hxq_status hxq__query_act_n(hxq_query *q, int kind, const char *path, size_t plen, hxq_qn e,
                             size_t *path_err);
 hxq_status hxq__query_update_ok(const hxq_docs *docs, const hxq_query *q, int one);
 hxq_status hxq__query_act_values(hxq_query *q, const uint8_t *doc, size_t n, hxq_buf *vals);
+/* A pull's condition on the element p[0..n). */
+hxq_status hxq__query_elem(hxq_query *q, int32_t cond, const uint8_t *p, size_t n, int *out);
+/* The operands computed before a query runs (its open does it). */
+hxq_status hxq__query_fold(hxq_query *q);
 uint32_t hxq__query_acts(const hxq_query *q);
 void hxq__query_act(const hxq_query *q, uint32_t i, int removing, const hxq_buf *vals,
                     hxq__act *a);

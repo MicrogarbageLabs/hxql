@@ -675,11 +675,12 @@ static void several_snapshots_against_models_body(void)
     int round, i, taken = 0, queries = 0, aggs = 0;
     rng = 0x2545F491u;
     start(&db, &d, NULL);
-    for (round = 0; round < 40; round++) {
+    for (round = 0; round < 48; round++) {
         /* from round 20, documents written may have arrays, and filters
          * [*] (milestone 55); from round 30, filters and orders have
-         * expressions (milestone 57) */
+         * expressions (milestone 57); from round 40, any(t, ...) (63) */
         qm_arrays = round >= 20;
+        qm_elems = round >= 40;
         qm_exprs = ag_exprs = round >= 30; /* (and in rows: milestone 58) */
         churn(db, d, &now_w, 15 + (int)(rnd() % 20));
         i = (int)(rnd() % NDS);
@@ -705,6 +706,7 @@ static void several_snapshots_against_models_body(void)
             }
     }
     qm_arrays = 0;
+    qm_elems = 0;
     qm_exprs = ag_exprs = 0;
     ord_x[0] = ord_x[1] = -1;
     for (i = 0; i < NDS; i++)

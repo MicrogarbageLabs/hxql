@@ -424,6 +424,11 @@ hxq_qn hxq_q_cmp(hxq_query *q, const char *path, hxq_op op, hxq_value v);
 /* The field equals one of v[0..n) (n 0: never). */
 hxq_qn hxq_q_in(hxq_query *q, const char *path, const hxq_value *v, uint32_t n);
 hxq_qn hxq_q_exists(hxq_query *q, const char *path);
+/* Some element of the array at path satisfies f (any(path, f) in the QL):
+ * one element, all of f. f's paths start at the element, and "@" is the
+ * element itself ("@.a" is "a", "@[0]" its first): "@" is
+ * HXQ_E_INVALID in a filter outside one. False when path has no array. */
+hxq_qn hxq_q_elem(hxq_query *q, const char *path, hxq_qn f);
 hxq_qn hxq_q_and(hxq_query *q, hxq_qn a, hxq_qn b);
 hxq_qn hxq_q_or(hxq_query *q, hxq_qn a, hxq_qn b);
 hxq_qn hxq_q_not(hxq_query *q, hxq_qn a);
@@ -579,7 +584,9 @@ hxq_status hxq_query_having(hxq_query *q, hxq_qn node);
  *                    path is missing); nothing if e is missing
  *   hxq_query_add    the same, unless an element equals it already
  *   hxq_query_pull   every element equal to e's value removed; nothing if
- *                    path or e is missing
+ *                    path or e is missing. Or e a condition (hxq_q_cmp...):
+ *                    every element that satisfies it, its paths starting
+ *                    at the element as in hxq_q_elem
  * An array's indexes are those of the document as it was, whatever other
  * elements are removed. A path with [*], or two actions on one path or on
  * a path inside another's, is HXQ_E_INVALID; a failure other than

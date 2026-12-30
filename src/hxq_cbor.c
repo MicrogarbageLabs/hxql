@@ -685,8 +685,9 @@ static int name_byte(uint8_t c)
            (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '-' || c >= 0x80;
 }
 
-hxq_status hxq__path_parse(hxq_mem *mem, const char *text, size_t len,
-                           hxq_path **out, size_t *err_at)
+/* With elem, a path may start with @, the element (hxq__path_parse_elem). */
+static hxq_status path_parse(hxq_mem *mem, const char *text, size_t len, int elem,
+                             hxq_path **out, size_t *err_at)
 {
     const uint8_t *t = (const uint8_t *)text;
     size_t i = 0, bytes, nseg = 0;
@@ -709,13 +710,15 @@ hxq_status hxq__path_parse(hxq_mem *mem, const char *text, size_t len,
         return HXQ_E_NOMEM;
     p->bytes = bytes;
     p->nstar = 0;
+    p->elem = elem && t[0] == '@';
+    i = p->elem ? 1 : 0;
     p->seg = (hxq_pseg *)(p + 1);
     names = (uint8_t *)(p->seg + len);
     memset(p->seg, 0, len * sizeof(hxq_pseg));
 
     while (i < len) {
         hxq_pseg *seg = &p->seg[nseg];
-        if (nseg > 0 && t[i] != '[') { /* a name after the first: '.' first */
+        if ((nseg > 0 || p->elem) && t[i] != '[') { /* a name after the first: '.' first */
             if (t[i] != '.' || ++i >= len) {
                 fail = i < len ? i : len;
                 goto bad;
@@ -804,6 +807,18 @@ bad:
     if (err_at)
         *err_at = fail;
     return HXQ_E_INVALID;
+}
+
+hxq_status hxq__path_parse(hxq_mem *mem, const char *text, size_t len, hxq_path **out,
+                           size_t *err_at)
+{
+    return path_parse(mem, text, len, 0, out, err_at);
+}
+
+hxq_status hxq__path_parse_elem(hxq_mem *mem, const char *text, size_t len, hxq_path **out,
+                                size_t *err_at)
+{
+    return path_parse(mem, text, len, 1, out, err_at);
 }
 
 void hxq__path_free(hxq_mem *mem, hxq_path *path)

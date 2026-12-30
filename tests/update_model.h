@@ -500,12 +500,24 @@ static uv *ux_eval(const ux *e, const uv *doc)
 
 /* ---- actions ----------------------------------------------------------------------------- */
 
+/* A pull's condition on an element: one or two comparisons (nc) of it, or
+ * of its v, with a value, and-ed or or-ed, or not. */
+typedef struct ucond
+{
+    int nc, any, neg;
+    int v[2], op[2];
+    uv *lit[2];
+} ucond;
+
 typedef struct uact
 {
     int kind; /* HXQ__ACT_* */
     int path;
     ux *e;
+    ucond c; /* c.nc: a pull by condition */
 } uact;
+
+static int um_conds; /* draw them (off: older rounds draw as they did) */
 
 typedef struct update
 {
@@ -524,6 +536,10 @@ static void update_free(update *u)
     int i;
     for (i = 0; i < u->n; i++)
         ux_free(u->a[i].e);
+    for (i = 0; i < u->n; i++) {
+        uv_free(u->a[i].c.lit[0]);
+        uv_free(u->a[i].c.lit[1]);
+    }
     uv_free(u->wv);
 }
 
@@ -536,6 +552,24 @@ static hxq_status um_act(hxq_query *q, int kind, const char *path, hxq_qn e)
     case HXQ__ACT_ADD: return hxq_query_add(q, path, e);
     default: return hxq_query_pull(q, path, e);
     }
+}
+
+static hxq_qn um_cond(hxq_query *q, ucond *c)
+{
+    hxq_qn k[2] = { -1, -1 };
+    int i;
+    c->nc = 1 + (int)(um_rnd() % 2);
+    c->any = (int)(um_rnd() % 2);
+    c->neg = um_rnd() % 4 == 0;
+    for (i = 0; i < c->nc; i++) {
+        c->v[i] = um_rnd() % 3 == 0;
+        c->op[i] = (int)(um_rnd() % 6);
+        c->lit[i] = um_scalar();
+        k[i] = hxq_q_cmp(q, c->v[i] ? "v" : "@", (hxq_op)c->op[i], um_value(c->lit[i]));
+    }
+    if (c->nc == 2)
+        k[0] = c->any ? hxq_q_or(q, k[0], k[1]) : hxq_q_and(q, k[0], k[1]);
+    return c->neg ? hxq_q_not(q, k[0]) : k[0];
 }
 
 /* Random actions (at least one), none inside another. */
@@ -591,7 +625,15 @@ static void um_actions(hxq_query *q, update *u)
         if (clash)
             continue;
         a->e = NULL;
-        if (a->kind != HXQ__ACT_UNSET)
+        if (um_conds && a->kind == HXQ__ACT_PULL && um_rnd() % 4) {
+            if (um_rnd() % 3 == 0) /* g, an array of maps with v */
+                a->path = 12;
+            for (i = 0; i < u->n; i++)
+                clash |= um_inside(um_paths[a->path], um_paths[u->a[i].path]);
+            if (clash)
+                continue;
+            e = um_cond(q, &a->c);
+        } else if (a->kind != HXQ__ACT_UNSET)
             a->e = um_expr(q, 2, &e);
         if (um_act(q, a->kind, um_paths[a->path], e) != HXQ_OK)
             abort();
@@ -715,12 +757,27 @@ static void ut_expr(utext *t, const ux *e)
     ut(t, ")");
 }
 
+static const char *const ut_ops[6] = { " = ", " != ", "<", "<=", ">", " >= " };
+
+static void ut_cond(utext *t, const ucond *c)
+{
+    int i;
+    ut(t, c->neg ? "((exists(@) and not (" : "(");
+    for (i = 0; i < c->nc; i++) {
+        if (i)
+            ut(t, c->any ? " or " : " and ");
+        ut(t, c->v[i] ? (c->neg ? "@.v" : "v") : "@");
+        ut(t, ut_ops[c->op[i]]);
+        ut_value(t, c->lit[i]);
+    }
+    ut(t, c->neg ? ")))" : ")");
+}
+
 /* u as a text, written one way or another by `how`. */
 static void um_text(const update *u, unsigned how, utext *t)
 {
     static const char *const word[2][5] = { { "set", "unset", "push", "add", "pull" },
                                             { "SET", "Unset", "pusH", "ADD", "Pull" } };
-    static const char *const ops[6] = { " = ", " != ", "<", "<=", ">", " >= " };
     char b[64];
     int i;
     t->n = 0;
@@ -741,12 +798,16 @@ static void um_text(const update *u, unsigned how, utext *t)
             ut(t, "\n");
         if (a->e)
             ut_expr(t, a->e);
+        if (a->c.nc) {
+            ut(t, " ");
+            ut_cond(t, &a->c);
+        }
     }
     if (u->where)
         ut(t, how & 4 ? " WHERE " : " where ");
     if (u->where == 1 || u->where == 3) {
         ut(t, u->where == 1 ? um_by[u->wpath] : "t[*]");
-        ut(t, ops[u->where == 1 ? u->wop : 0]);
+        ut(t, ut_ops[u->where == 1 ? u->wop : 0]);
         ut_value(t, u->wv);
     } else if (u->where == 2) {
         ut(t, "exists(");
@@ -772,11 +833,39 @@ static void um_text(const update *u, unsigned how, utext *t)
     }
 }
 
+/* v op lit, as a filter has it (v NULL: missing). */
+static int um_cmp(const uv *v, int op, const uv *lit)
+{
+    int c;
+    if (!v || uv_class(v) != uv_class(lit))
+        return op == HXQ_NE;
+    c = uv_cmp(v, lit);
+    switch (op) {
+    case HXQ_EQ: return c == 0;
+    case HXQ_NE: return c != 0;
+    case HXQ_LT: return c < 0;
+    case HXQ_LE: return c <= 0;
+    case HXQ_GT: return c > 0;
+    default:     return c >= 0;
+    }
+}
+
+/* Does the element satisfy a pull's condition? */
+static int um_cond_holds(const ucond *c, const uv *el)
+{
+    int i, r = 0;
+    for (i = 0; i < c->nc; i++) {
+        int one = um_cmp(c->v[i] ? um_get(el, "v") : el, c->op[i], c->lit[i]);
+        r = i == 0 ? one : c->any ? r || one : r && one;
+    }
+    return c->neg ? !r : r;
+}
+
 /* Does doc satisfy the update's filter? */
 static int um_holds(const update *u, const uv *doc)
 {
     const uv *v;
-    int c, i;
+    int i;
     if (u->where == 0)
         return 1;
     if (u->where == 3) {
@@ -789,17 +878,7 @@ static int um_holds(const update *u, const uv *doc)
     v = um_get(doc, um_by[u->wpath]);
     if (u->where == 2)
         return v != NULL;
-    if (!v || uv_class(v) != uv_class(u->wv))
-        return u->wop == HXQ_NE;
-    c = uv_cmp(v, u->wv);
-    switch (u->wop) {
-    case HXQ_EQ: return c == 0;
-    case HXQ_NE: return c != 0;
-    case HXQ_LT: return c < 0;
-    case HXQ_LE: return c <= 0;
-    case HXQ_GT: return c > 0;
-    default:     return c >= 0;
-    }
+    return um_cmp(v, u->wop, u->wv);
 }
 
 /* v (the callee's) put at path in *doc, maps made on the way. */
@@ -869,6 +948,14 @@ static hxq_status um_apply(const update *u, const uv *doc, size_t max_value, uv 
         if (a->kind == HXQ__ACT_UNSET || (a->kind == HXQ__ACT_SET && !val[i])) {
             if (arr)
                 arr->t = 0;
+            continue;
+        }
+        if (a->c.nc) { /* a pull by condition */
+            if (s == HXQ_OK && arr && arr->t != 'a')
+                s = HXQ_E_TYPE;
+            for (k = 0; s == HXQ_OK && arr && k < arr->nk; k++)
+                if (um_cond_holds(&a->c, arr->k[k]))
+                    arr->k[k]->t = 0;
             continue;
         }
         if (!val[i])

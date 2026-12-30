@@ -53,6 +53,8 @@
     "                        query's rows: group by ... select count(*), avg(x) ...;\n" \
     "                        select a, b.c: only those fields of each;\n"             \
     "                        tags[*] = \"x\": any element of an array;\n"            \
+    "                        any(items, sku = \"x\" and qty > 2): one element, all of\n" \
+    "                        it; any(tags, @ > 3): @ is the element;\n"               \
     "                        price * qty > 100, end > start, order by a - b:\n"      \
     "                        + - * / %, abs floor ceil round trunc length lower\n"   \
     "                        upper coalesce)\n"                                       \
@@ -63,7 +65,7 @@
     "  update COLL TEXT      change every document matched, all or none:\n"          \
     "                        set n = n + 1, unset x, push tags \"a\" where n > 3\n" \
     "                        order by n limit 10 (also add, a push unless there, and\n" \
-    "                        pull); with --id ID, the actions alone, on that document\n" \
+    "                        pull, by value or pull t (@ > 3)); with --id ID, the actions alone, on that document\n" \
     "  index-create COLL PATHS | index-drop COLL PATHS\n"                             \
     "                        PATHS: a path, or several (\"a, b\": --compound)\n"     \
     "                        (a path tags[*]: an entry per element, --compound)\n"  \

@@ -37,20 +37,23 @@
 #include <string.h>
 
 enum { N_CMP = HXQ__Q_CMP, N_IN = HXQ__Q_IN, N_EXISTS = HXQ__Q_EXISTS,
-       N_AND, N_OR, N_NOT, N_CMPX, N_INX,
+       N_AND, N_OR, N_NOT, N_CMPX, N_INX, N_ELEM,
        N_XPATH, N_XVAL, N_XARITH, N_XNEG, N_XFN, N_XAGG }; /* (expressions last) */
 
 #define XF_PATHS 1 /* an expression that reads a path */
 #define XF_STAR 2  /* a path with [*], alone */
 #define XF_AGG 4   /* an expression with an aggregate (an item over the rows) */
+#define XF_ELEM 8  /* a path with @ in it, outside an any: only an element has it
+                      (conditions have this flag too) */
 #define NO_NODE 0xFFFFFFFFu /* XAGG: count(*) */
 
 typedef struct qnode
 {
     uint8_t kind, op, flags;
     uint16_t depth;
-    uint32_t path; /* comparisons, XPATH: which path */
+    uint32_t path; /* comparisons, XPATH: which path; ELEM: the array's */
     uint32_t a, n; /* and/or: kid[a..a+n); not: node a; cmp/in/inx: val[a..a+n);
+                      ELEM: node a, its paths from the element;
                       XVAL: val a; XARITH, XNEG, CMPX: node a; XFN: kid[a..a+n);
                       XAGG: its argument, node a (NO_NODE: count(*)), its kind op,
                       its aggregate path (NO_PATH until an item takes it) */
@@ -120,7 +123,8 @@ typedef struct qact
 {
     uint8_t kind;  /* HXQ__ACT_* */
     uint32_t path;
-    int32_t expr;  /* -1: unset */
+    int32_t expr;  /* -1: unset, or cond */
+    int32_t cond;  /* >= 0: a pull of the elements that satisfy that node */
     uint32_t last; /* act[last] is the i-th action in removing order (paths
                       descending: a later element before an earlier one) */
     size_t off, len;
@@ -470,7 +474,8 @@ static hxq_status add_path(hxq_query *q, const char *text, size_t len,
         return HXQ_E_INVALID;
     if (GROW(q, path, cpath, (uint64_t)q->npath + 1) != 0)
         return HXQ_E_NOMEM;
-    s = hxq__path_parse(q->mem, text, len, &p, err_at);
+    s = filter ? hxq__path_parse_elem(q->mem, text, len, &p, err_at)
+               : hxq__path_parse(q->mem, text, len, &p, err_at);
     if (s != HXQ_OK)
         return s;
     if (p->nstar && !filter) { /* several values: only a filter takes them */
@@ -561,6 +566,20 @@ static int is_expr(uint8_t kind)
     return kind >= N_XPATH;
 }
 
+/* The flag of a path's node: is it written with @? */
+static uint8_t elem_flag(const hxq_query *q, uint32_t path)
+{
+    return q->path[path]->elem ? XF_ELEM : 0;
+}
+
+/* k (if made) has the XF_ELEM of these flags too. */
+static hxq_qn elem_from(hxq_query *q, hxq_qn k, unsigned flags)
+{
+    if (k >= 0)
+        q->node[k].flags |= (uint8_t)(flags & XF_ELEM);
+    return k;
+}
+
 /* A node of the filter (a truth)? */
 static int node_ok(const hxq_query *q, hxq_qn k)
 {
@@ -591,7 +610,8 @@ hxq_qn hxq__q_leaf(hxq_query *q, int kind, hxq_op op, const char *path,
         if (s != HXQ_OK)
             return fail(q, s);
     }
-    return add_node(q, (uint8_t)kind, (uint8_t)op, pi, first, n, 1);
+    return elem_from(q, add_node(q, (uint8_t)kind, (uint8_t)op, pi, first, n, 1),
+                     elem_flag(q, pi));
 }
 
 /* A comparison-like leaf: path (a C string), then n operands. */
@@ -640,7 +660,8 @@ hxq_qn hxq__x_path(hxq_query *q, const char *path, size_t plen, size_t *path_err
         return fail(q, s);
     k = add_node(q, N_XPATH, 0, pi, 0, 0, 0);
     if (k >= 0)
-        q->node[k].flags = (uint8_t)(XF_PATHS | (q->path[pi]->nstar ? XF_STAR : 0));
+        q->node[k].flags = (uint8_t)(XF_PATHS | (q->path[pi]->nstar ? XF_STAR : 0) |
+                                     elem_flag(q, pi));
     return k;
 }
 
@@ -687,7 +708,7 @@ hxq_qn hxq_x_arith(hxq_query *q, hxq_arith op, hxq_qn a, hxq_qn b)
     k = add_node(q, N_XARITH, (uint8_t)op, 0, (uint32_t)a, 0, depth);
     if (k >= 0) {
         q->node[k].x = (uint32_t)b;
-        q->node[k].flags = (uint8_t)((q->node[a].flags | q->node[b].flags) & (XF_PATHS | XF_AGG));
+        q->node[k].flags = (uint8_t)((q->node[a].flags | q->node[b].flags) & (XF_PATHS | XF_AGG | XF_ELEM));
     }
     return k;
 }
@@ -703,7 +724,7 @@ hxq_qn hxq_x_neg(hxq_query *q, hxq_qn a)
         return fail(q, HXQ_E_INVALID);
     k = add_node(q, N_XNEG, 0, 0, (uint32_t)a, 0, q->node[a].depth + 1u);
     if (k >= 0)
-        q->node[k].flags = (uint8_t)(q->node[a].flags & (XF_PATHS | XF_AGG));
+        q->node[k].flags = (uint8_t)(q->node[a].flags & (XF_PATHS | XF_AGG | XF_ELEM));
     return k;
 }
 
@@ -724,7 +745,7 @@ hxq_qn hxq_x_fn(hxq_query *q, hxq_fn f, const hxq_qn *args, uint32_t n)
             return fail(q, HXQ_E_INVALID);
         if (q->node[args[i]].depth > depth)
             depth = q->node[args[i]].depth;
-        flags |= q->node[args[i]].flags & (XF_PATHS | XF_AGG);
+        flags |= q->node[args[i]].flags & (XF_PATHS | XF_AGG | XF_ELEM);
     }
     if (depth + 1u > HXQ_QUERY_MAX_DEPTH)
         return fail(q, HXQ_E_TOO_LARGE);
@@ -749,7 +770,7 @@ hxq_qn hxq_x_agg(hxq_query *q, hxq_agg kind, hxq_qn e)
         return HXQ_QN_ERROR;
     if ((unsigned)kind > (unsigned)HXQ_AGG_COUNT_DISTINCT ||
         (e < 0 ? e != -1 || kind != HXQ_AGG_COUNT
-               : !operand_ok(q, e) || (q->node[e].flags & XF_AGG)))
+               : !operand_ok(q, e) || (q->node[e].flags & (XF_AGG | XF_ELEM))))
         return fail(q, HXQ_E_INVALID); /* (no aggregate inside an aggregate) */
     k = add_node(q, N_XAGG, (uint8_t)kind, NO_PATH, e < 0 ? NO_NODE : (uint32_t)e, 0,
                  e < 0 ? 1u : q->node[e].depth + 1u);
@@ -773,6 +794,7 @@ hxq_qn hxq_q_cmpx(hxq_query *q, hxq_qn a, hxq_op op, hxq_qn b)
 {
     const qnode *na, *nb;
     uint32_t depth;
+    unsigned flags;
     hxq_qn k;
     if (!q)
         return HXQ_QN_ERROR;
@@ -793,8 +815,9 @@ hxq_qn hxq_q_cmpx(hxq_query *q, hxq_qn a, hxq_op op, hxq_qn b)
         na = &q->node[a];
         nb = &q->node[b];
     }
+    flags = na->flags | nb->flags;
     if (na->kind == N_XPATH && nb->kind == N_XVAL)
-        return add_node(q, N_CMP, (uint8_t)op, na->path, nb->a, 1, 1);
+        return elem_from(q, add_node(q, N_CMP, (uint8_t)op, na->path, nb->a, 1, 1), flags);
     if (na->kind == N_XPATH && !(nb->flags & XF_PATHS)) {
         /* a path and operands alone: computed at the open */
         uint32_t path = na->path;
@@ -808,13 +831,13 @@ hxq_qn hxq_q_cmpx(hxq_query *q, hxq_qn a, hxq_op op, hxq_qn b)
             v->expr = b;
             v->len = MISSING;
         }
-        return k;
+        return elem_from(q, k, flags);
     }
     depth = (na->depth > nb->depth ? na->depth : nb->depth) + 1u;
     k = add_node(q, N_CMPX, (uint8_t)op, 0, (uint32_t)a, 0, depth);
     if (k >= 0)
         q->node[k].x = (uint32_t)b;
-    return k;
+    return elem_from(q, k, flags);
 }
 
 hxq_qn hxq_q_inx(hxq_query *q, hxq_qn a, const hxq_value *v, uint32_t n)
@@ -840,7 +863,7 @@ hxq_qn hxq_q_inx(hxq_query *q, hxq_qn a, const hxq_value *v, uint32_t n)
                  q->node[a].depth + 1u);
     if (k >= 0 && !path)
         q->node[k].x = (uint32_t)a;
-    return k;
+    return elem_from(q, k, q->node[a].flags);
 }
 
 /* An and / or of k[0..n). The deepest kid of the same kind is extended
@@ -848,6 +871,7 @@ hxq_qn hxq_q_inx(hxq_query *q, hxq_qn a, const hxq_value *v, uint32_t n)
 static hxq_qn combine(hxq_query *q, uint8_t kind, const hxq_qn *k, uint32_t n)
 {
     uint32_t i, at, depth = 1, count = 0;
+    unsigned flags = 0;
     int64_t pi = -1; /* which of k is extended */
     if (!q)
         return HXQ_QN_ERROR;
@@ -858,6 +882,7 @@ static hxq_qn combine(hxq_query *q, uint8_t kind, const hxq_qn *k, uint32_t n)
     for (i = 0; i < n; i++) {
         if (!node_ok(q, k[i]))
             return fail(q, HXQ_E_INVALID);
+        flags |= q->node[k[i]].flags;
         if (q->node[k[i]].kind == kind &&
             (pi < 0 || q->node[k[i]].depth > q->node[k[pi]].depth))
             pi = i;
@@ -886,7 +911,7 @@ static hxq_qn combine(hxq_query *q, uint8_t kind, const hxq_qn *k, uint32_t n)
         hxq_qn made = add_node(q, kind, 0, 0, at, count, depth);
         if (made >= 0)
             q->node[made].prev = pi >= 0 ? k[pi] : -1;
-        return made;
+        return elem_from(q, made, flags);
     }
 }
 
@@ -924,7 +949,32 @@ hxq_qn hxq_q_not(hxq_query *q, hxq_qn a)
         return HXQ_QN_ERROR;
     if (!node_ok(q, a))
         return fail(q, HXQ_E_INVALID);
-    return add_node(q, N_NOT, 0, 0, (uint32_t)a, 1, q->node[a].depth + 1u);
+    return elem_from(q, add_node(q, N_NOT, 0, 0, (uint32_t)a, 1, q->node[a].depth + 1u),
+                     q->node[a].flags);
+}
+
+hxq_qn hxq__q_elem(hxq_query *q, const char *path, size_t plen, hxq_qn f, size_t *path_err)
+{
+    uint32_t pi;
+    hxq_status s;
+    if (q->err != HXQ_OK)
+        return HXQ_QN_ERROR;
+    if (!node_ok(q, f))
+        return fail(q, HXQ_E_INVALID);
+    s = add_path(q, path, plen, &pi, path_err, 1);
+    if (s != HXQ_OK)
+        return fail(q, s);
+    return elem_from(q, add_node(q, N_ELEM, 0, pi, (uint32_t)f, 1, q->node[f].depth + 1u),
+                     elem_flag(q, pi)); /* (f's own @ are of this element) */
+}
+
+hxq_qn hxq_q_elem(hxq_query *q, const char *path, hxq_qn f)
+{
+    if (!q)
+        return HXQ_QN_ERROR;
+    if (!path)
+        return fail(q, HXQ_E_INVALID);
+    return hxq__q_elem(q, path, strlen(path), f, NULL);
 }
 
 hxq_status hxq_query_where(hxq_query *q, hxq_qn node)
@@ -935,8 +985,8 @@ hxq_status hxq_query_where(hxq_query *q, hxq_qn node)
         return HXQ_E_BUSY;
     if (q->err != HXQ_OK)
         return q->err;
-    if (!node_ok(q, node))
-        return HXQ_E_INVALID;
+    if (!node_ok(q, node) || (q->node[node].flags & XF_ELEM))
+        return HXQ_E_INVALID; /* (a path with @, outside an element) */
     q->root = node;
     return HXQ_OK;
 }
@@ -949,8 +999,8 @@ hxq_status hxq_query_having(hxq_query *q, hxq_qn node)
         return HXQ_E_BUSY;
     if (q->err != HXQ_OK)
         return q->err;
-    if (!node_ok(q, node))
-        return HXQ_E_INVALID;
+    if (!node_ok(q, node) || (q->node[node].flags & XF_ELEM))
+        return HXQ_E_INVALID; /* (a path with @, outside an element) */
     q->hroot = node;
     return HXQ_OK;
 }
@@ -992,7 +1042,7 @@ hxq_status hxq_query_orderx(hxq_query *q, hxq_qn e, int desc)
         return HXQ_E_BUSY;
     if (q->err != HXQ_OK)
         return q->err;
-    if (!xnode_ok(q, e) || (q->node[e].flags & (XF_STAR | XF_AGG)))
+    if (!xnode_ok(q, e) || (q->node[e].flags & (XF_STAR | XF_AGG | XF_ELEM)))
         return HXQ_E_INVALID; /* (a path with [*] names several values) */
     if (GROW(q, ord, cord, (uint64_t)q->nord + 1) != 0)
         return HXQ_E_NOMEM;
@@ -1230,7 +1280,7 @@ hxq_status hxq__query_groupx_n(hxq_query *q, hxq_qn e, const char *name, size_t 
         return HXQ_E_BUSY;
     if (q->err != HXQ_OK)
         return q->err;
-    if (!xnode_ok(q, e) || (q->node[e].flags & (XF_STAR | XF_AGG)) || !name || !nlen)
+    if (!xnode_ok(q, e) || (q->node[e].flags & (XF_STAR | XF_AGG | XF_ELEM)) || !name || !nlen)
         return HXQ_E_INVALID;
     if (GROW(q, grp, cgrp, (uint64_t)q->ngrp + 1) != 0)
         return HXQ_E_NOMEM;
@@ -1307,7 +1357,7 @@ hxq_status hxq__query_selectx_n(hxq_query *q, hxq_qn e, const char *name, size_t
         return HXQ_E_BUSY;
     if (q->err != HXQ_OK)
         return q->err;
-    if (!xnode_ok(q, e) || (q->node[e].flags & XF_STAR) || !name || !nlen)
+    if (!xnode_ok(q, e) || (q->node[e].flags & (XF_STAR | XF_ELEM)) || !name || !nlen)
         return HXQ_E_INVALID;
     if (q->node[e].kind == N_XAGG) { /* an aggregate, named */
         if (GROW(q, agg, cagg, (uint64_t)q->nagg + 1) != 0)
@@ -1555,6 +1605,8 @@ static int having_ok(const hxq_query *q, uint32_t i)
         return x_rows_ok(q, nd->a, 0) && x_rows_ok(q, nd->x, 0);
     case N_INX:
         return x_rows_ok(q, nd->x, 0);
+    case N_ELEM:
+        return 0; /* (as [*]: not in having) */
     default: /* (a side computed at the open has no path) */
         return row_col(q, q->path[nd->path], 0) != NO_PATH;
     }
@@ -1619,6 +1671,7 @@ hxq_status hxq__query_act_n(hxq_query *q, int kind, const char *path, size_t ple
                             size_t *path_err)
 {
     uint32_t pi, i, at;
+    int cond;
     hxq_status s;
     if (!q)
         return HXQ_E_INVALID;
@@ -1626,7 +1679,9 @@ hxq_status hxq__query_act_n(hxq_query *q, int kind, const char *path, size_t ple
         return HXQ_E_BUSY;
     if (q->err != HXQ_OK)
         return q->err;
-    if (kind != HXQ__ACT_UNSET && (!operand_ok(q, e) || (q->node[e].flags & XF_AGG))) {
+    cond = kind == HXQ__ACT_PULL && node_ok(q, e); /* of the element: @ is its own */
+    if (kind != HXQ__ACT_UNSET && !cond &&
+        (!operand_ok(q, e) || (q->node[e].flags & (XF_AGG | XF_ELEM)))) {
         fail(q, HXQ_E_INVALID); /* (a path with [*] names several values) */
         return q->err;
     }
@@ -1654,7 +1709,8 @@ hxq_status hxq__query_act_n(hxq_query *q, int kind, const char *path, size_t ple
     q->act[at].last = q->nact;
     q->act[q->nact].kind = (uint8_t)kind;
     q->act[q->nact].path = pi;
-    q->act[q->nact].expr = kind == HXQ__ACT_UNSET ? -1 : e;
+    q->act[q->nact].expr = kind == HXQ__ACT_UNSET || cond ? -1 : e;
+    q->act[q->nact].cond = cond ? e : -1;
     q->nact++;
     return HXQ_OK;
 }
@@ -1719,6 +1775,7 @@ void hxq__query_act(const hxq_query *q, uint32_t i, int removing, const hxq_buf 
     const qact *x = &q->act[removing ? q->act[i].last : i];
     a->kind = x->kind;
     a->path = q->path[x->path];
+    a->cond = x->cond;
     a->v = x->len == MISSING ? NULL : vals->p + x->off;
     a->vn = x->len == MISSING ? 0 : x->len;
 }
@@ -2023,6 +2080,53 @@ static int any_holds(void *ctx, size_t at, size_t size)
     return leaf_holds(a->q, a->nd, a->doc + at, size);
 }
 
+static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc, size_t n,
+                       const uint8_t *row, int *out);
+
+/* Does the element p[0..n) satisfy node i, whose paths start at it? What
+ * it computes in the scratch goes again. */
+static hxq_status elem_holds(const hxq_query *q, uint32_t i, const uint8_t *p, size_t n,
+                             int *out)
+{
+    size_t mark = q->xs.n;
+    hxq_status s = eval(q, i, p, n, NULL, out);
+    ((hxq_buf *)&q->xs)->n = mark;
+    return s;
+}
+
+typedef struct elemat
+{
+    const hxq_query *q;
+    uint32_t i; /* the condition on an element */
+    const uint8_t *doc;
+    hxq_status s;
+} elemat;
+
+/* The value at `at`: an array with an element that satisfies the node? */
+static int some_elem(void *ctx, size_t at, size_t size)
+{
+    elemat *e = (elemat *)ctx;
+    const uint8_t *p = e->doc + at;
+    hxq_chead h;
+    uint64_t j;
+    size_t o, k;
+    int r;
+    if (hxq__cbor_head(p, size, &h) != HXQ_OK) {
+        e->s = HXQ_E_INVALID;
+        return 1;
+    }
+    if (h.major != 4)
+        return 0;
+    for (j = 0, o = h.len; j < h.arg; j++, o += k) {
+        e->s = hxq__cbor_size(p + o, size - o, HXQ_DOC_MAX_DEPTH, &k);
+        if (e->s == HXQ_OK)
+            e->s = elem_holds(e->q, e->i, p + o, k, &r);
+        if (e->s != HXQ_OK || r)
+            return 1;
+    }
+    return 0;
+}
+
 /* Does doc[0..n) satisfy node i? HXQ_E_INVALID if it is malformed. With
  * row (having), the values are that row's fields, which the paths name. A
  * path with [*] reaches several values: a leaf holds when one of them
@@ -2072,6 +2176,15 @@ static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
         *out = s == HXQ_OK && a.where != XV_MISSING &&
                in_holds(q, nd->a, nd->n, xv_ptr(q, &a), a.n);
         return s;
+    }
+    case N_ELEM: {
+        elemat e;
+        e.q = q;
+        e.i = nd->a;
+        e.doc = doc;
+        e.s = HXQ_OK;
+        s = hxq__cbor_each(doc, n, q->path[nd->path], some_elem, &e, out);
+        return s != HXQ_OK ? s : e.s;
     }
     default:
         break;
@@ -2127,6 +2240,14 @@ hxq_status hxq__query_act_values(hxq_query *q, const uint8_t *doc, size_t n, hxq
             return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
     }
     return HXQ_OK;
+}
+
+hxq_status hxq__query_elem(hxq_query *q, int32_t cond, const uint8_t *p, size_t n, int *out)
+{
+    hxq_status s;
+    q->xs.n = 0;
+    s = elem_holds(q, (uint32_t)cond, p, n, out);
+    return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
 }
 
 static hxq_status matches(const hxq_query *q, const uint8_t *doc, size_t n, int *m)
@@ -3453,26 +3574,46 @@ static int usable(const hxq_cursor *c, const hxq__collection *col, uint32_t i)
     return !c->ds || col->ix[i].ix != NULL;
 }
 
-/* The top-level conditions of q's filter (the kids of its and, or the
- * one condition), each passed to fn until it returns nonzero: that. */
-static int each_cond(const hxq_query *q, int (*fn)(const hxq_query *, const qnode *, void *),
-                     void *ctx)
+typedef int condfn(const hxq_query *q, const qnode *leaf, const qnode *el, void *ctx);
+
+/* The conditions and-ed at the top of node nd, each passed to fn until it
+ * returns nonzero: that. An any() is passed, then (el: it) the conditions
+ * and-ed at the top of its own: all of one element. */
+static int conds_of(const hxq_query *q, const qnode *nd, const qnode *el, condfn *fn, void *ctx)
 {
-    const qnode *nd;
-    int single, r;
-    if (q->root < 0)
-        return 0;
-    nd = &q->node[q->root];
-    single = nd->kind != N_AND;
+    int single = nd->kind != N_AND, r;
     for (;;) {
         uint32_t j, cnt = single ? 1 : nd->n;
-        for (j = 0; j < cnt; j++)
-            if ((r = fn(q, single ? nd : &q->node[q->kid[nd->a + j]], ctx)) != 0)
+        for (j = 0; j < cnt; j++) {
+            const qnode *leaf = single ? nd : &q->node[q->kid[nd->a + j]];
+            if ((r = fn(q, leaf, el, ctx)) != 0)
                 return r;
+            if (leaf->kind == N_ELEM && !el && /* (one inside has two [*]: no index) */
+                (r = conds_of(q, &q->node[leaf->a], leaf, fn, ctx)) != 0)
+                return r;
+        }
         if (single || nd->prev < 0)
             return 0;
         nd = &q->node[nd->prev];
     }
+}
+
+/* Those of q's filter. */
+static int each_cond(const hxq_query *q, condfn *fn, void *ctx)
+{
+    return q->root < 0 ? 0 : conds_of(q, &q->node[q->root], NULL, fn, ctx);
+}
+
+/* Is p the path of leaf: its own, or in any(a, ...) a[*] and then its own? */
+static int cond_path(const hxq_query *q, const qnode *leaf, const qnode *el, const hxq_path *p)
+{
+    const hxq_path *b = q->path[leaf->path], *a;
+    if (!el)
+        return hxq__path_eq(b, p);
+    a = q->path[el->path];
+    return p->nseg == a->nseg + 1 + b->nseg && p->seg[a->nseg].star &&
+           hxq__segs_eq(a->seg, p->seg, a->nseg) &&
+           hxq__segs_eq(b->seg, p->seg + a->nseg + 1, b->nseg);
 }
 
 /* A comparison of a path with an operand (not one computed missing). */
@@ -3502,14 +3643,14 @@ typedef struct condat
     uint32_t pos;      /* its place among the top-level conditions */
 } condat;
 
-static int find_cond(const hxq_query *q, const qnode *leaf, void *ctx)
+static int find_cond(const hxq_query *q, const qnode *leaf, const qnode *el, void *ctx)
 {
     condat *f = (condat *)ctx;
     int kind = f->kind == COND_EQIN ? is_eqin(q, leaf)
                : f->kind == COND_EQ ? cmp_leaf(q, leaf) && leaf->op == HXQ_EQ
                                     : is_range(q, leaf);
     f->n++;
-    if (!kind || !hxq__path_eq(q->path[leaf->path], f->path))
+    if (!kind || !cond_path(q, leaf, el, f->path))
         return 0;
     f->found = leaf;
     f->pos = f->n - 1;
@@ -3537,19 +3678,29 @@ typedef struct rangeat
     const hxq_path *path;
     uint8_t *lo, *hi; /* one path's keys, 16 bytes each */
     int empty, cls;
+    int taken;         /* a [*] path: a range was, in any() el (NULL: none) */
+    const qnode *el;
 } rangeat;
 
 /* A range on the path narrows [lo, hi]. On a path with [*] only the first
  * does: another may be met by another element (t[*] > 5 and t[*] < 3 by
- * [1, 10]), so no key need be in both. */
-static int narrow(const hxq_query *q, const qnode *leaf, void *ctx)
+ * [1, 10]), so no key need be in both. But with the first in an any(),
+ * all of that any's do: they are of one element, which has one value
+ * there (an index's path has one [*], the any's). */
+static int narrow(const hxq_query *q, const qnode *leaf, const qnode *el, void *ctx)
 {
     rangeat *ra = (rangeat *)ctx;
     const uint8_t *o;
     size_t on;
     uint8_t key[HXQ_IKEY];
-    if (!is_range(q, leaf) || !hxq__path_eq(q->path[leaf->path], ra->path))
+    if (!is_range(q, leaf) || !cond_path(q, leaf, el, ra->path))
         return 0;
+    if (ra->path->nstar) {
+        if (ra->taken && (!el || el != ra->el))
+            return 0;
+        ra->taken = 1;
+        ra->el = el;
+    }
     operand(q, leaf->a, &o, &on);
     hxq__ikey_item(o, key);
     if (ra->cls < 0) {
@@ -3564,11 +3715,11 @@ static int narrow(const hxq_query *q, const qnode *leaf, void *ctx)
         memcpy(ra->lo, key, HXQ_IKEY);
     if ((leaf->op == HXQ_LT || leaf->op == HXQ_LE) && memcmp(key, ra->hi, HXQ_IKEY) < 0)
         memcpy(ra->hi, key, HXQ_IKEY);
-    return ra->path->nstar != 0;
+    return 0;
 }
 
 /* The keys of path p the ranges on it allow (all and-ed; on a path with
- * [*], the first alone), into lo and hi (16 bytes each): every key when
+ * [*], the first alone, or one any()'s), into lo and hi (16 bytes each): every key when
  * there is none. With skip_missing, not the missing values' (class 0). 0:
  * no key at all. */
 static int path_keys(const hxq_query *q, const hxq_path *p, int skip_missing, uint8_t *lo,
@@ -3582,6 +3733,8 @@ static int path_keys(const hxq_query *q, const hxq_path *p, int skip_missing, ui
     ra.hi = hi;
     ra.empty = 0;
     ra.cls = -1;
+    ra.taken = 0;
+    ra.el = NULL;
     each_cond(q, narrow, &ra);
     if (skip_missing && lo[0] == 0) {
         memset(lo, 0, HXQ_IKEY);
@@ -3729,14 +3882,14 @@ typedef struct eqat
 } eqat;
 
 /* An = or in on the first path of an index the plan may use? */
-static int eqin_indexed(const hxq_query *q, const qnode *leaf, void *ctx)
+static int eqin_indexed(const hxq_query *q, const qnode *leaf, const qnode *el, void *ctx)
 {
     const eqat *e = (const eqat *)ctx;
     uint32_t i;
     if (!is_eqin(q, leaf))
         return 0;
     for (i = 0; i < e->col->nix; i++)
-        if (usable(e->c, e->col, i) && hxq__path_eq(q->path[leaf->path], e->col->ix[i].path[0]))
+        if (usable(e->c, e->col, i) && cond_path(q, leaf, el, e->col->ix[i].path[0]))
             return 1;
     return 0;
 }
@@ -3748,15 +3901,15 @@ typedef struct onlyat
 } onlyat;
 
 /* A condition other than ranges on x's path m and = on its paths before? */
-static int other_cond(const hxq_query *q, const qnode *leaf, void *ctx)
+static int other_cond(const hxq_query *q, const qnode *leaf, const qnode *el, void *ctx)
 {
     const onlyat *o = (const onlyat *)ctx;
     uint32_t k;
     if (is_range(q, leaf))
-        return !hxq__path_eq(q->path[leaf->path], o->x->path[o->m]);
+        return !cond_path(q, leaf, el, o->x->path[o->m]);
     if (cmp_leaf(q, leaf) && leaf->op == HXQ_EQ)
         for (k = 0; k < o->m; k++)
-            if (hxq__path_eq(q->path[leaf->path], o->x->path[k]))
+            if (cond_path(q, leaf, el, o->x->path[k]))
                 return 0;
     return 1;
 }
@@ -3914,7 +4067,7 @@ static hxq_status plan(hxq_cursor *c, hxq__collection *col)
 /* The operands computed at the open (those of a path's comparison with an
  * expression of operands alone), into q->fold; when no cursor of q is
  * open (else they are made, and cannot have changed). */
-static hxq_status fold(hxq_query *q)
+hxq_status hxq__query_fold(hxq_query *q)
 {
     uint32_t i;
     q->fold.n = 0;
@@ -3970,7 +4123,7 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
         if (q->hroot >= 0 && (!is_agg(q) || !having_ok(q, (uint32_t)q->hroot)))
             return HXQ_E_INVALID;
         if (!q->cursors) {
-            s = fold(q);
+            s = hxq__query_fold(q);
             if (s != HXQ_OK)
                 return s;
         }

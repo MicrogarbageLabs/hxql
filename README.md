@@ -260,9 +260,15 @@ one.
 * **Or for a few fields.** `age >= 30 select name, address.city as city`
   gives each matching document (with its id) as just those fields, in
   the query's order and on its index (`hxq_query_field` in C).
+* **One element, several conditions.** `any(items, sku = "x" and qty > 2)`
+  holds when a single element of the array meets all of them, where
+  `items[*].sku = "x" and items[*].qty > 2` may be met by two; `@` is the
+  element itself (`any(scores, @ >= 5 and @ < 7)`). A multikey index on
+  `items[*].sku` or `scores[*]` answers it (`hxq_q_elem` in C).
 * **Change documents in place.** `set n = n + 1, unset draft, add tags
   "new" where price < 20` is an update: actions (`set`, `unset`, `push`,
-  `add`, which is push unless it is there, and `pull`), each value an
+  `add`, which is push unless it is there, and `pull`, of a value or of
+  the elements that meet a condition: `pull items (qty = 0)`), each value an
   expression over the document as it was, so a counter needs no read
   first. Parse it as any query (or build it: `hxq_query_set` and the
   others), then `hxq_query_update(d, "books", q, &matched, &changed)`

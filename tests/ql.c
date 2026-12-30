@@ -1284,6 +1284,29 @@ static const struct
     { "select count(distinct a, b)", 23, "expected ')'" },
     { "select sum(distinct a)", 20, "expected ')'" }, /* (only count's) */
     { "select count(distinct a), count(distinct a)", 26, "name used twice" },
+    /* any() and @ (milestone 63) */
+    { "any(t)", 5, "expected ','" },
+    { "any(, a = 1)", 4, "expected a path" },
+    { "any(t, )", 7, "expected a path" },
+    { "any(t, @)", 8, "expected an operator or 'in'" },
+    { "any(t, @ = 1", 12, "expected ')'" },
+    { "any(t, @ = 1, a = 2)", 12, "expected ')'" },
+    { "any(t, @x = 1)", 8, "bad path" },
+    { "any(t, @. = 1)", 9, "bad path" },
+    { "any(a..b, @ = 1)", 6, "bad path" },
+    { "any(t, @ = 1) = 2", 0, "a condition is not a value" },
+    { "a = any(t, @ = 1)", 4, "a condition is not a value" },
+    { "any(t, count(*) = 1)", 7, "no such function" },
+    { "select count(any(t, count(*) = 1)) as c", 20, "no such function" },
+    { "group by a select count(*) having any(t, @ = 1)", 34, "any() not in having" },
+    { "any(t[*], @[*] = @[*])", 18, "[*] on one side only" },
+    { "any x = 1", 4, "expected an operator or 'in'" },
+    { "@ = 1", 0, "'@' only inside any() or a pull's condition" },
+    { "a = @", 4, "'@' only inside any() or a pull's condition" },
+    { "any(@, a = 1)", 4, "'@' only inside any() or a pull's condition" },
+    { "any(t, @ = 1) and @.a = 1", 18, "'@' only inside any() or a pull's condition" },
+    { "a = 1 order by @", 15, "'@' only inside any() or a pull's condition" },
+    { "group by @.a", 9, "'@' only inside any() or a pull's condition" },
     { "order by tags[*]", 13, "[*] only in a filter" },
     { "a = 1 order by b, c.d[*] desc", 21, "[*] only in a filter" },
     { "group by a[*]", 10, "[*] only in a filter" },
@@ -1330,6 +1353,149 @@ HXTEST(errors_say_where)
     HXCHECK_EQ_INT(hxq_query_parse(d, "x = \"a\0b\"", 9, &q, &at, &msg), HXQ_E_SYNTAX);
     HXCHECK_EQ_STR(msg, "bad string");
     /* a failed parse leaves no query behind */
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+/* ---- one element ------------------------------------------------------------------------------- */
+
+HXTEST(one_element)
+{
+    static const struct
+    {
+        const char *q, *want;
+    } cases[] = {
+        { "any(items, sku = \"x\" and price > 10)", "p2" }, /* p1: two elements */
+        { "items[*].sku = \"x\" and items[*].price > 10", "p1,p2" },
+        { "any(items, @.sku = \"x\" and @.price < 10)", "p1" },
+        { "Any ( items , sku=\"y\" )", "p1" },
+        { "any(items, price * 2 > 25 and lower(sku) = \"x\")", "p2" },
+        { "any(items, price > min)", "p2" }, /* two fields of one element */
+        { "any(items, price > 10 or price < 6)", "p1,p2" },
+        { "any(items, not exists(sku))", "p5" },
+        { "any(items, sku != \"x\")", "p1,p5" },
+        { "not any(items, sku = \"x\")", "p3,p4,p5,p6" },
+        { "not any(items, not price > 10)", "p2,p3,p4,p6" }, /* every one, or none */
+        { "any(tags, @ = \"a\")", "p1" },
+        { "any(tags, @ >= 2 and @ < 4)", "p3" }, /* p4: [1, 9] */
+        { "tags[*] >= 2 and tags[*] < 4", "p3,p4" },
+        { "any(tags, @ in [\"a\", 9])", "p1,p4" },
+        { "any(tags, exists(@))", "p1,p3,p4,p6" },
+        { "any(tags, length(@) = 2)", "p6" },
+        { "any(tags, @[0] = 7)", "p6" },
+        { "any(tags, @[*] = 8)", "p6" },
+        { "any(tags, any(@, @ > 7 and @ < 9))", "p6" },
+        { "any(tags[*], @ = 8)", "p6" }, /* any array it reaches */
+        { "any(items, any(sub, k = 1 and v = 2))", "p5" },
+        { "any(items[*].sub, k = 1 and v = 2)", "p5" },
+        { "any(items[*].sub, k = 1 and v = 3)", "" },
+        { "any(items, any(sub, v = 2) and any(sub, v = 3))", "p5" },
+        { "any(n.t, @ = 1)", "p6" },
+        { "any(items, sku = ?)", "<invalid argument>" }, /* (unbound) */
+        { "any(any, @ = 1)", "p2" },
+        /* names, as ever: a field any, a field @ */
+        { "any = 1", "" },
+        { "any[0] = 1", "p2" },
+        { "exists(any)", "p2" },
+        { "\"@\" = 1", "p3" },
+        { "any(items, \"@\" = 1)", "p1" },
+        { "tags[*] = 1 and any in [1]", "" },
+        { "each = 1", "" },
+        { "any(tags, @ = 1) order by any desc limit 1", "p3" },
+    };
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    hxq_query *q = NULL;
+    hxq_qn n;
+    size_t k;
+    int i;
+    static char deep[2048];
+    putj(d, "a", "p1", "{\"tags\":[\"b\",\"a\"],\"items\":[{\"sku\":\"x\",\"price\":5,\"@\":1},"
+                       "{\"sku\":\"y\",\"price\":20}]}");
+    putj(d, "a", "p2", "{\"any\":[1],\"items\":[{\"sku\":\"x\",\"price\":15,\"min\":14}]}");
+    putj(d, "a", "p3", "{\"@\":1,\"tags\":[1,3],\"items\":[]}");
+    putj(d, "a", "p4", "{\"tags\":[1,9],\"items\":{\"sku\":\"x\"}}");
+    putj(d, "a", "p5", "{\"tags\":\"a\",\"items\":[{\"sub\":[{\"k\":1,\"v\":2},{\"k\":2,\"v\":3}]}]}");
+    putj(d, "a", "p6", "{\"tags\":[[7,8]],\"n\":{\"t\":[1]}}");
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        if (strcmp(ql(d, "a", cases[k].q), cases[k].want) != 0)
+            hxtests_note("for \"%s\"", cases[k].q);
+        HXCHECK_EQ_STR(result, cases[k].want);
+    }
+    HXCHECK_EQ_STR(rows(d, "a", "any(tags, @ = 1) select count(*) as k"), "{\"k\":2};");
+    for (i = 0; i < 63; i++)
+        strcat(deep, "any(@, ");
+    memcpy(deep, "any(z, ", 7);
+    strcat(deep, "@ = 1");
+    for (i = 0; i < 63; i++)
+        strcat(deep, ")");
+    HXCHECK_EQ_STR(ql(d, "a", deep), "");
+    deep[strlen(deep) - 1] = 0;
+    memmove(deep + 14, deep + 7, strlen(deep + 7) + 1);
+    memcpy(deep + 7, "any(@, ", 7);
+    strcat(deep, "))");
+    HXCHECK(strstr(ql(d, "a", deep), "nested too deep") != NULL);
+    for (deep[0] = 0, i = 0; i < 70; i++) /* many, one after another, are not deep */
+        strcat(deep, i ? " or any(tags, @ = 9)" : "any(tags, @ = 9)");
+    HXCHECK_EQ_STR(ql(d, "a", deep), "p4");
+
+    /* the builders: a node's paths start where it is used */
+    HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+    n = hxq_q_cmp(q, "sku", HXQ_EQ, hxq_v_text("x"));
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_elem(q, "items", n)), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "a", q, 1), "p1,p2");
+    HXCHECK_EQ_INT(hxq_query_where(q, n), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "a", q, 1), "");
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_elem(q, "tags", hxq_q_all(q, NULL, 0))), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "a", q, 1), "p1,p3,p4,p6");
+    /* @ outside an element: refused where it is used, nothing kept */
+    n = hxq_q_cmp(q, "@", HXQ_GT, hxq_v_int(8));
+    HXCHECK(n >= 0);
+    HXCHECK_EQ_INT(hxq_query_where(q, n), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_not(q, n)), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_or(q, hxq_q_exists(q, "a"), n)), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_elem(q, "@", n)), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_exists(q, "@.a")), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_in(q, "@", NULL, 0)), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_cmpx(q, hxq_x_path(q, "a"), HXQ_LT,
+                                                 hxq_x_neg(q, hxq_x_path(q, "@")))),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_cmpx(q, hxq_x_path(q, "@"), HXQ_LT,
+                                                 hxq_x_neg(q, hxq_x_value(q, hxq_v_int(1))))),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_inx(q, hxq_x_neg(q, hxq_x_path(q, "@")), NULL, 0)),
+                   HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_having(q, n), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_order(q, "@", 0), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_orderx(q, hxq_x_path(q, "@"), 0), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_group(q, "@.a"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_groupx(q, hxq_x_path(q, "@"), "g"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_field(q, "@", "x"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_selectx(q, hxq_x_path(q, "@"), "x"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "a", q, 1), "p1,p3,p4,p6");
+    HXCHECK_EQ_INT(hxq_index_create(d, "a", "@"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_elem(q, "tags", n)), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "a", q, 1), "p4");
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    for (i = 0; i < 5; i++) { /* kept failures */
+        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+        n = hxq_q_exists(q, "a");
+        n = i == 0 ? hxq_q_elem(q, NULL, n) : i == 1 ? hxq_q_elem(q, "a..b", n)
+            : i == 2 ? hxq_q_elem(q, "a", HXQ_QN_ERROR)
+            : i == 3 ? hxq_q_elem(q, "a", hxq_x_path(q, "@"))
+                     : hxq_x_agg(q, HXQ_AGG_MAX, hxq_x_path(q, "@"));
+        HXCHECK(n < 0);
+        HXCHECK_EQ_INT(hxq_query_status(q), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    }
+    HXCHECK(hxq_q_elem(NULL, "a", 0) < 0);
+    /* not in having, from C too */
+    HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_group(q, "tags"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_having(q, hxq_q_elem(q, "tags", hxq_q_exists(q, "@"))), HXQ_OK);
+    HXCHECK_EQ_STR(run(d, "a", q, 0), "<invalid argument>");
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
     HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
     hxq_close(db);
 }
@@ -1392,6 +1558,23 @@ HXTEST(updates)
     HXCHECK_EQ_STR(up(d, "{\"t\":[1,2]}", "set t[1] = t"), "{\"t\":[1,[1,2]]}");
     HXCHECK_EQ_STR(up(d, "{\"t\":1}", "push t 1"), "<wrong type (an update cannot change a "
                                                     "document of this shape)>");
+    /* pull by a condition on the element (milestone 63) */
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1,5,2,7]}", "pull t (@ > 1 and @ < 6)"), "{\"t\":[1,7]}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1,5]}", "pull t (@ < 1 + 1), set n = 1"),
+                   "{\"n\":1,\"t\":[5]}");
+    HXCHECK_EQ_STR(up(d, "{\"n\":2,\"t\":[{\"n\":1},{\"n\":2},2]}", "pull t (n = 2)"),
+                   "{\"n\":2,\"t\":[{\"n\":1},2]}"); /* the element's n */
+    HXCHECK_EQ_STR(up(d, "{\"n\":2,\"t\":[{\"n\":1},{\"n\":2},2]}", "pull t (n)"),
+                   "{\"n\":2,\"t\":[{\"n\":1},{\"n\":2}]}"); /* the document's */
+    HXCHECK_EQ_STR(up(d, "{\"t\":[{\"a b\":1},{}]}", "pull t (@.\"a b\" = 1)"), "{\"t\":[{}]}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[[1],[2]]}", "pull t any(@, @ = 1)"), "{\"t\":[[2]]}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[{\"a\":1},2]}", "pull t exists(a)"), "{\"t\":[2]}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1,2]}", "pull t (exists(@))"), "{\"t\":[]}");
+    HXCHECK_EQ_STR(up(d, "{\"n\":1}", "pull t (@ = 1)"), "{\"n\":1}");
+    HXCHECK_EQ_STR(up(d, "{\"t\":1}", "pull t (@ = 1)"), "<wrong type (an update cannot change a "
+                                                       "document of this shape)>");
+    HXCHECK_EQ_STR(up(d, "{\"t\":[1,2]}", "pull t (@ = 1) where any(t, @ = 2)"),
+                   "{\"t\":[2]}");
     /* where, and then the clauses */
     HXCHECK_EQ_STR(up(d, "{\"n\":1}", "set n = 5 where n = 1"), "{\"n\":5}");
     HXCHECK_EQ_STR(up(d, "{\"n\":1}", "set n = 5 WHERE not n = 1 or n > 3"), "{\"n\":1}");
@@ -1457,6 +1640,7 @@ HXTEST(updates)
 
 HXTEST(update_errors_say_where)
 {
+#define ONLY "'@' only inside any() or a pull's condition"
 #define VERBS "expected 'set', 'unset', 'push', 'add' or 'pull'"
 #define SECOND "a second action on this path, or inside it"
     static const struct
@@ -1493,6 +1677,17 @@ HXTEST(update_errors_say_where)
         { "push t 1, 2", 10, VERBS },
         { "add t 1, u 2", 9, VERBS },
         { "pull t 1,", 9, VERBS },
+        { "pull t @", 7, ONLY },
+        { "pull t (@ + 1)", 8, ONLY },
+        { "pull t @ = 1", 7, ONLY }, /* (brackets) */
+        { "pull t (@ = 1), push u @", 23, ONLY },
+        { "push t (@ = 1)", 8, ONLY },
+        { "push t (a = 1)", 7, "a condition is not a value" },
+        { "set a = any(t, @ = 1)", 8, "a condition is not a value" },
+        { "pull @ (@ = 1)", 5, "expected an operator or 'in'" }, /* (a filter, as ever) */
+        { "set a = 1 where @ = 1", 16, ONLY },
+        { "pull t 1 where @ = 1", 15, ONLY },
+        { "pull t (@ = 1) where @ = 1", 21, ONLY },
         { "set a = 1 where", 15, "expected a path" },
         { "set a = 1 where b", 17, "expected an operator or 'in'" },
         { "set a = 1 where b = 1, c = 2", 21,
@@ -1565,6 +1760,7 @@ HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
         "[*]", "a[*]", "t[*].v", "[*][*]",
         "+", "-", "*", "/", "%", "abs(", "lower(", "coalesce(", "a + 1", "-(", "1-2", "-a",
         "length(s)", "(a)", "a%2",
+        "any(t, ", "@", "any(a, @ = 1)", "@.v", "pull t (@ = 1)",
         "set", "unset a", "push t 1", "add", "pull", "where", "set b = 1", "set b =", ", c = 2",
     };
     counting c;
@@ -1617,8 +1813,8 @@ static const char big_query[] =
 /* ... and an update of the same documents (its paths and actions grow) */
 static const char big_update[] =
     "set a = a + 1, m.x = coalesce(b, ?, \"never\"), m.y = -a * 2, z = \"z\", unset n.x, "
-    "push t a, add u ?, pull w 1, set e = 1, f = 2, g = 3, h = 4, i = 5, j = 6 "
-    "where a >= 3 and b in [\"x\", ?] order by n.x desc, a limit 9 offset 2";
+    "push t a, add u ?, pull w 1, pull k (@ > 1 + a), set e = 1, f = 2, g = 3, h = 4, i = 5, j = 6 "
+    "where a >= 3 and not any(n, @ = 1 and any(@, @ < 2)) and b in [\"x\", ?] order by n.x desc, a limit 9 offset 2";
 
 static char expected[sizeof result];
 

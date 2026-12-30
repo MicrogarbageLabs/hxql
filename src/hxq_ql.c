@@ -49,6 +49,9 @@ typedef struct ql
     int in_having;
     int in_select; /* an aggregate may be an operand (select's items) */
     int in_agg;    /* ... but not inside another */
+    uint32_t in_elem; /* inside any(p, ...): paths start at the element */
+    int in_pull;      /* in a pull's value, or its condition on the element */
+    size_t at_elem;   /* ... the first @ there outside an any ((size_t)-1: none) */
 } ql;
 
 /* ---- errors ------------------------------------------------------------------------- */
@@ -179,6 +182,8 @@ static const char *const reserved[] = {
 
 /* ---- paths ------------------------------------------------------------------------------ */
 
+#define ONLY_ELEM "'@' only inside any() or a pull's condition"
+
 /* The extent of a path at i (the path parser judges it): *start, *len. */
 static hxq_status path_span(ql *p, size_t *start, size_t *len)
 {
@@ -192,7 +197,13 @@ static hxq_status path_span(ql *p, size_t *start, size_t *len)
     for (k = 0; reserved[k]; k++)
         if (word_at(p, i, reserved[k]))
             return bad(p, i, "a keyword is not a field name: quote it");
-    if (p->s[i] != '"' && p->s[i] != '[' && !name_byte(p->s[i]))
+    if (p->s[i] == '@') { /* the element */
+        if (!p->in_elem && !p->in_pull)
+            return bad(p, i, ONLY_ELEM);
+        if (!p->in_elem && p->at_elem == (size_t)-1)
+            p->at_elem = i;
+        i++;
+    } else if (p->s[i] != '"' && p->s[i] != '[' && !name_byte(p->s[i]))
         return bad(p, i, "expected a path");
     for (;;) {
         if (i < p->n && p->s[i] == '"') { /* a quoted name, \" and \\ inside */
@@ -620,6 +631,41 @@ static int value_at(const ql *p, size_t i)
            word_at(p, i, "nan") || word_at(p, i, "inf");
 }
 
+static hxq_status filter(ql *p, hxq_qn *root);
+
+/* any ( path , filter ), the word at p->i and '(' after it */
+static hxq_status any_(ql *p, xr *out)
+{
+    size_t at = p->i, pstart = 0, plen = 0, perr = 0;
+    int in_select = p->in_select;
+    hxq_qn f = -1;
+    hxq_status s;
+    if (p->in_having)
+        return bad(p, at, "any() not in having");
+    s = deeper(p, at);
+    if (s != HXQ_OK)
+        return s;
+    p->i = after_word(p, at, 3) + 1; /* past '(' */
+    s = path_span(p, &pstart, &plen);
+    if (s != HXQ_OK)
+        return s;
+    if (!punct(p, ','))
+        return bad(p, p->i, "expected ','");
+    p->in_elem++;
+    p->in_select = 0; /* (no aggregate inside) */
+    s = filter(p, &f);
+    p->in_select = in_select;
+    p->in_elem--;
+    if (s != HXQ_OK)
+        return s;
+    if (!punct(p, ')'))
+        return bad(p, p->i, "expected ')'");
+    p->depth--;
+    xr_init(out, hxq__q_elem(p->q, (const char *)p->s + pstart, plen, f, &perr), at);
+    out->is_bool = 1;
+    return out->n >= 0 ? HXQ_OK : built(p, at, pstart, perr);
+}
+
 static hxq_status atom(ql *p, int cstart, xr *out)
 {
     size_t at, pstart = 0, plen = 0, perr = 0, len;
@@ -667,6 +713,8 @@ static hxq_status atom(ql *p, int cstart, xr *out)
     }
     if (p->in_select && (k = agg_at(p, at)) >= 0)
         return aggregate(p, k, out);
+    if (word_at(p, at, "any") && call_at(p, at))
+        return any_(p, out);
     if ((len = call_at(p, at)) != 0) {
         for (k = 0; reserved[k]; k++)
             if (word_at(p, at, reserved[k]))
@@ -680,7 +728,7 @@ static hxq_status atom(ql *p, int cstart, xr *out)
         for (k = 0; reserved[k]; k++)
             if (word_at(p, at, reserved[k]))
                 return bad(p, at, "expected a value");
-        if (!name_byte(p->s[at])) /* ([1] is no value: arrays are not) */
+        if (!name_byte(p->s[at]) && p->s[at] != '@') /* ([1] is no value: arrays are not) */
             return bad(p, at, "expected a value");
     }
     s = path_span(p, &pstart, &plen);
@@ -1199,9 +1247,15 @@ static hxq_status actions(ql *p)
         if (kind == HXQ__ACT_SET && !punct(p, '='))
             return bad(p, p->i, "expected '='");
         if (kind != HXQ__ACT_UNSET) {
+            p->in_pull = kind == HXQ__ACT_PULL;
+            p->at_elem = (size_t)-1;
             s = arith(p, 0, &v);
-            if (s == HXQ_OK)
+            if (s == HXQ_OK && !(p->in_pull && v.is_bool)) { /* (else a condition) */
                 s = a_value(p, &v);
+                if (s == HXQ_OK && p->at_elem != (size_t)-1)
+                    s = bad(p, p->at_elem, ONLY_ELEM);
+            }
+            p->in_pull = 0;
             if (s != HXQ_OK)
                 return s;
         }

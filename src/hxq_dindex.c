@@ -1362,11 +1362,14 @@ hxq_status hxq__docs_ix_load(hxq_docs *d, hxq__cindex *x, const uint8_t *e, size
 
 int hxq__path_eq(const hxq_path *a, const hxq_path *b)
 {
+    return a->nseg == b->nseg && hxq__segs_eq(a->seg, b->seg, a->nseg);
+}
+
+int hxq__segs_eq(const hxq_pseg *a, const hxq_pseg *b, uint32_t n)
+{
     uint32_t i;
-    if (a->nseg != b->nseg)
-        return 0;
-    for (i = 0; i < a->nseg; i++) {
-        const hxq_pseg *x = &a->seg[i], *y = &b->seg[i];
+    for (i = 0; i < n; i++) {
+        const hxq_pseg *x = &a[i], *y = &b[i];
         if ((x->name == NULL) != (y->name == NULL) || x->star != y->star)
             return 0;
         if (x->name ? x->len != y->len || memcmp(x->name, y->name, x->len) != 0

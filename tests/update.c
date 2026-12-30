@@ -185,6 +185,7 @@ typedef struct tally
 {
     int many, changed, refused[HXQ_STATUS_COUNT_], one, upserts, in_txn, in_txn_refused;
     int unchanged, compactions, reopens, rollbacks, snaps, expired;
+    int conds; /* pulls by condition */
     int texts, untold; /* run from their text; with none, from the builders */
 } tally;
 
@@ -267,12 +268,13 @@ static void random_round(int round, tally *t)
     char path[1024];
     uint32_t flags = HXQ_OPEN_COMPOUND_INDEXES;
     int indexed = round % 3, uniq = round % 3 != 1; /* 0: unique alone; 1: none; 2: all */
-    int step, in_txn = 0, stepping = 0, i, file = round % 2;
+    int step, in_txn = 0, stepping = 0, i, k, file = round % 2;
     hxq_db *db, *rdb;
     hxq_docs *d, *rd;
     hxq_dsnap *ds = NULL;
     uint64_t snap_now = 0;
 
+    um_conds = round >= 12;
     um_rng = 0xA5EEDu ^ (uint32_t)(round + 1) * 2654435761u;
     now = 100;
     snprintf(path, sizeof path, "%s/update%d.db", hxtests_dir(), round);
@@ -323,6 +325,8 @@ static void random_round(int round, tally *t)
             um_matches(q, &u);
             um_bind(q);
             retell(d, &q, &u, step, t);
+            for (k = 0; k < u.n; k++)
+                t->conds += u.a[k].c.nc > 0;
             want = model_update(&w, &u, uniq, &nm, &nc);
             s = hxq_query_update(d, "c", q, &gm, &gc);
             HXCHECK_EQ_INT(s, want);
@@ -351,6 +355,8 @@ static void random_round(int round, tally *t)
             um_actions(q, &u);
             um_bind(q);
             retell(d, &q, &u, step, t);
+            for (k = 0; k < u.n; k++)
+                t->conds += u.a[k].c.nc > 0;
             from = there ? uv_copy(w.doc[i]) : uv_new('m');
             want = there || up ? um_apply(&u, from, MAXV, &made) : HXQ_NOT_FOUND;
             if (want == HXQ_OK) {
@@ -459,8 +465,11 @@ static void random_updates_body(void)
     tally t;
     int round;
     memset(&t, 0, sizeof t);
-    for (round = 0; round < 12; round++)
+    for (round = 0; round < 16; round++) /* (from 12: pulls by condition) */
         random_round(round, &t);
+    um_conds = 0;
+    hxtests_note("%d pulls by a condition", t.conds);
+    HXCHECK(t.conds > 150);
     hxtests_note("%d updates of matches (%d in a transaction, %d of them refused): %d "
                  "documents changed, %d left as they were; %d of one document, %d upserts "
                  "(%d of an expired one)",
@@ -706,6 +715,11 @@ HXTEST(refusals)
     BAD(hxq_query_set(q, "t", hxq_x_agg(q, HXQ_AGG_COUNT, -1)));
     BAD(hxq_query_set(q, "t", hxq_q_exists(q, "t")));
     BAD(hxq_query_set(q, "t", HXQ_QN_ERROR));
+    /* @ is an element's: in a pull's condition alone (milestone 63) */
+    BAD(hxq_query_set(q, "t", hxq_x_path(q, "@")));
+    BAD(hxq_query_pull(q, "t", hxq_x_neg(q, hxq_x_path(q, "@.a"))));
+    BAD(hxq_query_push(q, "t", hxq_q_exists(q, "@")));
+    BAD(hxq_query_pull(q, "@", hxq_q_exists(q, "@")));
     BAD(hxq_query_unset(q, NULL));
     BAD(hxq_query_unset(q, "a..b"));
     BAD(hxq_query_group(q, "a") == HXQ_OK ? HXQ_E_INVALID : HXQ_OK);
@@ -1015,7 +1029,8 @@ static int script(long fail, int once, int in_txn)
     for (i = 0; i < FN; i++) {
         char id[16], j[80];
         sprintf(id, "%02d", i);
-        sprintf(j, "{\"n\":%d,\"t\":[%d],\"u\":\"a long unique text %d\"}", i, i, 100 - i);
+        sprintf(j, "{\"n\":%d,\"t\":[%d],\"u\":\"a long unique text %d\","
+                   "\"w\":[%d,5]}", i, i, 100 - i, i % 2);
         HXREQUIRE_EQ_INT(put(d, id, j), HXQ_OK);
     }
     q = query(d);
@@ -1023,6 +1038,8 @@ static int script(long fail, int once, int in_txn)
     hxq_query_push(q, "t", hxq_x_path(q, "u"));
     hxq_query_set(q, "n", hxq_x_path(q, "none"));
     hxq_query_push(q, "v", lit(q, 1));
+    hxq_query_pull(q, "w", hxq_q_cmpx(q, hxq_x_path(q, "@"), HXQ_LT,
+                                      hxq_x_arith(q, HXQ_ADD, lit(q, 1), lit(q, 2))));
     hxq_query_order(q, "n", 1);
     HXREQUIRE_EQ_INT(hxq_query_status(q), HXQ_OK);
     dump(d, before);
@@ -1097,6 +1114,46 @@ static int script(long fail, int once, int in_txn)
     HXCHECK_EQ_INT(c.live, 0);
     HXCHECK_EQ_UINT(c.bytes, 0);
     return over;
+}
+
+/* One document's update too (it computes the operands itself). */
+HXTEST(one_document_with_allocations_failing)
+{
+    long fail;
+    int over = 0;
+    for (fail = 0; !over; fail++) {
+        counting c;
+        hxq_allocator a = counting_allocator(&c, -1);
+        hxq_options o;
+        hxq_db *db = NULL;
+        hxq_docs *d = NULL;
+        hxq_query *q;
+        int changed = 7;
+        hxq_status s;
+        hxq_options_init(&o);
+        o.flags = HXQ_OPEN_RAM;
+        o.alloc = &a;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+        put(d, "a", "{\"t\":[1,3,8]}");
+        q = query(d);
+        hxq_query_pull(q, "t", hxq_q_cmpx(q, hxq_x_path(q, "@"), HXQ_GT,
+                                          hxq_x_arith(q, HXQ_ADD, lit(q, 1), lit(q, 1))));
+        hxq_query_set(q, "n", hxq_x_path(q, "t"));
+        c.calls = 0;
+        c.fail_after = fail;
+        s = hxq_doc_update(d, "c", "a", 1, q, 0, &changed);
+        over = c.failures == 0;
+        c.fail_after = -1;
+        HXCHECK_EQ_INT(s, over ? HXQ_OK : HXQ_E_NOMEM);
+        HXCHECK_EQ_INT(changed, over);
+        HXCHECK_EQ_STR(get(d, "a"), over ? "{\"n\":[1,3,8],\"t\":[1]}" : "{\"t\":[1,3,8]}");
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+        hxq_close(db);
+        HXCHECK_EQ_INT(c.live, 0);
+    }
+    HXCHECK(fail > 4);
 }
 
 HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
