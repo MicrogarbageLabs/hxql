@@ -729,6 +729,80 @@ static void several_snapshots_against_models_body(void)
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 }
 
+/* Rows per element (milestone 64) of a snapshot: its documents', whatever
+ * was written since, on an index built now and with none. */
+HXTEST(rows_per_element_of_a_snapshot)
+{
+    static const char *const texts[3] = {
+        "group by t[*] select count(*) as n, sum(t[*] * a) as s order by n desc, t[*]",
+        "select a, t[*] as e order by t[*] desc, a limit 9",
+        "a >= 0 select count(*) as n each(t, @ >= 2 and @ < 4)",
+    };
+    static char was[3][4096], now[4096];
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_docs *d;
+    hxq_dsnap *s = NULL;
+    int i, k, pass;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    d = docs_of(db);
+    for (pass = 0; pass < 4; pass++) { /* 0: as it is; then the snapshot after
+                                          writes, an index, more writes */
+        if (pass == 1)
+            HXREQUIRE_EQ_INT(hxq_docs_snapshot(d, &s), HXQ_OK);
+        if (pass == 2)
+            HXREQUIRE_EQ_INT(hxq_index_create(d, "e", "t[*]"), HXQ_OK);
+        for (i = 0; i < 20; i++) {
+            char id[16], j[64];
+            if (pass && (i + pass) % 3 == 0)
+                continue;
+            sprintf(id, "e%02d", i);
+            sprintf(j, "{\"a\":%d,\"t\":[%d,%d,%d]}", i % 5 + 10 * pass, i % 4, (i + pass) % 6,
+                    i % 4);
+            if (pass && i % 7 == 0)
+                hxq_doc_delete(d, "e", id, 3);
+            else
+                HXREQUIRE_EQ_INT(hxq_doc_put_json(d, "e", id, 3, j, strlen(j), NULL), HXQ_OK);
+        }
+        if (pass == 2)
+            HXREQUIRE_EQ_INT(hxq_index_build(d, "e"), HXQ_OK);
+        for (k = 0; k < 3; k++) {
+            hxq_query *q = NULL;
+            hxq_cursor *cur = NULL;
+            const void *id, *doc;
+            uint32_t idlen;
+            size_t len, at = 0;
+            hxq_status st;
+            HXREQUIRE_EQ_INT(hxq_query_parse(d, texts[k], strlen(texts[k]), &q, NULL, NULL),
+                             HXQ_OK);
+            HXREQUIRE_EQ_INT(s ? hxq_dsnap_query_open(s, "e", q, &cur)
+                               : hxq_query_open(d, "e", q, &cur), HXQ_OK);
+            now[0] = 0;
+            while ((st = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+                char *json = NULL;
+                HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+                at += (size_t)snprintf(now + at, sizeof now - at, "%.*s%s;", (int)idlen,
+                                       idlen ? (const char *)id : "", json);
+                hxq_doc_free(d, json);
+            }
+            HXCHECK_EQ_INT(st, HXQ_NOT_FOUND);
+            hxq_cursor_close(cur);
+            HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+            if (!s)
+                strcpy(was[k], now);
+            else
+                HXCHECK_EQ_STR(now, was[k]);
+        }
+    }
+    HXCHECK(strstr(was[2], "{\"n\":26}") != NULL);
+    hxtests_note("%s", was[2]);
+    HXCHECK_EQ_INT(hxq_dsnap_close(s), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
 HXTEST(several_snapshots_against_models, .timeout_ms = 300000)
 {
     test_key = NULL;

@@ -429,6 +429,18 @@ hxq_qn hxq_q_exists(hxq_query *q, const char *path);
  * element itself ("@.a" is "a", "@[0]" its first): "@" is
  * HXQ_E_INVALID in a filter outside one. False when path has no array. */
 hxq_qn hxq_q_elem(hxq_query *q, const char *path, hxq_qn f);
+
+/*
+ * Rows per element (docs/QUERY.md, "Rows per element"): a path with [*]
+ * among the groups, aggregates or items (items[*].sku) makes the rows
+ * from one line for each element of that array in each document, in which
+ * every such path is of the same element. One array and one [*] a path,
+ * else hxq_query_open is HXQ_E_INVALID, as for one in the order of a query
+ * with no such rows. hxq_query_each: of the array at path (no [*]), only
+ * the elements that satisfy f, a condition as hxq_q_elem's
+ * (hxq_q_all(q, NULL, 0): every one). It needs groups, aggregates or items.
+ */
+hxq_status hxq_query_each(hxq_query *q, const char *path, hxq_qn f);
 hxq_qn hxq_q_and(hxq_query *q, hxq_qn a, hxq_qn b);
 hxq_qn hxq_q_or(hxq_query *q, hxq_qn a, hxq_qn b);
 hxq_qn hxq_q_not(hxq_query *q, hxq_qn a);

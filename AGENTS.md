@@ -175,6 +175,15 @@ its milestones in order, one commit each.
   `cond_path`): ranges on a `[*]` path narrow together only within one
   `any` (`tests/dindex.c` pins the plans). A `pull`'s condition is one
   too: `um_conds` in `tests/update_model.h`.
+- Rows per element (milestone 64: `[*]` in `group by` and `select`,
+  `each(p, f)`): `tests/query.c`'s `rows_are_those_of_lines` runs random
+  ones, projections and aggregates, against the same query on a database
+  where each line is a document of its own (the element its field `l`), row
+  for row; a rule changed there changes `line_docs` or `lq_text` with
+  QUERY.md. In the code a line's element is `q->el_at`, set from the
+  cursor before anything is computed (`line_set`): two cursors of a query
+  each have theirs. No aggregate's index plan when a query unwinds
+  (`tests/dindex.c`).
 - `tests/unique.c` covers unique indexes (9.0): random writes against a
   model of which ones a unique index refuses (`HXQ_E_EXISTS`, the store
   and log unchanged), the documents a reference database's that took

@@ -2031,11 +2031,353 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
     HXCHECK(distinct > 400);
 }
 
+/* ---- rows per element (milestone 64) ------------------------------------------------------------ */
+
+/*
+ * A query whose rows are per element of t, on a database (with indexes,
+ * most rounds), against the same query on a database where each line is a
+ * document of its own: the document's fields, and the element as its field
+ * l; its id the document's (made 8 bytes, then its length, so ids sort as
+ * they did) and the element's number. There t[*].v is l.v, each(t, f)
+ * one more condition, and nothing unwinds. The rows are equal, in order.
+ */
+static void line_docs(hxq_docs *d)
+{
+    int i, e;
+    for (i = 0; i < NDOC; i++) {
+        const mdoc *m = &model[i];
+        for (e = 0; m->idlen && !m->dead && (m->tkind == 1 || m->tkind == 2) && e < m->nt; e++) {
+            wbuf w, el, out;
+            uint8_t id[10];
+            hxq_chead h;
+            memset(id, 0, sizeof id);
+            memcpy(id, m->id, m->idlen);
+            id[8] = (uint8_t)m->idlen;
+            id[9] = (uint8_t)e;
+            qm_encode(m, &w);
+            el.n = 0;
+            qm_elem(m, e, &el);
+            HXREQUIRE_EQ_INT(hxq__cbor_head(w.b, w.n, &h), HXQ_OK);
+            HXREQUIRE(w.n + el.n + 12 < sizeof out.b);
+            out.n = 0;
+            w_head(&out, 5, h.arg + 1);
+            w_text(&out, "l");
+            memcpy(out.b + out.n, el.b, el.n);
+            out.n += el.n;
+            memcpy(out.b + out.n, w.b + h.len, w.n - h.len);
+            out.n += w.n - h.len;
+            HXREQUIRE_EQ_INT(m->exp ? hxq_doc_put_expiring(d, "r", id, 10, out.b, out.n, m->exp)
+                                    : hxq_doc_put(d, "r", id, 10, out.b, out.n), HXQ_OK);
+        }
+    }
+}
+
+typedef struct lval /* a value of a row: a path, or an expression */
+{
+    int path, x;
+} lval;
+
+static lval gen_lval(hxq_query *q)
+{
+    lval v;
+    v.x = -1;
+    v.path = (int)(rnd() % (NPATH + 3));
+    v.path = v.path == NPATH + 2 ? WPATH : v.path;
+    if (rnd() % 3 == 0)
+        gen_x(q, 2, 0, &v.x);
+    return v;
+}
+
+typedef struct lquery
+{
+    int m, each, agg, nitem, ngrp, nord, limit, offset;
+    lval item[3], grp[2];
+    int kind[3], over, hcol, hop, hlit; /* over: an item over the rows */
+    lval ord[2];
+    int ocol[2], desc[2], first;
+} lquery;
+
+/* The query's text (lines: on the documents of lines). */
+static size_t lq_text(const lquery *lq, int lines, char *t, size_t cap)
+{
+    size_t at = 0;
+    int part, k;
+#define LPUT(...) (at += (size_t)snprintf(t + at, cap - at, __VA_ARGS__))
+#define LVAL(v)                                                                        \
+    do {                                                                               \
+        if ((v).x >= 0)                                                                \
+            render_x((v).x, 1, t, cap, &at);                                           \
+        else                                                                           \
+            LPUT("%s", path_name((v).path));                                           \
+    } while (0)
+    qm_line_names = 0; /* (the filter is on the document) */
+    if (lq->m >= 0) {
+        LPUT("(");
+        render(lq->m, t, cap, &at);
+        LPUT(")");
+    }
+    qm_line_names = lines;
+    if (lines && lq->each >= 0) {
+        LPUT(lq->m >= 0 ? " and (" : "(");
+        render(lq->each, t, cap, &at);
+        LPUT(")");
+    }
+    for (part = 0; part < 4; part++)
+        switch ((part + lq->first) % 4) {
+        case 0:
+            for (k = 0; k < lq->ngrp; k++) {
+                LPUT(k ? ", " : " group by ");
+                LVAL(lq->grp[k]);
+                LPUT(" as g%d", k);
+            }
+            break;
+        case 1:
+            for (k = 0; k < lq->nitem; k++) {
+                LPUT(k ? ", " : " select ");
+                if (lq->agg && lq->kind[k] == 0) {
+                    LPUT("count(*)");
+                } else {
+                    if (lq->agg)
+                        LPUT("%s(%s", ag_word[lq->kind[k]],
+                             lq->kind[k] == HXQ_AGG_COUNT_DISTINCT ? "distinct " : "");
+                    LVAL(lq->item[k]);
+                    if (lq->agg)
+                        LPUT(")");
+                }
+                LPUT(" as p%d", k);
+            }
+            if (lq->over)
+                LPUT(", max(%s) + count(*) as p9", path_name(NPATH + 1));
+            break;
+        case 2:
+            for (k = 0; k < lq->nord; k++) {
+                LPUT(k ? ", " : " order by ");
+                if (lq->agg)
+                    LPUT(lq->ocol[k] < lq->ngrp ? "g%d" : "p%d",
+                         lq->ocol[k] < lq->ngrp ? lq->ocol[k] : lq->ocol[k] - lq->ngrp);
+                else
+                    LVAL(lq->ord[k]);
+                LPUT(lq->desc[k] ? " desc" : "");
+            }
+            if (lq->limit >= 0)
+                LPUT(" limit %d", lq->limit);
+            if (lq->offset)
+                LPUT(" offset %d", lq->offset);
+            break;
+        default:
+            if (!lines && lq->each != -1) { /* (-2: with no condition) */
+                LPUT(" each(t");
+                if (lq->each >= 0) {
+                    LPUT(", ");
+                    render(lq->each, t, cap, &at);
+                }
+                LPUT(")");
+            }
+            break;
+        }
+    if (lq->hcol >= 0)
+        LPUT(" having p%d %s %s", lq->hcol, op_ql[lq->hop], pool_ql[lq->hlit]);
+    qm_line_names = 0;
+    return at;
+#undef LPUT
+#undef LVAL
+}
+
+/* Its rows, one a line of out: the id (as line_docs makes it, 8 bytes) and
+ * the row, in hex; sorted when the query gives no order. *plan: the index. */
+static int lq_run(hxq_docs *d, const char *t, size_t n, int lines, int sort, char *out,
+                  size_t cap, int *on_index, int *n_rows)
+{
+    static char *line[4000];
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    const void *id, *doc;
+    uint32_t idlen;
+    size_t len, err = 0, at = 0, k, i;
+    const char *msg = "";
+    int rn = 0, mode;
+    hxq_status s = hxq_query_parse(d, t, n, &q, &err, &msg);
+    if (s != HXQ_OK) {
+        hxtests_note("%s at %zu: %.*s", msg ? msg : "?", err, (int)n, t);
+        return 0;
+    }
+    for (i = 1; i <= (size_t)nbind; i++) /* (one drawn for a value not written: */
+        hxq_query_bind(q, (uint32_t)i, pv_value(binds[i])); /* no such parameter) */
+    s = hxq_query_open(d, "r", q, &cur);
+    if (s != HXQ_OK) {
+        hxtests_note("%s: %.*s", hxq_status_str(s), (int)n, t);
+        hxq_query_free(q);
+        return 0;
+    }
+    *on_index += hxq__cursor_plan(cur, &mode, NULL) != NULL;
+    if (!lines)
+        HXCHECK(mode <= 3); /* never an aggregate's index plan */
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
+        uint8_t x[8];
+        char *o = line[rn] = (char *)malloc(2 * len + 20);
+        HXREQUIRE(o && rn < 3999);
+        memset(x, 0, sizeof x);
+        if (idlen)
+            memcpy(x, id, idlen < 8 ? idlen : 8);
+        for (k = 0; k < 8; k++)
+            o += sprintf(o, "%02x", x[k]);
+        *o++ = ' ';
+        for (k = 0; k < len; k++)
+            o += sprintf(o, "%02x", ((const uint8_t *)doc)[k]);
+        *o = 0;
+        rn++;
+    }
+    HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+    hxq_cursor_close(cur);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    if (sort)
+        qsort(line, (size_t)rn, sizeof *line, str_cmp);
+    out[0] = 0;
+    for (i = 0; i < (size_t)rn; i++) {
+        size_t l = strlen(line[i]);
+        HXREQUIRE(at + l + 2 < cap);
+        memcpy(out + at, line[i], l);
+        at += l;
+        out[at++] = '\n';
+        out[at] = 0;
+        free(line[i]);
+    }
+    *n_rows = rn;
+    return 1;
+}
+
+HXTEST(rows_are_those_of_lines, .timeout_ms = 120000)
+{
+    static char ta[16384], tb[16384], a[1 << 20], b[1 << 20];
+    int round, t, i, queries = 0, rowsn = 0, on_index = 0, aggs = 0, eaches = 0, none = 0;
+    for (round = 0; round < 14; round++) {
+        int kind = round % 7; /* 0: no index; 1 to 3: multikey; 4 to 6: compound */
+        hxq_db *db1, *db2;
+        hxq_docs *d, *dl;
+        expiring = kind == 2 || kind == 5;
+        qm_arrays = qm_elems = 1;
+        qm_exprs = round >= 5;
+        qm_now = 200;
+        db1 = open_ram_flags(kind ? HXQ_OPEN_COMPOUND_INDEXES : 0);
+        db2 = open_ram_flags(0);
+        d = docs_of(db1);
+        dl = docs_of(db2);
+        rng = 0x64646464u ^ (uint32_t)round * 9176u;
+        if (kind > 3)
+            declare(d, kind - 4, -1);
+        else if (kind)
+            declare(d, -1, kind - 1);
+        make_docs(d);
+        line_docs(dl);
+        for (t = 0; t < 250; t++) {
+            lquery lq;
+            hxq_query *q = nq(d);
+            size_t an, bn;
+            uint32_t r0;
+            int stars = 0, na = 0, nb = 0, unused = 0;
+            if (t % 25 == 24)
+                clock_moves();
+            nmn = nmx = nbind = 0;
+            memset(&lq, 0, sizeof lq);
+            lq.m = lq.each = lq.hcol = lq.limit = -1;
+            if (rnd() % 3)
+                gen_filter(q, 2, &lq.m);
+            if (rnd() % 2) {
+                in_elem = 1;
+                gen_filter(q, 1 + (int)(rnd() % 2), &lq.each);
+                in_elem = 0;
+                eaches++;
+            }
+            gen_lines = 1;
+            lq.agg = (int)(rnd() % 2);
+            lq.first = (int)(rnd() % 4);
+            lq.nitem = 1 + (int)(rnd() % 3);
+            lq.ngrp = lq.agg ? (int)(rnd() % 3) : 0;
+            for (i = 0; i < lq.ngrp; i++)
+                lq.grp[i] = gen_lval(q);
+            for (i = 0; i < lq.nitem; i++) {
+                lq.item[i] = gen_lval(q);
+                lq.kind[i] = (int)(rnd() % 6);
+            }
+            lq.over = lq.agg && rnd() % 3 == 0;
+            if (lq.agg && rnd() % 3 == 0) {
+                lq.hcol = (int)(rnd() % (uint32_t)lq.nitem);
+                lq.hop = (int)(rnd() % 6);
+                lq.hlit = (int)(rnd() % NOPERAND);
+            }
+            lq.nord = (int)(rnd() % 3);
+            for (i = 0; i < lq.nord; i++) {
+                lq.ord[i] = gen_lval(q);
+                lq.ocol[i] = (int)(rnd() % (uint32_t)(lq.ngrp + lq.nitem));
+                lq.desc[i] = (int)(rnd() % 2);
+            }
+            if ((lq.nord || lq.agg) && rnd() % 2) {
+                lq.limit = (int)(rnd() % 20);
+                lq.offset = (int)(rnd() % 6);
+            }
+            gen_lines = 0;
+            HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
+            /* unwound by a path of its groups or items, or by each(t) */
+            {
+                char g[4096];
+                size_t gat = 0;
+                for (i = 0; i < lq.ngrp + lq.nitem; i++) {
+                    const lval *v = i < lq.ngrp ? &lq.grp[i] : &lq.item[i - lq.ngrp];
+                    if (i >= lq.ngrp && lq.agg && lq.kind[i - lq.ngrp] == 0)
+                        continue; /* count(*) */
+                    if (v->x < 0) {
+                        stars |= v->path >= NPATH;
+                    } else {
+                        gat = 0;
+                        render_x(v->x, 1, g, sizeof g, &gat);
+                        stars |= strstr(g, "[*]") != NULL;
+                    }
+                }
+            }
+            if (!stars && !lq.over && lq.each == -1) {
+                lq.each = -2;
+                none++;
+            }
+            r0 = rng; /* (both texts drawn alike) */
+            an = lq_text(&lq, 0, ta, sizeof ta);
+            rng = r0;
+            bn = lq_text(&lq, 1, tb, sizeof tb);
+            if (!lq_run(d, ta, an, 0, !lq.agg && !lq.nord, a, sizeof a, &on_index, &na) ||
+                !lq_run(dl, tb, bn, 1, !lq.agg && !lq.nord, b, sizeof b, &unused, &nb)) {
+                HXCHECK(0);
+                break;
+            }
+            HXCHECK_EQ_INT(na, nb);
+            if (strcmp(a, b) != 0) {
+                hxtests_note("%s", ta);
+                hxtests_note("%s", tb);
+                hxtests_note("%.300s", a);
+                hxtests_note("%.300s", b);
+                HXCHECK(0);
+                break;
+            }
+            queries++;
+            aggs += lq.agg;
+            rowsn += na;
+        }
+        HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_docs_close(dl), HXQ_OK);
+        hxq_close(db1);
+        hxq_close(db2);
+    }
+    expiring = qm_arrays = qm_elems = qm_exprs = 0;
+    hxtests_note("%d queries (%d aggregate ones), %d rows, %d with a condition in each(), %d "
+                 "unwound by each(t) alone, %d on an index",
+                 queries, aggs, rowsn, eaches, none, on_index);
+    HXCHECK(queries == 3500 && aggs > 1400 && rowsn > 40000 && eaches > 1400 && none > 200 &&
+            on_index > 450);
+}
+
 /* ---- allocation failure ------------------------------------------------------------------------ */
 
 static char exp_sorted[512], exp_plain[512], exp_scan[512], exp_rows[2048], exp_rows2[2048];
 static char exp_plans[3][1024], exp_m51[2][2048], exp_star[512], exp_expr[2][512];
-static char exp_rowx[2][2048];
+static char exp_rowx[5][2048];
 
 /* An aggregate cursor's rows, as JSON (hxq_doc_json), one after another;
  * a next or a conversion that ran out of memory is retried as drain does. */
@@ -2369,16 +2711,21 @@ static int qscript(long fail, int once, int record)
     { /* expressions in rows (milestone 58): a group by one, aggregates of
        * one, an item over the rows with aggregates of its own, having and
        * the order on expressions; a projection's computed items */
-        static const char *const texts[2] = {
+        static const char *const texts[5] = {
             "group by a % 3 as k select count(*) as n, sum(n.x * 2) as s, "
             "max(pad) - min(a) as w, coalesce(lower(max(b)), \"-\") as top "
             "having n > 1 and s + n >= 4 order by s * -1, k",
             "a >= 3 select upper(b) as u, n.x + a as v, length(pad) as l order by v desc, l "
-            "limit 7"
+            "limit 7",
+            /* rows per element (milestone 64): grouped, as they come, sorted */
+            "group by t[*] select count(*) as n, sum(t[*] + a) as s each(t, @ != 99) "
+            "order by n desc, t[*] limit 5",
+            "a >= 1 select a, t[*] as e, t[*] + 1 as f each(t, @ + 0 < 1000) limit 9 offset 1",
+            "a >= 2 select t[*] as e order by a, t[*] desc limit 12"
         };
         static char rows[2048];
         int k;
-        for (k = 0; k < 2; k++) {
+        for (k = 0; k < 5; k++) {
             hxq_query *q3 = NULL;
             STEP(hxq_query_parse(d, texts[k], strlen(texts[k]), &q3, NULL, NULL));
             if (s != HXQ_OK)
@@ -2423,6 +2770,10 @@ HXTEST(allocation_failure_at_every_step, .timeout_ms = 120000)
     hxtests_note("expressions: %s; %s", exp_expr[0], exp_expr[1]);
     hxtests_note("in rows: %s", exp_rowx[0]);
     hxtests_note("computed items: %s", exp_rowx[1]);
+    hxtests_note("per element: %s", exp_rowx[2]);
+    hxtests_note("per element: %s", exp_rowx[3]);
+    hxtests_note("per element: %s", exp_rowx[4]);
+    HXCHECK(strlen(exp_rowx[2]) > 20 && strlen(exp_rowx[3]) > 20 && strlen(exp_rowx[4]) > 20);
     HXCHECK(strlen(exp_rowx[0]) > 0 && strlen(exp_rowx[1]) > 0);
     HXCHECK(strlen(exp_expr[0]) > 0 && strlen(exp_expr[1]) > 0);
     HXCHECK(strlen(exp_rows) > 100 && strlen(exp_rows2) > 50);

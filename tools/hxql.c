@@ -55,6 +55,8 @@
     "                        tags[*] = \"x\": any element of an array;\n"            \
     "                        any(items, sku = \"x\" and qty > 2): one element, all of\n" \
     "                        it; any(tags, @ > 3): @ is the element;\n"               \
+    "                        group by tags[*], sum(items[*].p * items[*].q): a line\n" \
+    "                        per element; each(items, p > 3): of those alone;\n"      \
     "                        price * qty > 100, end > start, order by a - b:\n"      \
     "                        + - * / %, abs floor ceil round trunc length lower\n"   \
     "                        upper coalesce)\n"                                       \

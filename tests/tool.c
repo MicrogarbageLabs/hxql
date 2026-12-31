@@ -1365,6 +1365,8 @@ HXTEST(updates)
     HXCHECK_EQ_INT(run(NULL, DB("up.db"), "find", "c", "any(t, @ >= \"a\" and @ < \"b\")", NULL),
                    0);
     HXCHECK_EQ_STR(out_buf, "{\"id\": 1, \"doc\": {\"n\":30,\"t\":[\"a\"]}}\n");
+    HXCHECK_EQ_INT(run(NULL, DB("up.db"), "find", "c", "select n, t[*] as t", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"id\": 1, \"doc\": {\"n\":30,\"t\":\"a\"}}\n");
     /* an upsert makes the database, as doc-put does; an update does not */
     fresh("up2.db");
     HXCHECK_EQ_INT(run(NULL, DB("up2.db"), "update", "c", "set n = 1", NULL), 1);

@@ -1754,6 +1754,16 @@ HXTEST(multikey_plans)
         { "any(t, a = 1)", NULL }, /* t[*].a, not a */
         { "any(t, @ = 1) order by a", "index t[*] mode 1 ranges 1" },
         { "any(t, @ = 1) select max(a)", "index t[*] mode 3 ranges 1" },
+        /* rows per element (milestone 64): each()'s conditions find the
+         * documents, and no aggregate is read from an index */
+        { "select count(*) each(t)", NULL },
+        { "select count(*) each(t, @ = 1)", "index t[*] mode 3 ranges 1" },
+        { "group by t[*] select count(*)", NULL },
+        { "select max(a) each(t)", NULL },
+        { "group by a select count(*), sum(t[*])", NULL },
+        { "a = 1 select sum(t[*].v) as s each(t, v >= 1 and v < 4)", "index a, t[*] mode 3 ranges 1" },
+        { "select sum(t[*].v) as s each(t, v >= 1 and v < 4)", "index t[*].v, a mode 3 ranges 1" },
+        { "t[*] > 2 select count(*) each(t, @ < 1)", "index t[*] mode 3 ranges 1" },
         { "any(t, exists(@)) select max(a)", NULL }, /* no end: it may not match */
         { "any(t, exists(@)) select count(distinct a)", NULL },
         { "t[*] > \"abcdefghijklmnopq0\"", "index t[*] mode 0 ranges 1" },

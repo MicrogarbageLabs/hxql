@@ -747,12 +747,9 @@ HXTEST(array_elements)
     HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
     HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_cmp(q, "tags[*]", HXQ_EQ, hxq_v_text("a"))), HXQ_OK);
     HXCHECK_EQ_STR(run(d, "a", q, 1), "p1");
-    HXCHECK_EQ_INT(hxq_query_order(q, "tags[*]", 0), HXQ_E_INVALID);
-    HXCHECK_EQ_INT(hxq_query_group(q, "a[*].b"), HXQ_E_INVALID);
-    HXCHECK_EQ_INT(hxq_query_agg(q, HXQ_AGG_MAX, "t[*]", NULL), HXQ_E_INVALID);
-    HXCHECK_EQ_INT(hxq_query_field(q, "t[*]", NULL), HXQ_E_INVALID);
-    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK); /* (refused, not kept) */
-    HXCHECK_EQ_STR(run(d, "a", q, 1), "p1");
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_order(q, "tags[*]", 0), HXQ_OK); /* (refused at the open: */
+    HXCHECK_EQ_STR(run(d, "a", q, 1), "<invalid argument>"); /* no rows per element) */
     HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
     /* a quoted "[*]" is a field, wherever a path goes */
     HXCHECK_EQ_STR(ql(d, "a", "exists(\"[*]\") order by \"[*]\" desc"), "p8");
@@ -884,11 +881,21 @@ HXTEST(expressions)
     HXCHECK_EQ_STR(run(d, "e", q, 0), "p1,p4");
     HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK);
     /* refused: [*] where several values cannot go, nodes of the wrong kind */
-    HXCHECK_EQ_INT(hxq_query_orderx(q, hxq_x_path(q, "t[*]"), 0), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_query_where(q, hxq_x_path(q, "a")), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_query_orderx(q, hxq_q_exists(q, "a"), 0), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK); /* (refused, not kept) */
-    HXCHECK(hxq_x_arith(q, HXQ_ADD, hxq_x_path(q, "t[*]"), hxq_x_path(q, "a")) < 0);
+    { /* [*] in arithmetic: a line's (milestone 64), so in no filter */
+        hxq_qn sum = hxq_x_arith(q, HXQ_ADD, hxq_x_path(q, "t[*]"), hxq_x_path(q, "a"));
+        hxq_qn c = hxq_q_cmpx(q, hxq_x_neg(q, sum), HXQ_LT, hxq_x_value(q, hxq_v_int(1)));
+        HXCHECK(sum >= 0 && c >= 0);
+        HXCHECK_EQ_INT(hxq_query_where(q, c), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_not(q, c)), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_where(q, hxq_q_inx(q, hxq_x_fn(q, HXQ_FN_ABS, &sum, 1), NULL, 0)),
+                       HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_each(q, "t", c), HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK);
+        HXCHECK(hxq_q_elem(q, "t", c) < 0);
+    }
     HXCHECK_EQ_INT(hxq_query_status(q), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
     {
@@ -974,7 +981,7 @@ HXTEST(expressions_in_rows)
           "syntax error at 30: not a field of the rows: a group path or a name in select" },
         { "group by s having zz + 1 > 1",
           "syntax error at 18: not a field of the rows: a group path or a name in select" },
-        { "select sum(t[*]) as x", "syntax error at 12: [*] only in a filter" },
+        { "select sum(t[*]) as x", "{\"x\":0};" } /* (per element: none here) */,
         { "select count(*) as n, n + 1 as m, m + 1 as k",
           "syntax error at 34: not a group path: use an aggregate" }, /* (an item's item) */
         { "select count(null) as c, count(-t) as m", "{\"c\":1,\"m\":0};" }, /* (fields) */
@@ -982,7 +989,7 @@ HXTEST(expressions_in_rows)
           "{\"n\":2,\"s\":\"b\"};{\"n\":3,\"s\":\"a\"};" },
         { "group by s select max(t) - min(t) as w, temp * 2 as d",
           "syntax error at 40: not a group path: use an aggregate" },
-        { "select sum(t[*] + 1) as x", "syntax error at 12: [*] not in an expression" },
+        { "select sum(t[*] + 1) as x", "{\"x\":0};" },
     };
     hxq_db *db = open_ram();
     hxq_docs *d = docs_of(db);
@@ -1062,7 +1069,6 @@ HXTEST(expressions_in_rows)
     HXCHECK_EQ_INT(hxq_query_selectx(q, y, ""), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_query_groupx(q, y, "g"), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_query_orderx(q, y, 0), HXQ_E_INVALID);
-    HXCHECK_EQ_INT(hxq_query_groupx(q, hxq_x_path(q, "t[*]"), "g"), HXQ_E_INVALID);
     HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK);
     HXCHECK(hxq_q_cmpx(q, y, HXQ_GT, hxq_x_value(q, hxq_v_int(1))) < 0);
     HXCHECK_EQ_INT(hxq_query_status(q), HXQ_E_INVALID);
@@ -1150,7 +1156,7 @@ static const struct
     { "not a", 5, "expected an operator or 'in'" },
     { "a and b = 1", 2, "expected an operator or 'in'" },
     { "a = 1 order by (a = 1)", 15, "a condition is not a value" },
-    { "a = 1 order by t[*]", 16, "[*] only in a filter" },
+    { "a = 1 order by t[*]", 16, "[*] in order by needs rows per element" },
     { "a = 1 order by a +", 18, "expected a value" },
     { "a ~ 1", 2, "expected an operator or 'in'" },
     { "a ! 1", 2, "expected an operator or 'in'" },
@@ -1301,19 +1307,44 @@ static const struct
     { "group by a select count(*) having any(t, @ = 1)", 34, "any() not in having" },
     { "any(t[*], @[*] = @[*])", 18, "[*] on one side only" },
     { "any x = 1", 4, "expected an operator or 'in'" },
-    { "@ = 1", 0, "'@' only inside any() or a pull's condition" },
-    { "a = @", 4, "'@' only inside any() or a pull's condition" },
-    { "any(@, a = 1)", 4, "'@' only inside any() or a pull's condition" },
-    { "any(t, @ = 1) and @.a = 1", 18, "'@' only inside any() or a pull's condition" },
-    { "a = 1 order by @", 15, "'@' only inside any() or a pull's condition" },
-    { "group by @.a", 9, "'@' only inside any() or a pull's condition" },
-    { "order by tags[*]", 13, "[*] only in a filter" },
-    { "a = 1 order by b, c.d[*] desc", 21, "[*] only in a filter" },
-    { "group by a[*]", 10, "[*] only in a filter" },
-    { "select a, tags[*]", 14, "[*] only in a filter" },
-    { "select max(t[*].v)", 12, "[*] only in a filter" },
-    { "select count(distinct t[*])", 23, "[*] only in a filter" },
-    { "group by a having a[*] = 1", 19, "[*] not in having" },
+    { "@ = 1", 0, "'@' only inside any(), each() or a pull's condition" },
+    { "a = @", 4, "'@' only inside any(), each() or a pull's condition" },
+    { "any(@, a = 1)", 4, "'@' only inside any(), each() or a pull's condition" },
+    { "any(t, @ = 1) and @.a = 1", 18, "'@' only inside any(), each() or a pull's condition" },
+    { "a = 1 order by @", 15, "'@' only inside any(), each() or a pull's condition" },
+    { "group by @.a", 9, "'@' only inside any(), each() or a pull's condition" },
+    { "order by tags[*]", 13, "[*] in order by needs rows per element" },
+    { "a = 1 order by b, c.d[*] desc", 21, "[*] in order by needs rows per element" },
+    { "select a order by a, t[*]", 22, "[*] in order by needs rows per element" },
+    { "select a order by a + t[*]", 23, "[*] in order by needs rows per element" },
+    /* rows per element (milestone 64) */
+    { "group by a[*], b[*]", 16, "one array at a time" },
+    { "select t[*], a, t.u[*].v", 19, "one array at a time" },
+    { "select t[*] order by u[*]", 22, "one array at a time" },
+    { "select max(t[*]) as m, sum(a + u[*]) as s", 32, "one array at a time" },
+    { "select u[*] each(t)", 8, "one array at a time" },
+    { "select t[*][*]", 8, "only one [*] in a row's path" },
+    { "group by a[*].b[*].c", 10, "only one [*] in a row's path" },
+    { "group by a having a[*] = 1", 18,
+      "not a field of the rows: a group path or a name in select" },
+    { "group by a having exists(a[*])", 25,
+      "not a field of the rows: a group path or a name in select" },
+    { "group by a[*] select count(*) order by b[*]", 39,
+      "not a field of the rows: a group path or a name in select" },
+    { "each(t)", 0, "each() needs group by or select" },
+    { "a = 1 each(t, @ = 1) order by a", 6, "each() needs group by or select" },
+    { "select a each(t) each(t)", 17, "a second 'each'" },
+    { "select a each(t[*])", 15, "[*] not in each()'s path" },
+    { "select a each()", 14, "expected a path" },
+    { "select a each(t, )", 17, "expected a path" },
+    { "select a each(t, b)", 18, "expected an operator or 'in'" },
+    { "select a each(t b = 1)", 16, "expected ',' or ')'" },
+    { "select a each(@)", 14, "'@' only inside any(), each() or a pull's condition" },
+    { "select a each(a..b)", 16, "bad path" },
+    { "select a each(t, b[*] + 1 = 2)", 18, "[*] not in an expression" },
+    { "select a each", 9,
+      "expected 'order by', 'group by', 'select', 'having', 'limit' or 'offset'" },
+    { "t[*] + 1 = 2 select t[*]", 1, "[*] not in an expression" },
     { "a[**] = 1", 2, "bad path" },
     { "a[ * ] = 1", 2, "bad path" },
     { "a[*", 0, "unterminated index" },
@@ -1500,6 +1531,127 @@ HXTEST(one_element)
     hxq_close(db);
 }
 
+/* ---- rows per element --------------------------------------------------------------------------- */
+
+HXTEST(rows_per_element)
+{
+    static const struct
+    {
+        const char *q, *want;
+    } cases[] = {
+        { "group by tags[*] select count(*) as n", /* twice in one: two lines */
+          "{\"n\":3,\"tags[*]\":\"a\"};{\"n\":2,\"tags[*]\":\"b\"};" },
+        { "group by tags[*] as tag select count(*) as n order by n",
+          "{\"n\":2,\"tag\":\"b\"};{\"n\":3,\"tag\":\"a\"};" },
+        { "group by items[*].sku as s select sum(items[*].p * items[*].q) as r",
+          "{\"r\":3,\"s\":\"x\"};{\"r\":20,\"s\":\"y\"};" },
+        { "group by items[*].sku as s select sum(items[*].p) as r having s = \"y\"",
+          "{\"r\":5,\"s\":\"y\"};" },
+        { "group by items[*].sku select sum(items[*].p) as r having items[*].sku = \"y\"",
+          "{\"r\":5,\"items[*].sku\":\"y\"};" },
+        { "group by tags[*] select count(*) as n having length(tags[*]) + n > 3",
+          "{\"n\":3,\"tags[*]\":\"a\"};" },
+        { "group by items[*].q select count(*) as n having items[*].q > n * 3", /* two fields */
+          "{\"n\":1,\"items[*].q\":4};" },
+        { "group by tags[*] select tags[*] as t, count(*) as n order by tags[*] desc limit 1",
+          "{\"n\":2,\"t\":\"b\"};" },
+        /* the document's values, in each of its lines */
+        { "group by k select count(*) as n, sum(k) as s each(tags)",
+          "{\"k\":1,\"n\":3,\"s\":3};{\"k\":2,\"n\":2,\"s\":4};" },
+        { "select count(*) as n, count(distinct k) as d, max(tags[*]) as m",
+          "{\"d\":2,\"m\":\"b\",\"n\":5};" },
+        /* the filter chooses documents, each() lines */
+        { "tags[*] = \"b\" select count(*) as n each(tags)", "{\"n\":5};" },
+        { "select count(*) as n each(tags, @ = \"b\")", "{\"n\":2};" },
+        { "select sum(items[*].p) as s each(items, q > 1 and p < 5)", "{\"s\":1};" },
+        { "k = 9 select count(*) as n each(tags)", "{\"n\":0};" },
+        { "each(none) group by k select count(*) as n", "" },
+        /* projections: a row per line */
+        { "k < 3 select k, tags[*] as t order by tags[*], k desc",
+          "{\"k\":2,\"t\":\"a\"};{\"k\":1,\"t\":\"a\"};{\"k\":1,\"t\":\"a\"};{\"k\":2,\"t\":\"b\"};"
+          "{\"k\":1,\"t\":\"b\"};" },
+        { "select k, tags[*] as t order by k limit 2 offset 1", /* (ties: by place) */
+          "{\"k\":1,\"t\":\"b\"};{\"k\":1,\"t\":\"a\"};" },
+        { "select items[*].p + k as v order by items[*].p + k desc", "{\"v\":7};{\"v\":4};{\"v\":2};" },
+        { "select items[*].none as v, k order by items[*].p limit 1", "{\"k\":1};" },
+        { "select items[*] as i each(items, p = 5)", "{\"i\":{\"p\":5,\"q\":4,\"sku\":\"y\"}};" },
+        { "k = 1 select tags[*]", "{\"tags[*]\":\"a\"};{\"tags[*]\":\"b\"};{\"tags[*]\":\"a\"};" },
+        { "select k as k each(tags, @ = \"b\") order by k", "{\"k\":1};{\"k\":2};" },
+        { "k = 3 select k, tags[*]", "" }, /* no elements, no rows */
+        /* names, as ever */
+        { "each = 1 select k", "{\"k\":4};" },
+        { "k = 4 group by each select count(*) as n", "{\"n\":1,\"each\":1};" },
+    };
+    hxq_db *db = open_ram();
+    hxq_docs *d = docs_of(db);
+    hxq_query *q = NULL;
+    hxq_cursor *c1 = NULL, *c2 = NULL;
+    const void *id, *doc;
+    uint32_t idlen;
+    size_t k, len;
+    char seen[64] = "";
+    int i;
+    putj(d, "o", "o1", "{\"k\":1,\"tags\":[\"a\",\"b\",\"a\"],\"items\":[{\"sku\":\"x\",\"p\":1,\"q\":3}]}");
+    putj(d, "o", "o2", "{\"k\":2,\"tags\":[\"b\",\"a\"],\"items\":[{\"sku\":\"y\",\"p\":5,\"q\":4},"
+                       "{\"p\":2,\"sku\":7}]}");
+    putj(d, "o", "o3", "{\"k\":3,\"tags\":[],\"items\":{\"sku\":\"x\"}}");
+    putj(d, "o", "o4", "{\"k\":4,\"tags\":\"a\",\"each\":1}");
+    HXREQUIRE_EQ_INT(hxq_doc_delete(d, "o", "o2", 2), HXQ_OK); /* (o2 written last) */
+    putj(d, "o", "o2", "{\"k\":2,\"tags\":[\"b\",\"a\"],\"items\":[{\"sku\":\"y\",\"p\":5,\"q\":4}]}");
+    for (k = 0; k < sizeof cases / sizeof cases[0]; k++) {
+        if (strstr(cases[k].q, "items[*].p + k"))
+            putj(d, "o", "o5", "{\"k\":2,\"items\":[{\"p\":2}]}");
+        if (strcmp(rows(d, "o", cases[k].q), cases[k].want) != 0)
+            hxtests_note("for \"%s\"", cases[k].q);
+        HXCHECK_EQ_STR(result, cases[k].want);
+        hxq_doc_delete(d, "o", "o5", 2);
+    }
+    /* the ids: the document's, on each of its rows; two cursors of one
+     * query, a step each in turn, keep to their own lines */
+    HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_field(q, "tags[*]", "t"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_order(q, "k", 0), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_each(q, "tags", hxq_q_all(q, NULL, 0)), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_open(d, "o", q, &c1), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_open(d, "o", q, &c2), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_each(q, "tags", 0), HXQ_E_BUSY);
+    HXCHECK_EQ_INT(hxq_cursor_next(c2, NULL, NULL, NULL, NULL), HXQ_OK);
+    for (i = 0; i < 5; i++) {
+        char *json = NULL;
+        HXREQUIRE_EQ_INT(hxq_cursor_next(c1, &id, &idlen, &doc, &len), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &json, NULL), HXQ_OK);
+        sprintf(seen + strlen(seen), "%.*s%c,", (int)idlen, (const char *)id, json[6]);
+        hxq_doc_free(d, json);
+        HXCHECK_EQ_INT(hxq_cursor_next(c2, NULL, NULL, NULL, NULL), i < 4 ? HXQ_OK : HXQ_NOT_FOUND);
+    }
+    HXCHECK_EQ_STR(seen, "o1a,o1b,o1a,o2b,o2a,");
+    hxq_cursor_close(c1);
+    hxq_cursor_close(c2);
+    /* refused at the open, or where they are given */
+    HXCHECK_EQ_INT(hxq_query_each(q, "tags[*]", hxq_q_all(q, NULL, 0)), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_each(q, "@", hxq_q_all(q, NULL, 0)), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_each(q, NULL, hxq_q_all(q, NULL, 0)), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_each(q, "tags", HXQ_QN_ERROR), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_each(NULL, "tags", 0), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_update(d, "o", q, NULL, NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_status(q), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_field(q, "items[*].p", "p"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_open(d, "o", q, &c1), HXQ_E_INVALID); /* two arrays */
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_each(q, "tags", hxq_q_all(q, NULL, 0)), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_open(d, "o", q, &c1), HXQ_E_INVALID); /* no rows */
+    HXCHECK_EQ_INT(hxq_query_unset(q, "k"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_update(d, "o", q, NULL, NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_doc_update(d, "o", "o1", 2, q, 0, NULL), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
+    HXCHECK(hxq_query_set(q, "a", hxq_x_neg(q, hxq_x_path(q, "tags[*]"))) != HXQ_OK);
+    HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
 /* ---- updates ------------------------------------------------------------------------------------- */
 
 /* The update text on the document "x" of a collection holding json alone:
@@ -1640,7 +1792,7 @@ HXTEST(updates)
 
 HXTEST(update_errors_say_where)
 {
-#define ONLY "'@' only inside any() or a pull's condition"
+#define ONLY "'@' only inside any(), each() or a pull's condition"
 #define VERBS "expected 'set', 'unset', 'push', 'add' or 'pull'"
 #define SECOND "a second action on this path, or inside it"
     static const struct
@@ -1697,6 +1849,7 @@ HXTEST(update_errors_say_where)
         { "set a = 1 limit 3 where b = 1", 18, "expected 'order by', 'limit' or 'offset'" },
         { "set a = 1 limit 3 limit 4", 18, "a second 'limit'" },
         { "set a = 1 group by b", 10, "an update gives no rows" },
+        { "set a = 1 each(t)", 10, "an update gives no rows" },
         { "set a = 1 select b", 10, "an update gives no rows" },
         { "unset a where b = 1 having b = 1", 20, "an update gives no rows" },
         { "b = 1 set a = 1", 6,
@@ -1761,6 +1914,7 @@ HXTEST(random_bytes_and_token_soup, .timeout_ms = 120000)
         "+", "-", "*", "/", "%", "abs(", "lower(", "coalesce(", "a + 1", "-(", "1-2", "-a",
         "length(s)", "(a)", "a%2",
         "any(t, ", "@", "any(a, @ = 1)", "@.v", "pull t (@ = 1)",
+        "each(t)", "each(t, @ > 1)", "group by t[*]", "select t[*].v",
         "set", "unset a", "push t 1", "add", "pull", "where", "set b = 1", "set b =", ", c = 2",
     };
     counting c;

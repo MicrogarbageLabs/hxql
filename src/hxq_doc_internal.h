@@ -511,6 +511,16 @@ hxq_qn hxq__x_path(hxq_query *q, const char *path, size_t plen, size_t *path_err
 
 /* hxq_q_elem with the path as path[0..plen). */
 hxq_qn hxq__q_elem(hxq_query *q, const char *path, size_t plen, hxq_qn f, size_t *path_err);
+/* Rows per element (milestone 64). each_n: hxq_query_each with the path as
+ * path[0..plen). bad_star: the first path of the rows (or of a projection's
+ * order) whose [*] names no line's element (NULL: none), *why 1 of another
+ * array, 2 with a second [*], 3 an order's with no rows per element.
+ * has_rows: groups, aggregates or items? path_of: an XPATH node's path. */
+hxq_status hxq__query_each_n(hxq_query *q, const char *path, size_t plen, hxq_qn f,
+                             size_t *path_err);
+const hxq_path *hxq__query_bad_star(const hxq_query *q, int *why);
+int hxq__query_has_rows(const hxq_query *q);
+const hxq_path *hxq__query_path_of(const hxq_query *q, hxq_qn x);
 /* hxq_query_order with the path as text[0..plen). */
 /* Aggregates, for the QL: paths and names with lengths (*path_err
  * (size_t)-1: the name was refused, not the path); is a name taken; the

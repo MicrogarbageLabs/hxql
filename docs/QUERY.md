@@ -86,7 +86,9 @@ right after `count(` with a path after it (`count(distinct)` and
 `count(distinct.x)` count a field called `distinct`). Anywhere else each
 is a name (`group = 1`, `select > 2`, `having = 1` and `count = 3`
 compare fields). The functions' names (`abs`, `lower`, ...) are words
-only right before `(` (blanks between allowed), and so is `any`; a name
+only right before `(` (blanks between allowed), and so is `any`; `each`
+begins a clause only before `(` where a clause may begin, or at the very
+start; any other name
 before `(` that is no function is an error (`no such function`). A query whose only clause would be a `having` at the
 start writes another clause first, as their order is free.
 
@@ -115,6 +117,7 @@ clause     = "order" "by" key { "," key }
            | "group" "by" group { "," group }
            | "select" item { "," item }
            | "having" filter
+           | "each" "(" path [ "," filter ] ")"               (rows per element)
 key        = expr [ "asc" | "desc" ]
 group      = path | expr "as" name                           (a path too, named)
 item       = path [ "as" name ] | agg [ "as" name ]          (agg of a path, or *)
@@ -192,13 +195,12 @@ index    = "0" | digit1-9 { digit }                        (at most 2^32 - 1)
 `tags[*]`, `items[*].price`, `m[*][*]`. No blanks inside a path. `[*]` is
 each element of an array (Filters, below), and `@` the element an `any`
 is at: `@`, `@.a` (the same as `a` there), `@[0]`; anywhere but in an
-`any` or a pull's condition it is an error, and a field so named is
-`"@"`. Only a filter takes a path
-with it: in `order by`, `group by`, `select` and `having` it is an error
-("[*] only in a filter", "[*] not in having"), and so it is from the C
-builders (`HXQ_E_INVALID`). A quoted `"[*]"` is a field so named. A quoted segment takes any bytes (it is how a reserved word,
-or a name with `.` or blanks in it, is written); only `\"` and `\\` are
-escapes there.
+`any`, an `each` or a pull's condition it is an error, and a field so
+named is `"@"`. In a filter, a condition on a path with `[*]` is about any
+of them; in `group by` and `select` it makes rows per element ("Rows per
+element", below). A quoted `"[*]"` is a field so named. A quoted segment
+takes any bytes (it is how a reserved word, or a name with `.` or blanks
+in it, is written); only `\"` and `\\` are escapes there.
 
 ### Literals
 
@@ -328,7 +330,8 @@ the path is); a value or parameter, itself.
   when some price is greater, the other side computed once. Inside
   arithmetic or a function it is an error (`[*] not in an expression`):
   `items[*].price * items[*].qty` would pair any price with any quantity,
-  not one item's; and so is `[*]` on both sides (`[*] on one side
+  not one item's (inside an `any`, `price * qty` is one item's, and in rows
+  per element, below, that very expression is); and so is `[*]` on both sides (`[*] on one side
   only`).
 * **Orders**: `order by e` orders by `e`'s value as by a path's, missing
   first.
@@ -497,6 +500,47 @@ row of a query without `order by`, go by their group values (in
 groups come in an index's order (section 5): then one group's values at
 a time.
 
+### Rows per element
+
+```
+group by tags[*] select count(*) as posts order by posts desc
+kind = "order" group by items[*].sku select sum(items[*].price * items[*].qty) as revenue
+select name, items[*].sku as sku order by items[*].price desc limit 10
+group by items[*].sku select sum(items[*].qty) as n each(items, price > 100)
+```
+
+A path with `[*]` in `group by` or `select` **unwinds** its array: the
+rows are computed from one **line** for each element of the array in each
+matching document, instead of one for the document.
+
+* In a line, **every path with `[*]` is of the same element**: its value
+  is the one value the rest of the path has there, or missing. So it goes
+  anywhere a path does, in expressions and aggregates too, and
+  `items[*].price * items[*].qty` is one item's. A path without `[*]` is
+  the document's, the same in each of its lines: `sum(total)` adds a
+  document's `total` once per element.
+* **One array a query**: all those paths have the same steps before their
+  `[*]` (`one array at a time`), and no second `[*]` (`only one [*] in a
+  row's path`).
+* **A document with no element there gives no line**: its array empty,
+  missing, or not an array. Equal elements are lines of their own: `["a",
+  "a"]` counts twice.
+* **The filter chooses documents**, before any is unwound:
+  `items[*].price > 100 group by items[*].sku` counts every item of each
+  document that has a dear one.
+* **`each(p, f)` chooses lines**: only elements of the array at `p` that
+  satisfy `f`, a filter as `any`'s, its paths starting at the element.
+  `each(p)` takes every one, and unwinds a query with no `[*]` in its rows
+  (`select count(*) each(items)`). `p` has no `[*]`; a query has one
+  `each` at most, and needs `group by` or `select` for it.
+* **A projection** gives a row for each line, with its document's id. Its
+  `order by` may then use `[*]` paths of the array (elsewhere: `[*] in
+  order by needs rows per element`); ties go by id, then by the element's
+  place. `limit` and `offset` count rows.
+* **An aggregate query** groups lines as it does documents. A group path
+  with `[*]` names its field by its text (`tags[*]`), and `having` and the
+  rows' `order by` name it by the same path.
+
 ### Nesting
 
 A filter is a tree. A comparison, `in` or `exists` is one level above its
@@ -573,7 +617,8 @@ written with `[*]` does: `any(items, sku = "x" and qty > 2)` reads an index
 of `items[*].sku`. All of them are of one element, so **its ranges on one
 path are combined**: `any(t, @ >= 10 and @ < 20)` reads only the keys from
 10 to 20, where `t[*] >= 10 and t[*] < 20` reads every one from 10 on.
-Ranges of two `any`s, or of one and a condition outside, are not combined:
+The conditions of an `each(p, f)` are used as those of an `any(p, f)`: a
+document no element of which satisfies `f` gives no line. Ranges of two `any`s, or of one and a condition outside, are not combined:
 the first alone (with those of its `any`) narrows what is read.
 
 **Expressions**: a comparison of a path with an expression of values and
@@ -641,6 +686,10 @@ nothing: `select max(t) * 2 as m` reads the end of an index on `t`):
   with nothing read. With a clock, its count holds expired documents,
   so every one is read.
 
+A query with rows per element uses an index only to find its documents (and
+a projection's for the order of a path without `[*]`), never in these
+ways: an index has one entry for a document's equal elements.
+
 A document snapshot's query never reads an index's end or order: the
 documents changed since come after the index's, out of its order.
 
@@ -691,6 +740,7 @@ identical results (the tests check this on random queries):
 | `max(t) - min(t) as w`              | `hxq_query_selectx(q, hxq_x_arith(q, HXQ_SUB, hxq_x_agg(q, HXQ_AGG_MAX, t), hxq_x_agg(q, HXQ_AGG_MIN, t)), "w")` |
 | `count(*)` in an expression         | `hxq_x_agg(q, HXQ_AGG_COUNT, -1)`                          |
 | `group by floor(t / 60) as m`       | `hxq_query_groupx(q, hxq_x_fn(q, HXQ_FN_FLOOR, ...), "m")` |
+| `each(items, price > 5)`            | `hxq_query_each(q, "items", hxq_q_cmp(q, "price", HXQ_GT, hxq_v_int(5)))` |
 | `having n > 1`                      | `hxq_query_having(q, hxq_q_cmp(q, "n", HXQ_GT, hxq_v_int(1)))` |
 
 The builders also have `hxq_q_all` / `hxq_q_any` (an and / or of a list,

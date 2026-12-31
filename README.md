@@ -265,6 +265,12 @@ one.
   `items[*].sku = "x" and items[*].qty > 2` may be met by two; `@` is the
   element itself (`any(scores, @ >= 5 and @ < 7)`). A multikey index on
   `items[*].sku` or `scores[*]` answers it (`hxq_q_elem` in C).
+* **Rows per element.** `group by tags[*] select count(*)` counts tags,
+  not documents, and `group by items[*].sku select sum(items[*].price *
+  items[*].qty) as revenue` adds up each item: a `[*]` path in the rows
+  makes a line per element, in which every such path is of that element.
+  `each(items, price > 100)` keeps only those elements
+  ([examples/doc_orders.c](examples/doc_orders.c)).
 * **Change documents in place.** `set n = n + 1, unset draft, add tags
   "new" where price < 20` is an update: actions (`set`, `unset`, `push`,
   `add`, which is push unless it is there, and `pull`, of a value or of

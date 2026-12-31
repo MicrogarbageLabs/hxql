@@ -216,8 +216,20 @@ static void w_text(wbuf *w, const char *s)
 /* Paths of an element of t, in any(t, ...) (milestone 63; qm_elems). */
 #define EPATH (NPATH + NSTAR)
 #define NELEM 5
-static const char *const paths[EPATH + NELEM] = { "a", "b", "n.x", "c", "t[*]", "t[*].v",
-                                                  "@", "@.v", "v", "w", "@.w" };
+#define WPATH (EPATH + NELEM) /* t[*].w, in rows per element (milestone 64) */
+static const char *const paths[WPATH + 1] = { "a", "b", "n.x", "c", "t[*]", "t[*].v",
+                                                  "@", "@.v", "v", "w", "@.w", "t[*].w" };
+
+/* With qm_line_names, a path as a document made of one line has it: the
+ * element is its field l (tests/query.c, rows_are_those_of_lines). */
+static int qm_line_names;
+static int gen_lines; /* drawing the rows of such a query: paths of t[*] too */
+static const char *path_name(int i)
+{
+    static const char *const l[WPATH + 1 - NPATH] = { "l", "l.v", "l", "l.v", "l.v",
+                                                      "l.w", "l.w", "l.w" };
+    return qm_line_names && i >= NPATH ? l[i - NPATH] : paths[i];
+}
 
 /* With qm_arrays, documents may have t: an array of values, an array of
  * maps {"v": value} (or {}), or a value that is not an array; filters
@@ -296,6 +308,24 @@ static void qm_fill(mdoc *m)
     }
 }
 
+/* Element k of t. */
+static void qm_elem(const mdoc *m, int k, wbuf *w)
+{
+    if (m->tkind == 1) {
+        w_value(w, m->t[k]);
+        return;
+    }
+    w_head(w, 5, (uint64_t)(m->t[k] >= 0) + (m->w[k] >= 0));
+    if (m->w[k] >= 0) {
+        w_text(w, "w");
+        w_value(w, m->w[k]);
+    }
+    if (m->t[k] >= 0) {
+        w_text(w, "v");
+        w_value(w, m->t[k]);
+    }
+}
+
 /* A document, as CBOR (deliberately not canonical: wide heads). */
 static void qm_encode(const mdoc *m, wbuf *w)
 {
@@ -309,21 +339,8 @@ static void qm_encode(const mdoc *m, wbuf *w)
             w_value(w, m->t[0]);
         } else {
             w_head(w, 4, (uint64_t)m->nt);
-            for (k = 0; k < m->nt; k++) {
-                if (m->tkind == 1) {
-                    w_value(w, m->t[k]);
-                    continue;
-                }
-                w_head(w, 5, (uint64_t)(m->t[k] >= 0) + (m->w[k] >= 0));
-                if (m->w[k] >= 0) {
-                    w_text(w, "w");
-                    w_value(w, m->w[k]);
-                }
-                if (m->t[k] >= 0) {
-                    w_text(w, "v");
-                    w_value(w, m->t[k]);
-                }
-            }
+            for (k = 0; k < m->nt; k++)
+                qm_elem(m, k, w);
         }
     }
     if (m->nkind) { /* written first: the store sorts the keys */
@@ -411,7 +428,9 @@ static hxq_qn gen_x(hxq_query *q, int depth, int konst, int *x)
     if (depth == 0 || r < 4) {
         if (!konst && rnd() % 2) {
             e->kind = X_PATH;
-            e->path = in_elem ? EPATH + 1 + (int)(rnd() % (NELEM - 1)) : (int)(rnd() % NPATH);
+            e->path = in_elem ? EPATH + 1 + (int)(rnd() % (NELEM - 1))
+                      : gen_lines && rnd() % 2 ? (rnd() % 2 ? NPATH + 1 : WPATH)
+                                               : (int)(rnd() % NPATH);
             return hxq_x_path(q, paths[e->path]);
         }
         e->kind = X_LIT;
@@ -480,7 +499,7 @@ static void render_x(int x, int cstart, char *out, size_t cap, size_t *at)
     }
     switch (e->kind) {
     case X_PATH:
-        PUT("%s", paths[e->path]);
+        PUT("%s", path_name(e->path));
         return;
     case X_COL:
         PUT("%s", qm_colname(e->path));
@@ -878,7 +897,7 @@ static void render(int i, char *out, size_t cap, size_t *at)
         PUT(")");
         return;
     case M_EXISTS:
-        PUT("exists( %s )", paths[x->path]);
+        PUT("exists( %s )", path_name(x->path));
         return;
     case M_CMPX:
         render_x(x->xl, 1, out, cap, at);
@@ -890,7 +909,7 @@ static void render(int i, char *out, size_t cap, size_t *at)
         if (x->kind == M_INX)
             render_x(x->xl, 1, out, cap, at);
         else
-            PUT("%s", paths[x->path]);
+            PUT("%s", path_name(x->path));
         PUT(" in [");
         for (k = 0; k < x->nv; k++) {
             if (param_of[i][k])
@@ -901,7 +920,7 @@ static void render(int i, char *out, size_t cap, size_t *at)
         PUT("]");
         return;
     default:
-        PUT("%s%s", paths[x->path], op_ql[x->op]);
+        PUT("%s%s", path_name(x->path), op_ql[x->op]);
         if (param_of[i][0])
             PUT(" ?%d", param_of[i][0]);
         else
