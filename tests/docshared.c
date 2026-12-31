@@ -36,6 +36,8 @@ static const char *test_path(const char *name)
     return path_buf;
 }
 
+static uint32_t with_format; /* hxq_options.format */
+
 static hxq_status open_both(const char *p, uint32_t flags, const hxq_allocator *a,
                             hxq_db **db, hxq_docs **d)
 {
@@ -45,6 +47,7 @@ static hxq_status open_both(const char *p, uint32_t flags, const hxq_allocator *
     o.crypto = test_key;
     o.flags = flags;
     o.alloc = a;
+    o.format = with_format;
     s = hxq_open(p, &o, db);
     if (s != HXQ_OK)
         return s;
@@ -315,7 +318,8 @@ static uint32_t rnd(void)
 static int loaded_runs, compared_ix, at_once, at_once_ix, updates;
 
 /* wide: compound and multikey indexes too (10.0, which saves them as 7.0
- * does), and documents with an array t */
+ * does), and documents with an array t; 2: and 12.0's, on expressions and
+ * of part of a collection */
 static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions)
 {
     (void)compactions; /* none on Windows */
@@ -323,13 +327,18 @@ static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions
     int synced = 1, compacted = 0, fresh = 0, kept = 0, refresh_next = 0;
     static char at_sync[1 << 15];
     static const char *const colls[3] = { "c", "d", "e" };
-    static const char *const paths[6] = { "n", "s", "n, s", "s, n", "t[*]", "s, t[*]" };
+    static const char *const paths[10] = {
+        "n", "s", "n, s", "s, n", "t[*]", "s, t[*]",
+        "n where n >= 10 and n < 30", "upper(s), n % 7", "s where s = \"b\"", "t[*] where n > 5 + 5",
+    };
+    const uint32_t npaths = wide == 2 ? 10 : wide ? 6 : 2;
     const char *p = test_path("docshared3.db");
     hxq_db *wdb = NULL, *rdb = NULL;
     hxq_docs *w = NULL, *r = NULL;
     int step, in_txn = 0;
 
     rng = seed;
+    with_format = wide == 2 ? 12 : 0;
     HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_CREATE | save, NULL, &wdb, &w), HXQ_OK);
     strcpy(at_sync, view(w));
     HXREQUIRE_EQ_INT(open_both(p, HXQ_OPEN_SHARED, NULL, &rdb, &r), HXQ_OK);
@@ -372,9 +381,9 @@ static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions
             hxq_status s = hxq_doc_delete(w, c, id, (uint32_t)strlen(id));
             HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
         } else if (k < 65) {
-            HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % (wide ? 6 : 2)]), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_index_create(w, c, paths[rnd() % npaths]), HXQ_OK);
         } else if (k < 67) {
-            hxq_status s = hxq_index_drop(w, c, paths[rnd() % (wide ? 6 : 2)]);
+            hxq_status s = hxq_index_drop(w, c, paths[rnd() % npaths]);
             HXREQUIRE(s == HXQ_OK || s == HXQ_NOT_FOUND);
         } else if (k < 68) {
             hxq_status s = hxq_coll_drop(w, c);
@@ -449,6 +458,7 @@ static void random_run(uint32_t seed, int wide, int *refreshes, int *compactions
     HXCHECK_EQ_STR(view(r), at_sync);
     close_both(rdb, r);
     close_both(wdb, w);
+    with_format = 0;
 }
 
 static void random_runs_against_the_writer_body(void)
@@ -456,7 +466,7 @@ static void random_runs_against_the_writer_body(void)
     int refreshes = 0, compactions = 0;
     uint32_t seed;
     for (seed = 1; seed <= 8; seed++)
-        random_run(seed * 2654435761u, seed > 6, &refreshes, &compactions);
+        random_run(seed * 2654435761u, seed > 6 ? (int)seed - 6 : 0, &refreshes, &compactions);
     hxtests_note("%d refreshes checked, %d compactions under the reader", refreshes,
                  compactions);
     hxtests_note("%d refreshes after a compaction loaded saved indexes, %d compared with "

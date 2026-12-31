@@ -275,7 +275,7 @@ static hxq_status coll_copy(hxq_docs *d, const collection *c, collection *o)
         hxq_status s;
         memset(x, 0, sizeof *x);
         o->nix = i + 1; /* so that hxq__docs_ix_free frees it */
-        s = hxq__ix_decl(d->mem, c->ix[i].text, c->ix[i].tlen, x, NULL);
+        s = hxq__ix_decl(d, c->ix[i].text, c->ix[i].tlen, x, NULL);
         if (s != HXQ_OK)
             return s; /* it parsed when it was declared: only NOMEM */
         x->unique = c->ix[i].unique;
@@ -577,7 +577,7 @@ static hxq_status section_load(hxq_docs *d, uint64_t off, uint32_t len)
             hxq__cindex *x = &c->ix[c->nix];
             size_t used;
             memset(x, 0, sizeof *x);
-            s = hxq__ix_decl_cbor(d->mem, p + at, len - at, &used, x);
+            s = hxq__ix_decl_cbor(d, p + at, len - at, &used, x);
             if (s != HXQ_OK)
                 break;
             at += used;
@@ -1212,7 +1212,7 @@ static hxq_status index_decl(hxq_docs *d, const char *paths, hxq__cindex *x)
     memset(x, 0, sizeof *x);
     if (!paths)
         return HXQ_E_INVALID;
-    return hxq__ix_decl(d->mem, paths, strlen(paths), x, NULL);
+    return hxq__ix_decl(d, paths, strlen(paths), x, NULL);
 }
 
 static hxq_status index_create(hxq_docs *docs, const char *coll, const char *paths,
@@ -1243,9 +1243,11 @@ static hxq_status index_create(hxq_docs *docs, const char *coll, const char *pat
         return HXQ_E_INVALID; /* (a multikey unique index: not in this phase) */
     }
     if ((hxq__ix_wide(&t) && hxq__db_major(docs->db) < HXQ_FORMAT_INDEXES) ||
-        (t.multi && hxq__db_major(docs->db) < HXQ_FORMAT_MULTIKEY)) {
+        (t.multi && hxq__db_major(docs->db) < HXQ_FORMAT_MULTIKEY) ||
+        (t.q && hxq__db_major(docs->db) < HXQ_FORMAT_EXPR_IX)) {
         hxq__ix_decl_free(docs->mem, &t);
-        return HXQ_E_FORMAT; /* several paths, or unique: 9.0; [*]: 10.0 */
+        return HXQ_E_FORMAT; /* several paths, or unique: 9.0; [*]: 10.0; an
+                                expression, or a filter: 12.0 */
     }
     s = coll_make(docs, coll, nlen, &idx, &made);
     if (s != HXQ_OK) {

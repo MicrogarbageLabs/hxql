@@ -27,9 +27,11 @@
 
 #define NS 10    /* "s": documents s0..s9, {"v": n} */
 #define MAXC 160 /* a canonical document */
-#define NIXP 3
+#define NIXP 7
 
-static const char *const ixpaths[NIXP] = { "a", "b", "n.x" };
+static const char *const ixpaths[NIXP] = {
+    "a", "b", "n.x", "b where a >= 2", "coalesce(a, 0), b", "a + 1", "n.x where exists(n.x)",
+};
 
 typedef struct world
 {
@@ -251,20 +253,12 @@ static const char *run_snap(hxq_dsnap *ds, const char *coll, hxq_query *q, int s
     return drain(cur, s, sort);
 }
 
-/* The database's own queries build its declared indexes (as they are
- * now): snapshot queries may then use them. */
+/* The database's declared indexes built (as they are now, as its own
+ * queries would): snapshot queries may then use them. */
 static void build_indexes(hxq_docs *d, const world *w)
 {
-    int k;
-    for (k = 0; k < w->nix; k++) {
-        hxq_query *q = NULL;
-        hxq_cursor *cur = NULL;
-        HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);
-        HXREQUIRE_EQ_INT(hxq_query_order(q, ixpaths[w->ix[k]], 0), HXQ_OK);
-        HXREQUIRE_EQ_INT(hxq_query_open(d, "r", q, &cur), HXQ_OK);
-        hxq_cursor_close(cur);
-        HXREQUIRE_EQ_INT(hxq_query_free(q), HXQ_OK);
-    }
+    if (w->nix)
+        HXREQUIRE_EQ_INT(hxq_index_build(d, "r"), HXQ_OK);
 }
 
 static int id_cmp(const mdoc *a, const mdoc *b)
@@ -632,6 +626,7 @@ static hxq_db *open_ram(const hxq_allocator *a)
     hxq_options_init(&o);
     o.crypto = test_key;
     o.flags = HXQ_OPEN_RAM;
+    o.format = 12;
     o.alloc = a;
     o.checkpoint_bytes = 8192;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
@@ -990,7 +985,7 @@ HXTEST(rules)
         size_t n = 0;
         hxq_status s;
         int built = 0;
-        HXREQUIRE_EQ_INT(hxq_docs_compact(d), HXQ_OK); /* (unbuilds them all) */
+        hxq__docs_ix_unbuild(d);
         HXREQUIRE_EQ_INT(hxq_index_create(d, "r", "b"), HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_docs_snapshot(d, &ds), HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_query_new(d, &q), HXQ_OK);

@@ -184,6 +184,17 @@ its milestones in order, one commit each.
   cursor before anything is computed (`line_set`): two cursors of a query
   each have theirs. No aggregate's index plan when a query unwinds
   (`tests/dindex.c`).
+- Indexes on expressions and of part of a collection (format 12.0,
+  milestone 65; `hxq_options.format = 12`): a declaration keeps a small
+  query of its own (`hxq__cindex.q`: its expressions, its filter), evaluated
+  by `hxq__query_key` and `_holds`; what they give is in saved indexes, so
+  the rules of `docs/QUERY.md` for them are part of the format. 12.0 is
+  encrypted or not: ask `db->enc` (`hxq__db_encrypted`), never the major.
+  `tests/dindex.c` pins their declarations, entries, plans and what a filter
+  implies (every pair of comparisons), and runs random queries on them
+  against an unindexed twin; `docckpt`, `docshared`, `docsnap`, `unique`,
+  `update`, `replica` and `crash` carry them too (entry for entry a
+  build's), and `tests/encrypt.c` every step between formats.
 - `tests/unique.c` covers unique indexes (9.0): random writes against a
   model of which ones a unique index refuses (`HXQ_E_EXISTS`, the store
   and log unchanged), the documents a reference database's that took

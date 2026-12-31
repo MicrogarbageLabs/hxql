@@ -1849,6 +1849,44 @@ HXTEST(expiring_documents)
     HXCHECK_EQ_INT(run(NULL, DB("de3.db"), "check", NULL), 0);
 }
 
+/* --format 12 (milestone 65): indexes on expressions, and of part of a
+ * collection, in a new database and in one that compact converts. */
+HXTEST(format_12_indexes)
+{
+    static const char docs[] = "{\"id\":\"1\",\"doc\":{\"e\":\"Ann@x\",\"on\":true,\"n\":1}}\n"
+                               "{\"id\":\"2\",\"doc\":{\"e\":\"bob@x\",\"on\":false,\"n\":2}}\n"
+                               "{\"id\":\"3\",\"doc\":{\"e\":\"ANN@x\",\"on\":false,\"n\":3}}\n";
+    fresh("f12.db");
+    HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);
+    HXCHECK(strstr(out_buf, "--format N") != NULL);
+    HXREQUIRE_EQ_INT(run(docs, DB("f12.db"), "import", "u", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "index-create", "u", "lower(e)", NULL), 1);
+    HXCHECK(strstr(err_buf, "--format 12") != NULL);
+    HXREQUIRE_EQ_INT(run(NULL, "--format", "12", DB("f12.db"), "compact", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "info", NULL), 0);
+    HXCHECK(strstr(out_buf, "format 12\nencrypted no\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--unique", DB("f12.db"), "index-create", "u", "lower(e)", NULL), 1);
+    HXCHECK(strstr(err_buf, "exists") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--unique", DB("f12.db"), "index-create", "u",
+                       "lower(e) where on = true", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "index-create", "u", "n % 2, n", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "doc-put", "u", "4",
+                       "{\"e\":\"ann@X\",\"on\":true}", NULL), 1);
+    HXCHECK(strstr(err_buf, "exists") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "doc-put", "u", "4",
+                       "{\"e\":\"ann@X\",\"on\":false}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "find", "u",
+                       "lower(e) = \"ann@x\" and on = true", NULL), 0);
+    HXCHECK(strstr(out_buf, "Ann@x") != NULL && strstr(out_buf, "ANN@x") == NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "check", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "index-drop", "u", "lower(e)", NULL), 1);
+    HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "index-drop", "u", "lower( e ) where on=true", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, "--format", "3", DB("f12.db"), "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--format", "13", DB("f12.db"), "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--format", "11", DB("f12.db"), "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--format", NULL), 2);
+}
+
 /* --compound (format 9.0, milestone 53): indexes of several paths; an
  * older database refuses them until a compaction with the flag. */
 HXTEST(compound_indexes)

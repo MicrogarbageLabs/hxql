@@ -71,6 +71,8 @@
     "  index-create COLL PATHS | index-drop COLL PATHS\n"                             \
     "                        PATHS: a path, or several (\"a, b\": --compound)\n"     \
     "                        (a path tags[*]: an entry per element, --compound)\n"  \
+    "                        or expressions (\"lower(email)\"), and then maybe a filter:\n" \
+    "                        only its documents (\"t where open = true\"): --format 12\n" \
     "                        (--unique: no two documents with one value there)\n"  \
     "  export COLL           a collection's documents as JSON lines\n"                \
     "  import COLL           JSON lines from standard input, in one transaction\n"    \
@@ -84,6 +86,7 @@
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
     "            [--clock] [--now T] [--expires T | --ttl N] [--ns NAME]\n"            \
     "            [--save-indexes] [--compound] [--unique] [--id ID [--upsert]]\n"                            \
+    "            [--format N]\n"                                                          \
     "            [--key-file FILE] [--new-key-file FILE]\n"                             \
     "            DATABASE COMMAND [ARGS]\n"                                               \
     "commands:\n"                                                                      \
@@ -128,6 +131,8 @@
     "  [*] (format 10.0: a new database is created so, and compact converts one;\n" \
     "  a 10.0 one has it anyway; a 9.0 one has all but [*])\n"                    \
     "--unique: index-create declares a unique index (9.0)\n"                        \
+    "--format N: a new database is created as format N at least, and compact\n"      \
+    "  converts one to it (12: indexes on expressions, and of part of a collection)\n" \
     "--key-file FILE: the database's key (32 bytes, or 64 hex digits); a new\n"   \
     "  database is created encrypted (format 11.0); a wrong key is an error\n"     \
     "--new-key-file FILE: rekey's new key\n"
@@ -152,6 +157,7 @@ typedef struct cli
     const char *ns;        /* --ns NAME */
     int save_ix;           /* --save-indexes */
     int compound;          /* --compound */
+    uint32_t format;       /* --format N */
     int unique;            /* --unique */
     const char *id;        /* --id ID: update's document */
     int upsert;            /* --upsert */
@@ -725,6 +731,7 @@ static int open_db(cli *c, uint32_t flags)
     o.compress_min = c->compress_min;
     if (c->save_ix && !(o.flags & (HXQ_OPEN_READONLY | HXQ_OPEN_SHARED)))
         o.flags |= HXQ_OPEN_SAVE_INDEXES;
+    o.format = c->format;
     if (c->compound && !(o.flags & (HXQ_OPEN_READONLY | HXQ_OPEN_SHARED)))
         o.flags |= HXQ_OPEN_COMPOUND_INDEXES;
     if (c->has_key && strcmp(c->cmd, "encrypt") != 0) /* (encrypt's is the copy's) */
@@ -878,7 +885,7 @@ static int cmd_info(cli *c)
     if (s != HXQ_OK)
         return fail(c, "info", s);
     fprintf(c->out, "format %u\n", (unsigned)st.format_major);
-    fprintf(c->out, "encrypted %s\n", st.format_major >= 11 ? "yes" : "no");
+    fprintf(c->out, "encrypted %s\n", st.encrypted ? "yes" : "no");
     fprintf(c->out, "keys %llu\n", (unsigned long long)st.keys);
     fprintf(c->out, "log bytes %llu\n", (unsigned long long)st.log_bytes);
     fprintf(c->out, "live bytes %llu\n", (unsigned long long)st.live_bytes);
@@ -1807,8 +1814,9 @@ static int query_ids(cli *c, const char *coll, const char *text, bytes *ids,
 /* The index on path, built by a query ordered by it, gives the same
  * documents in the same order as one ordered first by [0], which no
  * document has (it is a map) and so no index serves: a scan, sorted. A
- * multikey index (a path with [*]) gives no order: built, it is compared
- * entry for entry with one built from the documents. */
+ * multikey index (a path with [*]) gives no order, and one of part of the
+ * collection (with a filter) not all of it: built, it is compared entry
+ * for entry with one built from the documents. */
 static int check_index(cli *c, const char *coll, uint32_t i, const char *path, uint64_t count)
 {
     size_t pl = strlen(path);
@@ -1816,7 +1824,7 @@ static int check_index(cli *c, const char *coll, uint32_t i, const char *path, u
     bytes x, y;
     uint64_t nx = 0, ny = 0;
     int r = 1;
-    if (strstr(path, "[*]")) {
+    if (strstr(path, "[*]") || strstr(path, " where ")) {
         hxq_status s = hxq_index_build(c->docs, coll);
         if (s == HXQ_OK)
             s = hxq_index_check(c->docs, coll, i);
@@ -2399,7 +2407,8 @@ static int run_command(cli *c, char **args, int nargs)
         if (s == HXQ_E_FORMAT)
             fprintf(c->err, "hxql: index-create: an index of several paths, a unique one "
                             "(9.0) or one of [*] (10.0) needs a newer format: compact it "
-                            "with --compound first\n");
+                            "with --compound first (an expression, or a filter: 12.0, "
+                            "--format 12)\n");
         return s == HXQ_OK ? 0 : fail(c, "index-create", s);
     }
     if (is(c, "index-drop"))
@@ -2446,6 +2455,13 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
             c.save_ix = 1;
         else if (strcmp(argv[i], "--compound") == 0)
             c.compound = 1;
+        else if (strcmp(argv[i], "--format") == 0) {
+            uint64_t n;
+            if (i + 1 >= argc || parse_number(argv[i + 1], &n) != 0 || n < 4 || n > 12)
+                return usage(&c, "--format takes a format's number, 4 to 12");
+            c.format = (uint32_t)n;
+            i++;
+        }
         else if (strcmp(argv[i], "--unique") == 0)
             c.unique = 1;
         else if (strcmp(argv[i], "--upsert") == 0)
@@ -2508,6 +2524,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
     r = key_options(&c, argc - i >= 2 ? argv[i + 1] : "");
     if (r)
         return r;
+    if (c.format == 11 && !c.has_key)
+        return usage(&c, "format 11 is encrypted: it needs --key-file");
     if (c.readonly && c.shared)
         return usage(&c, "--readonly or --shared, not both");
     if (c.shared && c.img.block)

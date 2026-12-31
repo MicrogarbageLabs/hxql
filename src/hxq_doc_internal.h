@@ -279,13 +279,21 @@ size_t hxq__dix_count(const hxq__dix *x);
 
 typedef struct hxq__cindex
 {
-    char *text;       /* the paths as declared, NUL-terminated: one path as
-                         written, several joined by ", " */
+    char *text;       /* the declaration, NUL-terminated: its parts as
+                         written, joined by ", ", then " where " and its
+                         filter if it has one */
     size_t tlen;
-    hxq_path *path[HXQ_IX_PATHS]; /* path[0..np) */
+    size_t at[HXQ_IX_PATHS], len[HXQ_IX_PATHS]; /* each part in text */
+    size_t wat, wlen; /* the filter in text (wlen 0: none) */
+    hxq_path *path[HXQ_IX_PATHS]; /* path[0..np): a part's path, or NULL: */
+    int32_t node[HXQ_IX_PATHS];   /* an expression (12.0), that node of q */
     uint32_t np;
+    hxq_query *q;     /* the expressions and the filter (its root); NULL:
+                         neither */
     int unique;       /* (format 9.0) */
     int multi;        /* a path has [*] (format 10.0): an entry per value */
+    int part;         /* it has a filter (12.0): entries only for the
+                         documents that satisfy it */
     hxq__dix *ix;     /* NULL until built */
     int loaded;       /* ix came from a checkpoint's saved entries */
     hxq__dix *mapped; /* ix at the offsets of a compaction's copy, while
@@ -391,27 +399,31 @@ hxq_status hxq__docs_ix_check(hxq_docs *d, hxq__collection *c, uint32_t i);
 /* Declarations. decl: x (zeroed by the caller) from text[0..len), one
  * path or a list of 1 to HXQ_IX_PATHS separated by commas (blanks around
  * them allowed): HXQ_E_INVALID (*err_at the offending byte, if not NULL),
- * HXQ_E_TOO_LARGE for too many paths. decl_cbor: x from the CBOR item at
- * p[0..n) (a text string, one path; or, format 9.0, a map {"paths":
- * [text, ...], "unique": bool}), *used its bytes; HXQ_E_CORRUPT if it is
- * not one. decl_put: x's item appended to b (a text string for one path,
- * not unique; the map else). decl_free: what decl made. same: the same
- * paths in the same order. */
-hxq_status hxq__ix_decl(hxq_mem *mem, const char *text, size_t len, hxq__cindex *x,
+ * HXQ_E_TOO_LARGE for too many paths. A part may be an expression, and
+ * "where" and a filter may follow the last (12.0). decl_cbor: x from the CBOR
+ * item at p[0..n) (a text string, one path; or, format 9.0, a map {"paths":
+ * [text, ...], "where": text (12.0, if it has one), "unique": bool}), *used
+ * its bytes; HXQ_E_CORRUPT if it is not one. decl_put: x's item appended
+ * to b (a text string for one path, not unique; the map else). decl_free:
+ * what decl made. same: the same parts in the same order, and filter. */
+hxq_status hxq__ix_decl(hxq_docs *d, const char *text, size_t len, hxq__cindex *x,
                         size_t *err_at);
-hxq_status hxq__ix_decl_cbor(hxq_mem *mem, const uint8_t *p, size_t n, size_t *used,
+hxq_status hxq__ix_decl_cbor(hxq_docs *d, const uint8_t *p, size_t n, size_t *used,
                              hxq__cindex *x);
 void hxq__ix_decl_put(const hxq__cindex *x, hxq_buf *b);
 void hxq__ix_decl_free(hxq_mem *mem, hxq__cindex *x);
 int hxq__ix_same(const hxq__cindex *a, const hxq__cindex *b);
-/* Is the declaration a 9.0 one (several paths, or unique)? */
+/* Does a document have entries in x (it satisfies its filter, if any)? */
+hxq_status hxq__ix_holds(const hxq__cindex *x, const uint8_t *doc, size_t n, int *holds);
+/* Is the declaration a map (9.0: several paths, or unique; 12.0)? */
 int hxq__ix_wide(const hxq__cindex *x);
-/* The keys of a document's values at x's paths: 16 bytes each, into k. */
+/* The keys of a document's values at x's parts: 16 bytes each, into k (its
+ * filter not asked). HXQ_E_INVALID (malformed), HXQ_E_NOMEM (an expression's). */
 hxq_status hxq__ikeys_doc(const uint8_t *doc, size_t n, const hxq__cindex *x, uint8_t *k);
 /* The keys of a document's entries in x, appended to b in order, each
  * once: one (as hxq__ikeys_doc), or for a multikey index one for each
  * distinct key of the values its [*] path reaches (one with that path
- * missing if none). *count of them; b as it was on a failure (HXQ_E_NOMEM,
+ * missing if none); none if x's filter does not hold. *count of them; b as it was on a failure (HXQ_E_NOMEM,
  * HXQ_E_INVALID). */
 hxq_status hxq__ikeys_all(const uint8_t *doc, size_t n, const hxq__cindex *x, hxq_buf *b,
                           size_t *count);
@@ -566,6 +578,32 @@ hxq_status hxq__query_update_ok(const hxq_docs *docs, const hxq_query *q, int on
 hxq_status hxq__query_act_values(hxq_query *q, const uint8_t *doc, size_t n, hxq_buf *vals);
 /* A pull's condition on the element p[0..n). */
 hxq_status hxq__query_elem(hxq_query *q, int32_t cond, const uint8_t *p, size_t n, int *out);
+/* An index's own query (12.0): its expressions and its filter. new_own: as
+ * hxq_query_new, not one of the caller's (hxq_docs_close does not wait for
+ * it). ql_part: the expression text[0..n) as a node of q, *out; ql_where:
+ * the filter text[0..n) as q's. HXQ_E_INVALID (*err_at the offending byte)
+ * for what does not parse, or an index cannot have: a parameter, [*] or @
+ * in an expression, one with no path, or a path alone (in brackets). */
+hxq_status hxq__query_new_own(hxq_docs *d, hxq_query **out);
+hxq_status hxq__ql_part(hxq_query *q, const char *text, size_t n, int32_t *out, size_t *err_at);
+hxq_status hxq__ql_where(hxq_query *q, const char *text, size_t n, size_t *err_at);
+int hxq__query_part_ok(const hxq_query *q, int32_t node);
+int hxq__query_has_params(const hxq_query *q);
+hxq_mem *hxq__query_mem(const hxq_query *q);
+/* The filter of q on a document; the key of node's value; that value in
+ * the canonical form appended to b (missing: HXQ_NOT_FOUND); whether two
+ * documents give equal values of it (one missing: not). */
+hxq_status hxq__query_holds(hxq_query *q, const uint8_t *doc, size_t n, int *holds);
+hxq_status hxq__query_key(hxq_query *q, int32_t node, const uint8_t *doc, size_t n,
+                          uint8_t k[HXQ_IKEY]);
+hxq_status hxq__query_canon(hxq_query *q, int32_t node, const uint8_t *doc, size_t n,
+                            hxq_buf *b);
+hxq_status hxq__query_same(hxq_query *q, int32_t node, const uint8_t *a, size_t an,
+                           const uint8_t *b, size_t bn, int *same);
+/* Are two expressions, or two filters (of nodes; -1: none), written the
+ * same: the same operators on the same operands in the same order? */
+int hxq__query_same_expr(const hxq_query *a, int32_t i, const hxq_query *b, int32_t j);
+int hxq__query_same_where(const hxq_query *a, const hxq_query *b);
 /* The operands computed before a query runs (its open does it). */
 hxq_status hxq__query_fold(hxq_query *q);
 uint32_t hxq__query_acts(const hxq_query *q);

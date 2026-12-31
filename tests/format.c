@@ -249,7 +249,7 @@ HXTEST(header_versions)
     HXCHECK_EQ_INT(h.flags, 1);
     hxq__put_u32(b + 12, 0);
 
-    hxq__put_u16(b + 8, 12); /* a newer major is refused */
+    hxq__put_u16(b + 8, HXQ_FORMAT_MAJOR_MAX + 1); /* a newer major is refused */
     reseal(b);
     HXCHECK_EQ_INT(hxq__header_decode(b, &h), HXQ_E_FORMAT);
 
@@ -966,6 +966,33 @@ static int counting(void *ctx, void *buf, size_t n)
     while (n--)
         *p++ = counting_next++;
     return 0;
+}
+
+/* Format 12.0's headers: not encrypted, and encrypted (flag 1); an 11.0 one
+ * must have the flag. */
+HXTEST(format_12_headers)
+{
+    static const char *const want[2] = {
+        "4858514c444200010c00000000000000000000000000000000000000bdce9a9b",
+        "4858514c444200010c0000000100000000000000000000000000000043c39669",
+    };
+    int enc, i;
+    for (enc = 0; enc < 2; enc++) {
+        uint8_t h[HXQ_HEADER_SIZE];
+        char hex[2 * HXQ_HEADER_SIZE + 1];
+        hxq_header d;
+        hxq__header_encode_enc(h, 12, 0, enc);
+        for (i = 0; i < HXQ_HEADER_SIZE; i++)
+            sprintf(hex + 2 * i, "%02x", h[i]);
+        HXCHECK_EQ_STR(hex, want[enc]);
+        HXREQUIRE_EQ_INT(hxq__header_decode(h, &d), HXQ_OK);
+        HXCHECK(d.major == 12 && d.minor == 0 && d.enc == enc);
+        hxq__header_encode_enc(h, 11, 0, enc);
+        HXCHECK_EQ_INT(hxq__header_decode(h, &d), enc ? HXQ_OK : HXQ_E_CORRUPT);
+        hxq__header_encode_enc(h, 10, 0, enc);
+        HXREQUIRE_EQ_INT(hxq__header_decode(h, &d), HXQ_OK);
+        HXCHECK_EQ_INT(d.enc, 0);
+    }
 }
 
 HXTEST(encrypted_golden)

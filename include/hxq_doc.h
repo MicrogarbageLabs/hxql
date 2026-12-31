@@ -169,11 +169,18 @@ hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
  * results never depend on it. One path may step into arrays with [*]
  * ("tags[*]", "author, tags[*]": a multikey index, format 10.0): an entry
  * for each distinct value a document has there, used for =, in and
- * ranges, never for an order. The same paths again: HXQ_OK.
+ * ranges, never for an order. In format 12.0 (hxq_options.format) a part
+ * may be an expression ("lower(email)", "sensor, floor(t / 3600)"), used
+ * by queries that write the same one, and a filter may follow the parts
+ * ("t where status = \"open\""): entries only for the documents that
+ * satisfy it, used by queries whose filter implies it (docs/QUERY.md). No
+ * parameters in either, nor [*] in an expression: HXQ_E_INVALID. The same
+ * paths (and filter) again: HXQ_OK.
  * HXQ_E_INVALID for a bad name or path (one path twice, two with [*]),
  * HXQ_E_TOO_LARGE past 4 paths or 32 indexes in a collection,
- * HXQ_E_FORMAT for several paths below format 9.0, or [*] below 10.0
- * (compact with HXQ_OPEN_COMPOUND_INDEXES first). The collection is made
+ * HXQ_E_FORMAT for several paths below format 9.0, [*] below 10.0
+ * (compact with HXQ_OPEN_COMPOUND_INDEXES first), or an expression or a
+ * filter below 12.0. The collection is made
  * if it does not exist.
  */
 hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths);
@@ -183,7 +190,8 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
  * a path with [*]): no two documents of the
  * collection may hold one value at its paths (one combination, for
  * several), by the query's equality (1 and 1.0 are one value; null is a
- * value). A document missing any of the paths is not checked. Every put
+ * value). A document missing any of the paths, or that does not satisfy the
+ * index's filter, is not checked. Every put
  * and insert through the docs handle is checked before anything is
  * written (in a transaction, against its own writes): HXQ_E_EXISTS, and
  * nothing written. An expired document holds its value until it is
@@ -197,12 +205,12 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
 hxq_status hxq_index_create_unique(hxq_docs *docs, const char *coll, const char *paths);
 
 /* Forget the index on paths (the same paths, however written: "a,b" for
- * "a, b"); HXQ_NOT_FOUND if there is none. */
+ * "a, b"; and the same filter); HXQ_NOT_FOUND if there is none. */
 hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *paths);
 
 /* The i-th index of a collection, as its paths were written (one path as
- * declared, several joined by ", "; valid until the next write through
- * this handle). HXQ_NOT_FOUND past the last. */
+ * declared, several joined by ", ", then " where " and its filter; valid
+ * until the next write through this handle). HXQ_NOT_FOUND past the last. */
 hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
                         const char **path);
 
@@ -214,8 +222,8 @@ hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
 #define HXQ_INDEX_UNIQUE 4u /* declared with hxq_index_create_unique */
 
 /* The i-th index of a collection: *flags (0: not built now, not unique) and, built,
- * its *entries (one per document; a multikey index's, one per distinct
- * value of each). Either may be NULL. HXQ_NOT_FOUND past the last. */
+ * its *entries (one per document, of those its filter selects if it has
+ * one; a multikey index's, one per distinct value of each). Either may be NULL. HXQ_NOT_FOUND past the last. */
 hxq_status hxq_index_state(hxq_docs *docs, const char *coll, uint32_t i, uint32_t *flags,
                            uint64_t *entries);
 

@@ -1888,6 +1888,612 @@ HXTEST(multikey_plans)
 
 static char exp_out[16][4096];
 
+/* ---- expressions and partial indexes (format 12.0, milestone 65) ------------------------ */
+
+static hxq_db *open_ram12(void)
+{
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_options_init(&o);
+    o.flags = HXQ_OPEN_RAM;
+    o.format = 12;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    return db;
+}
+
+HXTEST(expression_declarations)
+{
+    hxq_db *db = open_ram12(), *old = open_ram9();
+    hxq_docs *d = docs_of(db), *od = docs_of(old);
+    uint8_t v[256];
+    uint32_t vl = 0;
+    size_t i;
+    static const uint8_t mkey[] = { 0, 'm', 'c' };
+    /* {"indexes": ["a", {"paths": ["lower(s)", "a"], "unique": false},
+     *              {"paths": ["b"], "where": "a > 1", "unique": true}]} */
+    static const char want[] =
+        "\xA1\x67" "indexes\x83\x61" "a"
+        "\xA2\x65" "paths\x82\x68" "lower(s)\x61" "a\x66" "unique\xF4"
+        "\xA3\x65" "paths\x81\x61" "b\x65" "where\x65" "a > 1\x66" "unique\xF5";
+    static const char *const bad[] = {
+        "lower(s", "lower(s))", "lower()", "lower(s, a)", "nosuch(s)", "abs(3) + 4", "coalesce(1, 2)",
+        "a + ?", "a + ?3", "a + t[*]", "lower(@)", "a > 1", "(a > 1)", "(a)", "max(a)", "a +",
+        "a + 1, a + 1", "a + 1, ( a+1 )", "lower(s) lower(s)", "a where", "a where ", "a where b",
+        "a where b > ?", "a where b > 1 order by b", "a where b > 1, c", "a where @ > 1",
+        "where b > 1", "a, where b > 1", "a where b + 1", "a where any(t, @ > ?)",
+        "a where exists(b", "a where t[*] + 1 > 2", "t[*] + 1", "a where b > 1 limit 3",
+    };
+
+    HXCHECK_EQ_UINT(major_of(db), 12);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "lower(s),a"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create_unique(d, "c", " b  where  a > 1 "), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_get(db, mkey, 3, v, sizeof v, &vl), HXQ_OK);
+    HXCHECK(vl == sizeof want - 1 && memcmp(v, want, vl) == 0);
+    HXCHECK_EQ_STR(indexes(d, "c"), "a|lower(s), a|b where a > 1|");
+    /* the same, however written; not the same */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "LOWER( s ) , \"a\""), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create_unique(d, "c", "b WHERE (a > 1)"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "b where a > 1"), HXQ_E_INVALID); /* unique there */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "b where a > 1.0"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "b"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a + b"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "b + a"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "coalesce(a, 0), a-b"), HXQ_OK); /* (a field a-b) */
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "coalesce(a,0) , \"a-b\""), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, t[*] where any(t, @ > 1 and @ < 3 * 4)"), HXQ_OK);
+    HXCHECK_EQ_STR(indexes(d, "c"), "a|lower(s), a|b where a > 1|b where a > 1.0|b|a + b|b + a|"
+                                    "coalesce(a, 0), a-b|a, t[*] where any(t, @ > 1 and @ < 3 * 4)|");
+    for (i = 0; i < sizeof bad / sizeof *bad; i++) {
+        hxq_status s = hxq_index_create(d, "c", bad[i]);
+        if (s != HXQ_E_INVALID)
+            hxtests_note("%s", bad[i]);
+        HXCHECK_EQ_INT(s, HXQ_E_INVALID);
+        HXCHECK_EQ_INT(hxq_index_create(d, "new", bad[i]), HXQ_E_INVALID);
+    }
+    HXCHECK_EQ_INT(hxq_index_create(d, "c", "a, b, c, d, a + 1"), HXQ_E_TOO_LARGE);
+    HXCHECK_EQ_INT(hxq_index_create_unique(d, "c", "t[*] where a > 1"), HXQ_E_INVALID);
+    HXCHECK_EQ_INT(hxq_coll_info(d, "new", NULL), HXQ_NOT_FOUND); /* not made */
+    /* fields called where */
+    HXCHECK_EQ_INT(hxq_index_create(d, "w", "where"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "w", "a, where"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "w", "where where where = 1"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_create(d, "w", "a.where, \" where \""), HXQ_OK);
+    HXCHECK_EQ_STR(indexes(d, "w"), "where|a, where|where where where = 1|a.where, \" where \"|");
+    /* dropped by its text; a filter is part of it */
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "lower(s)"), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "b where a > 2"), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "b where a>1"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "lower (s), a"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_drop(d, "c", "b + a"), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    d = docs_of(db); /* read back */
+    HXCHECK_EQ_STR(indexes(d, "c"), "a|b where a > 1.0|b|a + b|coalesce(a, 0), a-b|"
+                                    "a, t[*] where any(t, @ > 1 and @ < 3 * 4)|");
+    /* below 12.0 */
+    HXCHECK_EQ_INT(hxq_index_create(od, "c", "lower(s)"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_index_create(od, "c", "a where b > 1"), HXQ_E_FORMAT);
+    HXCHECK_EQ_INT(hxq_coll_info(od, "c", NULL), HXQ_NOT_FOUND);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(od), HXQ_OK);
+    hxq_close(db);
+    hxq_close(old);
+}
+
+/* Declarations on disk that no writer makes. */
+HXTEST(bad_expression_declarations_are_corrupt)
+{
+    static const char *const bad[] = {
+        "\xA1\x67" "indexes\x81\x68" "lower(s)", /* an expression is in the map */
+        "\xA1\x67" "indexes\x81\xA2\x65" "paths\x81\x67" "lower(s\x66" "unique\xF4",
+        "\xA1\x67" "indexes\x81\xA3\x65" "paths\x81\x61" "b\x66" "unique\xF4\x65" "where\x65" "a > 1",
+        "\xA1\x67" "indexes\x81\xA3\x65" "paths\x81\x61" "b\x65" "where\x63" "a >\x66" "unique\xF4",
+        "\xA1\x67" "indexes\x81\xA3\x65" "paths\x81\x61" "b\x65" "where\x60\x66" "unique\xF4",
+        "\xA1\x67" "indexes\x81\xA3\x65" "paths\x81\x61" "b\x65" "where\x65" "a > ?\x66" "unique\xF4",
+        "\xA1\x67" "indexes\x81\xA3\x65" "paths\x81\x61" "b\x65" "where\x65" "a > 1\x65" "where\x65" "a > 1",
+        "\xA1\x67" "indexes\x81\xA3\x65" "paths\x81\x61" "b\x65" "where\x01\x66" "unique\xF4",
+        "\xA1\x67" "indexes\x81\xA3\x65" "paths\x81\x64" "t[*]\x65" "where\x65" "a > 1\x66" "unique\xF5",
+        "\xA1\x67" "indexes\x81\xA2\x65" "paths\x81\x6A" "abs(3) + 4\x66" "unique\xF4",
+    };
+    static const uint8_t mkey[] = { 0, 'm', 'c' };
+    size_t i;
+    for (i = 0; i < sizeof bad / sizeof *bad; i++) {
+        hxq_db *db = open_ram12();
+        hxq_docs *d = NULL;
+        hxq_status s;
+        HXREQUIRE_EQ_INT(hxq__put_raw(db, mkey, 3, bad[i], (uint32_t)strlen(bad[i])), HXQ_OK);
+        s = hxq_docs_open(db, &d);
+        if (s != HXQ_E_CORRUPT)
+            hxtests_note("%d", (int)i);
+        HXCHECK_EQ_INT(s, HXQ_E_CORRUPT);
+        hxq_docs_close(d);
+        hxq_close(db);
+    }
+}
+
+/* Entries: only the documents of the filter, kept so by writes. */
+HXTEST(partial_entries)
+{
+    hxq_db *db = open_ram12();
+    hxq_docs *d = docs_of(db);
+    uint64_t n = 9;
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "a where s = \"on\""), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "upper(s), t[*] where a >= 2"), HXQ_OK);
+    putj(d, "c", "p", "{\"a\":1,\"s\":\"on\"}");
+    putj(d, "c", "q", "{\"a\":2,\"s\":\"off\",\"t\":[1,2,1]}");
+    putj(d, "c", "r", "{\"a\":3,\"s\":\"on\"}");
+    putj(d, "c", "s", "{\"s\":\"on\"}");
+    HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
+    HXCHECK_EQ_STR(entries_of(d, "c", 0), "0:00@s 3:bf@p 3:c0@r ");
+    HXCHECK_EQ_STR(entries_of(d, "c", 1), "4:4f/3:bf@q 4:4f/3:c0@q 4:4f/0:00@r ");
+    putj(d, "c", "p", "{\"a\":1,\"s\":\"off\"}"); /* out */
+    putj(d, "c", "q", "{\"a\":2,\"s\":\"on\"}");  /* in; fewer values */
+    putj(d, "c", "r", "{\"a\":1,\"s\":\"on\"}");  /* still in; and out of the other */
+    HXCHECK_EQ_INT(hxq_doc_delete(d, "c", "s", 1), HXQ_OK);
+    HXCHECK_EQ_STR(entries_of(d, "c", 0), "3:bf@r 3:c0@q ");
+    HXCHECK_EQ_STR(entries_of(d, "c", 1), "4:4f/0:00@q ");
+    HXCHECK_EQ_INT(hxq_index_state(d, "c", 0, NULL, &n), HXQ_OK);
+    HXCHECK_EQ_UINT(n, 2);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 0), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_index_check(d, "c", 1), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    hxq_close(db);
+}
+
+/* The rows of a query, in order (sorted lines when it has none): "id
+ * json;" each; or its status. */
+static const char *rows_of(hxq_docs *d, const char *text, char *plan)
+{
+    static char out[2][1 << 17];
+    static char *ls[4096];
+    static int which;
+    char *o = out[which ^= 1];
+    hxq_query *q = NULL;
+    hxq_cursor *cur = NULL;
+    const void *id, *doc;
+    uint32_t idlen;
+    size_t len, n = 0, i, at = 0;
+    hxq_status s = hxq_query_parse(d, text, strlen(text), &q, NULL, NULL);
+    if (s == HXQ_OK)
+        s = hxq_query_open(d, "c", q, &cur);
+    if (s != HXQ_OK) {
+        hxq_query_free(q);
+        snprintf(o, sizeof out[0], "<%s>", hxq_status_str(s));
+        return o;
+    }
+    if (plan) {
+        int mode;
+        uint32_t nr;
+        const char *p = hxq__cursor_plan(cur, &mode, &nr);
+        snprintf(plan, 200, p ? "%s mode %d ranges %u" : "scan", p, mode, nr);
+    }
+    while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK && n < 4096) {
+        char *j = NULL;
+        size_t jl = 0;
+        HXREQUIRE_EQ_INT(hxq_doc_json(d, doc, len, &j, &jl), HXQ_OK);
+        ls[n] = (char *)malloc(idlen + jl + 3);
+        sprintf(ls[n++], "%.*s %s", (int)idlen, idlen ? (const char *)id : "", j);
+        hxq_doc_free(d, j);
+    }
+    HXCHECK_EQ_INT(s, HXQ_NOT_FOUND);
+    hxq_cursor_close(cur);
+    hxq_query_free(q);
+    if (!strstr(text, "order by"))
+        qsort(ls, n, sizeof *ls, str_cmp);
+    o[0] = 0;
+    for (i = 0; i < n; i++) {
+        at += (size_t)snprintf(o + at, sizeof out[0] - at, "%s;", ls[i]);
+        free(ls[i]);
+    }
+    return o;
+}
+
+/* The plans, each result a full read's. */
+HXTEST(expression_and_partial_plans)
+{
+    static const struct
+    {
+        const char *text, *plan;
+    } cases[] = {
+        /* an expression as a path: =, in, ranges, either way round */
+        { "lower(s) = \"b\"", "lower(s) mode 0 ranges 1" },
+        { "\"b\" = lower(s) and a > 1", "scan" }, /* (a field called b) */
+        { "coalesce(\"b\", \"b\") = lower(s)", "lower(s) mode 0 ranges 1" },
+        { "lower(\"s\") in [\"a\", \"s\"]", "scan" }, /* (a string there) */
+        { "lower(s) in [\"a\", \"B\", \"c\"]", "lower(s) mode 0 ranges 3" },
+        { "lower(s) >= \"b\" and lower(s) < \"d\"", "lower(s) mode 0 ranges 1" },
+        { "coalesce(1, 1) < floor(a / 3)", "floor(a / 3), b mode 0 ranges 1" },
+        { "coalesce(1, 1) >= floor(a / 3) and b = 1", "floor(a / 3), b mode 0 ranges 1" },
+        { "lower(s) = lower(\"B\")", "lower(s) mode 0 ranges 1" },
+        { "lower(s) = lower(3)", "scan" }, /* a side missing */
+        { "lower(s) != \"b\"", "scan" },
+        { "not lower(s) = \"b\"", "scan" },
+        { "lower(s) = \"b\" or a = 1", "scan" },
+        { "upper(s) = \"B\"", "scan" },
+        { "lower(u) = \"b\"", "scan" },
+        { "s = \"b\"", "scan" },
+        { "lower(s) = s", "scan" },
+        { "any(t, lower(s) = \"b\")", "scan" }, /* an element's s */
+        { "lower(s) = \"b\" and any(t, @ = 1)", "lower(s) mode 0 ranges 1" },
+        { "floor(a / 3) = 2", "floor(a / 3), b mode 0 ranges 1" },
+        { "floor(a / 3.0) = 2", "scan" }, /* another encoding */
+        { "floor(a / (3)) = 2 and b >= 1", "floor(a / 3), b mode 0 ranges 1" },
+        { "floor(a / 3) in [1, 2] and b in [0, 1]", "floor(a / 3), b mode 0 ranges 4" },
+        { "a + b = 4", "a + b mode 0 ranges 1" },
+        { "b + a = 4", "scan" },
+        { "(a + b) = 4", "a + b mode 0 ranges 1" },
+        /* the order */
+        { "order by lower(s) limit 5", "lower(s) mode 2 ranges 1" },
+        { "order by lower(s) desc, a", "lower(s) mode 2 ranges 1" },
+        { "order by upper(s)", "scan" },
+        { "floor(a / 3) = 1 order by b desc", "floor(a / 3), b mode 2 ranges 1" },
+        /* aggregates */
+        { "select max(lower(s)) as m", "lower(s) mode 4 ranges 1" },
+        { "select min(a + b) as m", "a + b mode 4 ranges 1" },
+        { "floor(a / 3) = 1 select max(b)", "floor(a / 3), b mode 4 ranges 1" },
+        { "select max(floor(a / 3)) as m", "floor(a / 3), b mode 4 ranges 1" },
+        { "select max(upper(s)) as m", "scan" },
+        { "select count(distinct lower(s)) as n", "lower(s) mode 7 ranges 1" },
+        { "group by lower(s) as k select count(*)", "lower(s) mode 5 ranges 1" },
+        { "group by lower(s) as k, a select sum(b) order by k desc", "lower(s) mode 5 ranges 1" },
+        { "group by upper(s) as k select count(*)", "scan" },
+        /* part of the collection: only for queries within it */
+        { "st = \"on\" order by a", "a where st = \"on\" mode 2 ranges 1" },
+        { "a = 3 and st = \"on\"", "a where st = \"on\" mode 0 ranges 1" },
+        { "st = \"on\"", "a where st = \"on\" mode 0 ranges 1" }, /* it alone */
+        { "st in [\"on\"]", "a where st = \"on\" mode 0 ranges 1" },
+        { "st in [\"on\", \"off\"] and a = 3", "scan" },
+        { "a = 3", "scan" },
+        { "a = 3 or st = \"on\"", "scan" },
+        { "not st = \"on\" and a = 3", "scan" },
+        { "a = 3 and any(t, st = \"on\")", "scan" },
+        { "st = \"on\" select max(a)", "a where st = \"on\" mode 4 ranges 1" },
+        { "st = \"on\" and a < 5 select max(a)", "a where st = \"on\" mode 4 ranges 1" },
+        { "st = \"on\" and b = 1 select max(a)", "a where st = \"on\" mode 3 ranges 1" },
+        { "st = \"on\" group by a select count(*)", "a where st = \"on\" mode 5 ranges 1" },
+        { "st = \"on\" select count(distinct a)", "a where st = \"on\" mode 7 ranges 1" },
+        { "st = \"on\" select count(*)", "a where st = \"on\" mode 3 ranges 1" },
+        { "u = 3 and b > 4", "u where b > 2 and exists(u) mode 0 ranges 1" },
+        { "u = 3 and b = 3", "u where b > 2 and exists(u) mode 0 ranges 1" },
+        { "u = 3 and b >= 3", "u where b > 2 and exists(u) mode 0 ranges 1" },
+        { "u = 3 and b >= 2", "scan" },
+        { "u != 3 and b > 2", "scan" },     /* u may be missing */
+        { "exists(u) and b > 2", "u where b > 2 and exists(u) mode 0 ranges 1" },
+        { "u > 3 and b > 2", "u where b > 2 and exists(u) mode 0 ranges 1" },
+        { "u = 3 and b > \"x\"", "scan" },  /* another class */
+        { "u = 3 and b < 1 / 0", "scan" },
+    };
+    static const char *const ixs[] = {
+        "lower(s)", "floor(a / 3), b", "a + b", "a where st = \"on\"",
+        "u where b > 2 and exists(u)",
+    };
+    hxq_db *db = open_ram12(), *db2 = open_ram();
+    hxq_docs *d = docs_of(db), *p = docs_of(db2);
+    char plan[200], id[16], j[200];
+    size_t i;
+    int k;
+    for (k = 0; k < 120; k++) {
+        size_t at = (size_t)sprintf(j, "{\"b\":%d", k % 6);
+        if (k % 7)
+            at += (size_t)sprintf(j + at, ",\"s\":\"%c\"", (k % 2 ? 'a' : 'A') + k % 5);
+        if (k % 11)
+            at += (size_t)sprintf(j + at, ",\"a\":%d", k % 10);
+        if (k % 3)
+            at += (size_t)sprintf(j + at, ",\"u\":%d", k % 8);
+        sprintf(j + at, ",\"st\":\"%s\",\"t\":[%d,{\"s\":\"B\",\"st\":\"on\"}]}",
+                k % 4 ? "off" : "on", k % 3);
+        sprintf(id, "%03d", k);
+        putj(d, "c", id, j);
+        putj(p, "c", id, j);
+    }
+    for (i = 0; i < sizeof ixs / sizeof *ixs; i++)
+        HXREQUIRE_EQ_INT(hxq_index_create(d, "c", ixs[i]), HXQ_OK);
+    for (i = 0; i < sizeof cases / sizeof *cases; i++) {
+        const char *got = rows_of(d, cases[i].text, plan);
+        int same = got[0] != '<' && strcmp(got, rows_of(p, cases[i].text, NULL)) == 0;
+        if (!same || strcmp(plan, cases[i].plan) != 0)
+            hxtests_note("%s", cases[i].text);
+        HXCHECK(same);
+        HXCHECK_EQ_STR(plan, cases[i].plan);
+    }
+    /* a parameter is the value bound to it; and a missing one an error */
+    {
+        hxq_query *q = NULL;
+        hxq_cursor *cur = NULL;
+        static const char text[] = "floor(a / ?) = ?";
+        int mode;
+        uint32_t nr;
+        HXREQUIRE_EQ_INT(hxq_query_parse(d, text, sizeof text - 1, &q, NULL, NULL), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_open(d, "c", q, &cur), HXQ_E_INVALID);
+        hxq_query_bind(q, 1, hxq_v_int(3));
+        hxq_query_bind(q, 2, hxq_v_int(1));
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "c", q, &cur), HXQ_OK);
+        HXCHECK(hxq__cursor_plan(cur, &mode, &nr) != NULL);
+        hxq_cursor_close(cur);
+        hxq_query_bind(q, 1, hxq_v_int(4));
+        HXREQUIRE_EQ_INT(hxq_query_open(d, "c", q, &cur), HXQ_OK);
+        HXCHECK(hxq__cursor_plan(cur, &mode, &nr) == NULL);
+        hxq_cursor_close(cur);
+        hxq_query_free(q);
+    }
+    /* otherwise equal: one of part of it before a whole one */
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "b"), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "b where st = \"on\""), HXQ_OK);
+    rows_of(d, "b = 1 and st = \"on\"", plan);
+    HXCHECK_EQ_STR(plan, "b where st = \"on\" mode 0 ranges 1");
+    rows_of(d, "b = 1", plan);
+    HXCHECK_EQ_STR(plan, "b mode 0 ranges 1");
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(p), HXQ_OK);
+    hxq_close(db);
+    hxq_close(db2);
+}
+
+/* When a partial index may serve: every comparison as its filter against
+ * every one as the query's, on a path, on an expression and on a path with
+ * [*], over values of several classes and both sides of each. The index
+ * is used exactly when no value at all satisfies the query's and not the
+ * filter's (on a path or expression), and the result is a full read's. */
+HXTEST(what_a_filter_implies, .timeout_ms = 300000)
+{
+    static const char *const ops[] = { "=", "!=", "<", "<=", ">", ">=" };
+    static const char *const vals[] = { "1", "2", "2.0", "2.5", "\"a\"", "\"b\"", "null", "nan" };
+    static const char *const lhs[] = { "v", "abs(v)", "t[*]" };
+    enum { NV = 8 };
+    hxq_db *db = open_ram12(), *db2 = open_ram();
+    hxq_docs *d = docs_of(db), *p = docs_of(db2);
+    int l, f, fv, o, v, used = 0, tried = 0;
+    char text[200], plan[200];
+    static const char *const docs[] = { "0", "1", "1.5", "2", "2.2", "2.5", "3", "\"\"", "\"a\"",
+                                        "\"aa\"", "\"b\"", "\"c\"", "null", "true", "[1]", NULL };
+    int i;
+    for (i = 0; i < 16; i++) {
+        char id[16], j[100];
+        snprintf(id, sizeof id, "%02d", i);
+        if (docs[i])
+            sprintf(j, "{\"v\":%s,\"t\":[%s,%s]}", docs[i], docs[i], docs[(i * 7) % 15]);
+        else
+            sprintf(j, "{\"t\":[]}");
+        putj(d, "c", id, j);
+        putj(p, "c", id, j);
+    }
+    puthex(d, "c", "nan", "A1 61 76 FB 7FF8000000000000");
+    puthex(p, "c", "nan", "A1 61 76 FB 7FF8000000000000");
+    for (l = 0; l < 3; l++)
+        for (f = 0; f < 6; f++)
+            for (fv = 0; fv < NV; fv++) {
+                char ix[120], fq[100];
+                sprintf(fq, "%s %s %s", lhs[l], ops[f], vals[fv]);
+                sprintf(ix, "z where %s", fq);
+                HXREQUIRE_EQ_INT(hxq_index_create(d, "c", ix), HXQ_OK);
+                for (o = 0; o < 6; o++)
+                    for (v = 0; v < NV; v++) {
+                        const char *got;
+                        int is, outside;
+                        sprintf(text, "%s %s %s", lhs[l], ops[o], vals[v]);
+                        got = rows_of(d, text, plan);
+                        HXCHECK_EQ_STR(got, rows_of(p, text, NULL));
+                        is = strcmp(plan, "scan") != 0;
+                        used += is;
+                        tried++;
+                        if (l == 1) /* (abs of the texts is missing) */
+                            continue;
+                        sprintf(text, "%s %s %s and not %s", lhs[l], ops[o], vals[v], fq);
+                        outside = rows_of(p, text, NULL)[0] != 0;
+                        if (is && outside)
+                            hxtests_note("%s implied by %s %s %s", fq, lhs[l], ops[o], vals[v]);
+                        HXCHECK(!(is && outside));
+                        /* and none missed (null's and NaN's classes have one value,
+                         * or an end, which is not looked into; nor is != ) */
+                        if (l == 0 && !is && !outside && o != 1 && v < 6 && fv < 6 &&
+                            rows_of(p, text, NULL)[0] == 0) {
+                            char some[200];
+                            sprintf(some, "%s %s %s", lhs[l], ops[o], vals[v]);
+                            if (rows_of(p, some, NULL)[0]) {
+                                hxtests_note("%s not seen to follow from %s", fq, some);
+                                HXCHECK(0);
+                            }
+                        }
+                    }
+                HXREQUIRE_EQ_INT(hxq_index_drop(d, "c", ix), HXQ_OK);
+            }
+    hxtests_note("%d pairs, %d implied", tried, used);
+    HXCHECK(used > 500);
+    HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_docs_close(p), HXQ_OK);
+    hxq_close(db);
+    hxq_close(db2);
+}
+
+/* ---- random queries on them ---------------------------------------------------------- */
+
+static uint32_t r12;
+static uint32_t rnd12(uint32_t n)
+{
+    r12 ^= r12 << 13;
+    r12 ^= r12 >> 17;
+    r12 ^= r12 << 5;
+    return r12 % n;
+}
+
+static const char *const ix12[] = {
+    "lower(s)", "floor(a / 3)", "a + b", "b, lower(s)", "lower(s), a", "a where b > 2",
+    "b, a where c = 1 or s = \"x\"", "lower(s) where exists(s) and a >= 1", "coalesce(a, 0), b",
+    "t[*] where a < 5", "floor(a / 3), t[*]", "a where c = 1", "b where a + b <= 6",
+    "length(s) where any(t, @ = 1)", "a - b, b where lower(s) in [\"x\", \"y\"]", "a",
+};
+#define NIX12 ((uint32_t)(sizeof ix12 / sizeof *ix12))
+
+static void doc12(char *j)
+{
+    static const char *const ss[] = { "x", "X", "y", "Y", "xy", "a text longer than a key A",
+                                      "a text longer than a key B", "" };
+    size_t at = (size_t)sprintf(j, "{\"z\":%u", rnd12(1000));
+    if (rnd12(6))
+        at += (size_t)sprintf(j + at, rnd12(5) ? ",\"a\":%u" : ",\"a\":%u.5", rnd12(9));
+    else if (rnd12(2))
+        at += (size_t)sprintf(j + at, ",\"a\":\"no number\"");
+    if (rnd12(6))
+        at += (size_t)sprintf(j + at, ",\"b\":%s%u", rnd12(4) ? "" : "-", rnd12(6));
+    if (rnd12(3))
+        at += (size_t)sprintf(j + at, ",\"c\":%u", rnd12(3));
+    if (rnd12(6))
+        at += (size_t)sprintf(j + at, ",\"s\":\"%s\"", ss[rnd12(8)]);
+    if (rnd12(2))
+        at += (size_t)sprintf(j + at, ",\"t\":[%u,%u,%u]", rnd12(4), rnd12(4), rnd12(4));
+    sprintf(j + at, "}");
+}
+
+static size_t cond12(char *o)
+{
+    static const char *const op[] = { "=", "<", "<=", ">", ">=", "=", "!=" };
+    static const char *const sv[] = { "x", "y", "xy", "", "a text longer than a key a", "X" };
+    const char *p = op[rnd12(7)];
+    switch (rnd12(17)) {
+    case 0:
+    case 1: return (size_t)sprintf(o, "lower(s) %s \"%s\"", p, sv[rnd12(6)]);
+    case 2: return (size_t)sprintf(o, "lower(s) in [\"%s\", \"%s\"]", sv[rnd12(6)], sv[rnd12(6)]);
+    case 3: return (size_t)sprintf(o, "floor(a / 3) %s %u", p, rnd12(4));
+    case 4: return (size_t)sprintf(o, "a + b %s %u", p, rnd12(10));
+    case 5: return (size_t)sprintf(o, "b %s %u", p, rnd12(6));
+    case 6: return (size_t)sprintf(o, "b in [%u, %u, 3.0]", rnd12(6), rnd12(6));
+    case 7: return (size_t)sprintf(o, "a %s %u", p, rnd12(9));
+    case 8: return (size_t)sprintf(o, "c = 1");
+    case 9: return (size_t)sprintf(o, "(c = 1 or s = \"x\")");
+    case 10: return (size_t)sprintf(o, "exists(%s)", rnd12(2) ? "s" : "a");
+    case 11: return (size_t)sprintf(o, "coalesce(a, 0) %s %u", p, rnd12(5));
+    case 12: return (size_t)sprintf(o, "t[*] %s %u", p, rnd12(4));
+    case 13: return (size_t)sprintf(o, "any(t, @ = 1)");
+    case 14: return (size_t)sprintf(o, "length(s) %s %u", p, rnd12(4));
+    case 15: return (size_t)sprintf(o, "a - b %s %u", p, rnd12(5));
+    default: return (size_t)sprintf(o, "a %s %u and b %s %u", rnd12(2) ? ">" : "<", rnd12(9),
+                                    rnd12(2) ? ">=" : "<=", rnd12(6));
+    }
+}
+
+static void query12(char *o)
+{
+    static const char *const keys[] = { "lower(s)", "floor(a / 3)", "a + b", "b", "a", "a - b",
+                                        "coalesce(a, 0)", "length(s)" };
+    static const char *const within[] = {
+        "b > 2", "b >= 3", "(c = 1 or s = \"x\")", "exists(s) and a >= 1", "s = \"y\" and a > 2",
+        "c = 1", "a + b < 6", "lower(s) = \"x\"",
+    };
+    size_t at = 0;
+    uint32_t n = rnd12(4), i, w = rnd12(10);
+    o[0] = 0;
+    if (rnd12(3) == 0) /* what a partial index's filter asks, or more */
+        at += (size_t)sprintf(o, "%s%s", within[rnd12(8)], n ? " and " : "");
+    for (i = 0; i < n; i++) {
+        if (i)
+            at += (size_t)sprintf(o + at, rnd12(8) ? " and " : " or ");
+        if (rnd12(12) == 0)
+            at += (size_t)sprintf(o + at, "not ");
+        at += cond12(o + at);
+    }
+    if (w < 5) {
+        at += (size_t)sprintf(o + at, " order by %s%s, %s", keys[rnd12(8)],
+                              rnd12(2) ? " desc" : "", keys[rnd12(8)]);
+        if (rnd12(2))
+            sprintf(o + at, " limit %u offset %u", rnd12(12), rnd12(4));
+    } else if (w == 5) {
+        sprintf(o + at, " select %s(%s) as m", rnd12(2) ? "min" : "max", keys[rnd12(8)]);
+    } else if (w == 6) {
+        sprintf(o + at, " select count(distinct %s) as m", keys[rnd12(8)]);
+    } else if (w == 7) {
+        sprintf(o + at, " group by %s as k select count(*) as n, sum(b) as t%s", keys[rnd12(8)],
+                rnd12(2) ? "" : " order by k desc limit 4");
+    }
+}
+
+/* Two databases with the same writes, one with random indexes on
+ * expressions and of parts of the collection, declared and dropped along:
+ * every query gives the same rows, and every index stays a build's,
+ * through transactions, compactions and handles opened again. */
+HXTEST(random_queries_on_them, .timeout_ms = 300000)
+{
+    int round, t, used = 0, queries = 0, checked = 0, xused = 0, pused = 0;
+    int modes[8] = { 0 };
+    for (round = 0; round < 6; round++) {
+        hxq_db *db = open_ram12(), *db2 = open_ram();
+        hxq_docs *d[2];
+        int i, k, in_txn = 0;
+        d[0] = docs_of(db);
+        d[1] = docs_of(db2);
+        r12 = 0x9E3779B9u ^ (uint32_t)round * 7919u;
+        HXREQUIRE_EQ_INT(hxq_coll_create(d[0], "c"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_coll_create(d[1], "c"), HXQ_OK);
+        for (i = 0; i < 5; i++)
+            HXREQUIRE_EQ_INT(hxq_index_create(d[0], "c", ix12[rnd12(NIX12)]), HXQ_OK);
+        for (t = 0; t < 700; t++) {
+            char text[1200], plan[200], id[8], j[300];
+            const char *a, *b;
+            for (i = (int)rnd12(4) + (t ? 0 : 60); i > 0; i--) {
+                sprintf(id, "%02u", rnd12(70));
+                if (rnd12(5)) {
+                    doc12(j);
+                    for (k = 0; k < 2; k++)
+                        putj(d[k], "c", id, j);
+                } else {
+                    for (k = 0; k < 2; k++)
+                        hxq_doc_delete(d[k], "c", id, 2);
+                }
+            }
+            if (rnd12(25) == 0) {
+                const char *x = ix12[rnd12(NIX12)];
+                if (hxq_index_drop(d[0], "c", x) == HXQ_NOT_FOUND)
+                    HXREQUIRE_EQ_INT(hxq_index_create(d[0], "c", x), HXQ_OK);
+            }
+            if (rnd12(15) == 0) {
+                for (k = 0; k < 2; k++)
+                    HXREQUIRE_EQ_INT(!in_txn        ? hxq_docs_begin(d[k])
+                                     : (t & 1) == 0 ? hxq_docs_commit(d[k])
+                                                    : hxq_docs_rollback(d[k]), HXQ_OK);
+                in_txn = !in_txn;
+            } else if (!in_txn && rnd12(80) == 0) {
+                HXREQUIRE_EQ_INT(hxq_docs_compact(d[0]), HXQ_OK);
+                HXCHECK_EQ_UINT(major_of(db), 12);
+            } else if (!in_txn && rnd12(80) == 0) {
+                HXREQUIRE_EQ_INT(hxq_docs_close(d[0]), HXQ_OK);
+                d[0] = docs_of(db);
+            }
+            query12(text);
+            a = rows_of(d[0], text, plan);
+            b = rows_of(d[1], text, NULL);
+            if (strcmp(a, b) != 0)
+                hxtests_note("%s: %s", plan, text);
+            HXCHECK_EQ_STR(a, b);
+            queries++;
+            if (strcmp(plan, "scan") != 0) {
+                used++;
+                xused += strchr(plan, '(') != NULL;
+                pused += strstr(plan, " where ") != NULL;
+                modes[atoi(strstr(plan, " mode ") + 6)]++;
+            }
+            if (t % 20 == 19) {
+                uint32_t f;
+                for (i = 0; hxq_index_state(d[0], "c", (uint32_t)i, &f, NULL) == HXQ_OK; i++)
+                    if (f & HXQ_INDEX_BUILT) {
+                        HXCHECK_EQ_INT(hxq_index_check(d[0], "c", (uint32_t)i), HXQ_OK);
+                        checked++;
+                    }
+            }
+        }
+        for (k = 0; k < 2; k++) {
+            if (in_txn)
+                HXREQUIRE_EQ_INT(hxq_docs_commit(d[k]), HXQ_OK);
+            HXCHECK_EQ_INT(hxq_docs_close(d[k]), HXQ_OK);
+        }
+        hxq_close(db);
+        hxq_close(db2);
+    }
+    hxtests_note("%d queries, %d through an index (%d with an expression, %d partial): %d in its "
+                 "order, %d from an end, %d rows in its order, %d distinct; %d indexes checked",
+                 queries, used, xused, pused, modes[2], modes[4], modes[5], modes[7], checked);
+    HXCHECK(used > queries / 3 && xused > 500 && pused > 400 && checked > 500);
+    HXCHECK(modes[2] > 100 && modes[4] > 20 && modes[5] > 20 && modes[7] > 20);
+}
+
 /* Each query's results, retrying a next that ran out of memory once. */
 static hxq_status run_q(hxq_docs *d, const char *text, char *out, size_t cap, int once,
                         int *nomems)
@@ -1929,11 +2535,16 @@ static hxq_status run_q(hxq_docs *d, const char *text, char *out, size_t cap, in
     return s == HXQ_NOT_FOUND ? HXQ_OK : s;
 }
 
-static int script(long fail, int once, int record)
+/* kind 1: a database of format 12.0, with expressions and filters. */
+static int script(long fail, int once, int record, int kind)
 {
     static const char *const qs[] = {
         "a >= 2 order by a desc, n.x limit 5 offset 1", "a in [1, 3]",
         "order by n.x desc", "a > 3",
+    };
+    static const char *const qs12[] = {
+        "a % 4 >= 2 order by a % 4 desc, n.x limit 5 offset 1", "upper(n.x) in [\"A\", \"C\"]",
+        "a > 2 and n.x = \"b\"", "order by n.x limit 9",
     };
     counting c;
     hxq_allocator al = counting_allocator(&c, -1);
@@ -1941,11 +2552,12 @@ static int script(long fail, int once, int record)
     hxq_db *db = NULL;
     hxq_docs *d = NULL;
     hxq_status s;
-    int nomems = 0, i, step = 0;
+    int nomems = 0, mapped, i, step = 0;
     char out[4096];
 
     hxq_options_init(&o);
     o.flags = HXQ_OPEN_RAM;
+    o.format = kind ? 12 : 0;
     o.alloc = &al;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
@@ -1972,7 +2584,7 @@ static int script(long fail, int once, int record)
     do {                                                                     \
         size_t k_;                                                           \
         for (k_ = 0; k_ < sizeof qs / sizeof qs[0]; k_++, step++) {          \
-            s = run_q(d, qs[k_], out, sizeof out, once, &nomems);            \
+            s = run_q(d, (kind ? qs12 : qs)[k_], out, sizeof out, once, &nomems);            \
             if (s == HXQ_E_NOMEM) {                                          \
                 nomems++;                                                    \
                 continue;                                                    \
@@ -1985,6 +2597,12 @@ static int script(long fail, int once, int record)
         }                                                                    \
     } while (0)
 
+    if (kind) {
+        STEP(hxq_index_create(d, "c", "a % 4, n.x"));
+        STEP(hxq_index_create(d, "c", "upper(n.x)"));
+        STEP(hxq_index_create(d, "c", "n.x where a > 1 + 1"));
+        STEP(hxq_index_create_unique(d, "c", "upper(coalesce(u, n.x)) where a = \"never\""));
+    }
     STEP(hxq_index_create(d, "c", "a"));
     STEP(hxq_index_create(d, "c", "n.x"));
     CHECK_RESULTS(); /* builds them */
@@ -1997,7 +2615,21 @@ static int script(long fail, int once, int record)
         STEP(hxq_doc_put_json(d, "c", id, 4, "{\"a\":3,\"n\":{\"x\":\"b\"}}", 21, NULL));
     }
     CHECK_RESULTS();
+    if (kind) { /* rolled back, the declarations are read again (but the indexes
+                 * stay): the next write computes with new queries of theirs */
+        STEP(hxq_docs_begin(d));
+        if (s == HXQ_OK) {
+            STEP(hxq_doc_put_json(d, "e", "x", 1, "{}", 2, NULL));
+            HXCHECK_EQ_INT(hxq_docs_rollback(d), HXQ_OK);
+        }
+        STEP(hxq_doc_put_json(d, "c", "e001", 4, "{\"a\":3,\"n\":{\"x\":\"b\"}}", 21, NULL));
+        HXCHECK(s == HXQ_OK || s == HXQ_E_NOMEM);
+    }
+    mapped = (int)c.failures;
     STEP(hxq_docs_compact(d));
+    /* (from 7.0 on a compaction keeps the indexes; one it has no memory for
+     * is only built again: no error) */
+    mapped = kind && s == HXQ_OK && !nomems ? (int)c.failures - mapped : 0;
     CHECK_RESULTS(); /* built again */
     STEP(hxq_index_drop(d, "c", "a"));
 #undef STEP
@@ -2019,25 +2651,35 @@ static int script(long fail, int once, int record)
     HXCHECK_EQ_INT(c.live, 0);
     HXCHECK_EQ_UINT(c.bytes, 0);
     if (once)
-        HXCHECK_EQ_INT(nomems, (int)c.failures);
+        HXCHECK_EQ_INT(nomems + mapped, (int)c.failures);
     else
-        HXCHECK(c.failures == 0 || nomems > 0);
+        HXCHECK(c.failures == 0 || nomems + mapped > 0);
     return c.failures == 0;
 }
 
-HXTEST(allocation_failure_at_every_step, .timeout_ms = 300000)
+static void sweep(int kind)
 {
     long fail;
     int once;
-    HXREQUIRE(script(-1, 0, 1));
+    HXREQUIRE(script(-1, 0, 1, kind));
     hxtests_note("first: %s", exp_out[0]);
     for (once = 0; once < 2; once++) {
         for (fail = 0; fail < 20000; fail++)
-            if (script(fail, once, 0))
+            if (script(fail, once, 0, kind))
                 break;
         HXCHECK(fail < 20000);
         hxtests_note("%s: %ld allocation points", once ? "once" : "from there on", fail);
     }
+}
+
+HXTEST(allocation_failure_at_every_step, .timeout_ms = 300000)
+{
+    sweep(0);
+}
+
+HXTEST(allocation_failure_at_every_step_12, .timeout_ms = 300000)
+{
+    sweep(1);
 }
 
 HXTESTS_MAIN()

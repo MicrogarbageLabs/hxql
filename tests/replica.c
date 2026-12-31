@@ -506,6 +506,29 @@ static void documents_come_across_body(void)
                                              NULL, NULL), HXQ_OK);
     }
     HXREQUIRE_EQ_INT(hxq_index_create(dp, "odd", "g"), HXQ_OK);
+    { /* a 12.0 primary's: the replica's file is older, but reads them */
+        hxq_options o;
+        hxq_db *p12 = NULL, *r4 = NULL;
+        hxq_docs *d12 = NULL;
+        const char *ip = NULL;
+        hxq_options_init(&o);
+        o.flags = HXQ_OPEN_RAM;
+        o.crypto = test_key;
+        o.format = 12;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &p12), HXQ_OK);
+        HXREQUIRE_EQ_INT(open_ram(&r4, NULL), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(p12, &d12), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create(d12, "c", "lower(s) where n > 1"), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_close(d12), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_sync(p12), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_replicate(p12, r4, 0, NULL), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(r4, &d12), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_index_at(d12, "c", 0, &ip), HXQ_OK);
+        HXCHECK_EQ_STR(ip, "lower(s) where n > 1");
+        HXREQUIRE_EQ_INT(hxq_docs_close(d12), HXQ_OK);
+        hxq_close(p12);
+        hxq_close(r4);
+    }
     HXREQUIRE_EQ_INT(hxq_coll_create(dp, "empty"), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_begin(dp), HXQ_OK); /* a documents transaction: one unit */
     HXREQUIRE_EQ_INT(hxq_doc_delete(dp, "even", "\0\0\0\0\0\0\0\1", 8), HXQ_OK);

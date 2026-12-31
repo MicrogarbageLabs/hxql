@@ -109,20 +109,26 @@ uint32_t hxq__crc32c(uint32_t crc, const void *data, size_t n)
 static const uint8_t magic[8] = { 'H', 'X', 'Q', 'L', 'D', 'B', 0, 1 };
 static const uint8_t sync_magic[8] = { 'H', 'X', 'Q', 'L', 'S', 'Y', 'N', 'C' };
 
-void hxq__header_encode_epoch(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
-                              uint64_t epoch)
+void hxq__header_encode_enc(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
+                            uint64_t epoch, int enc)
 {
     memset(out, 0, HXQ_HEADER_SIZE);
     memcpy(out, magic, sizeof magic);
     hxq__put_u16(out + 8, major);
     hxq__put_u16(out + 10, major == 4 ? HXQ_FORMAT_MINOR : 0); /* 4.1, or x.0 */
-    if (major >= HXQ_FORMAT_ENCRYPTED)
+    if (enc)
         hxq__put_u32(out + 12, HXQ_HDR_ENCRYPTED);
     /* flags (12..15) otherwise 0; 4.1 and 5.0: the epoch (16..23); reserved
      * (24..27) 0 */
     if (major >= 4)
         hxq__put_u64(out + 16, epoch);
     hxq__put_u32(out + 28, hxq__crc32c(0, out, 28));
+}
+
+void hxq__header_encode_epoch(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
+                              uint64_t epoch)
+{
+    hxq__header_encode_enc(out, major, epoch, major == HXQ_FORMAT_ENCRYPTED);
 }
 
 void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major)
@@ -146,8 +152,10 @@ hxq_status hxq__header_decode(const uint8_t in[HXQ_HEADER_SIZE], hxq_header *h)
         return HXQ_E_CORRUPT;
     if (h->major > HXQ_FORMAT_MAJOR_MAX)
         return HXQ_E_FORMAT;
-    /* 11.0 is encrypted, and says so (an older major's flags are ignored) */
-    if (h->major >= HXQ_FORMAT_ENCRYPTED && !(h->flags & HXQ_HDR_ENCRYPTED))
+    /* 11.0 is encrypted, and says so (an older major's flags are ignored);
+     * 12.0 says whether it is */
+    h->enc = h->major >= HXQ_FORMAT_ENCRYPTED && (h->flags & HXQ_HDR_ENCRYPTED);
+    if (h->major == HXQ_FORMAT_ENCRYPTED && !h->enc)
         return HXQ_E_CORRUPT;
     return HXQ_OK;
 }
@@ -217,6 +225,15 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
                               uint32_t max_value, uint64_t remaining,
                               hxq_record *r)
 {
+    return hxq__record_decode_enc(in, major, major == HXQ_FORMAT_ENCRYPTED, max_key, max_value,
+                                  remaining, r);
+}
+
+hxq_status hxq__record_decode_enc(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
+                                  uint16_t major, int enc, uint32_t max_key,
+                                  uint32_t max_value, uint64_t remaining,
+                                  hxq_record *r)
+{
     uint32_t own;
     if (remaining < HXQ_RECORD_HEADER_SIZE)
         return HXQ_E_CORRUPT;
@@ -226,10 +243,10 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
     r->vlen = hxq__get_u32(in + 4);
     r->txn = hxq__get_u64(in + 8);
     r->crc = hxq__get_u32(in + 16);
-    /* 11.0: a PUT's, a DELETE's and a CHECKPOINT's value ends with a nonce
-     * and a tag (encrypted) */
-    r->seal = major >= HXQ_FORMAT_ENCRYPTED && (r->op == HXQ_OP_PUT || r->op == HXQ_OP_DELETE ||
-                                                r->op == HXQ_OP_CHECKPOINT)
+    /* encrypted: a PUT's, a DELETE's and a CHECKPOINT's value ends with a
+     * nonce and a tag */
+    r->seal = enc && (r->op == HXQ_OP_PUT || r->op == HXQ_OP_DELETE ||
+                      r->op == HXQ_OP_CHECKPOINT)
                   ? HXQ_SEAL
                   : 0;
     if (r->vlen < r->seal)
@@ -246,7 +263,7 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
             return HXQ_E_CORRUPT;
     }
     if (r->op == HXQ_OP_KEY) {
-        if (major < HXQ_FORMAT_ENCRYPTED || r->klen != 0 || r->txn != 0 ||
+        if (!enc || r->klen != 0 || r->txn != 0 ||
             r->vlen != HXQ_KEY_VALUE_SIZE || remaining < HXQ_KEY_SIZE)
             return HXQ_E_CORRUPT;
         return HXQ_OK;

@@ -1444,6 +1444,80 @@ static hxq_status query(ql *p)
     return s;
 }
 
+static void ql_begin(ql *p, hxq_mem *mem, const char *text, size_t len)
+{
+    memset(p, 0, sizeof *p);
+    p->mem = mem;
+    p->s = (const uint8_t *)text;
+    p->n = len;
+    hxq__buf_init(&p->lit, mem);
+    hxq__buf_init(&p->ops, mem);
+    hxq__buf_init(&p->vals, mem);
+    hxq__buf_init(&p->ord_at, mem);
+    hxq__buf_init(&p->fld_at, mem);
+    hxq__buf_init(&p->leaf_at, mem);
+    hxq__buf_init(&p->star_at, mem);
+}
+
+static void ql_end(ql *p)
+{
+    hxq__buf_free(&p->fld_at);
+    hxq__buf_free(&p->leaf_at);
+    hxq__buf_free(&p->star_at);
+    hxq__buf_free(&p->lit);
+    hxq__buf_free(&p->ops);
+    hxq__buf_free(&p->vals);
+    hxq__buf_free(&p->ord_at);
+}
+
+/* An index's expression (out) or filter (out NULL), read as an order key's
+ * and a query's are, and nothing after it. */
+static hxq_status ix_text(hxq_query *q, const char *text, size_t n, int32_t *out,
+                          size_t *err_at)
+{
+    ql p;
+    hxq_status s;
+    hxq_qn root = -1;
+    xr x;
+    ql_begin(&p, hxq__query_mem(q), text, n);
+    p.q = q;
+    if (out) {
+        s = arith(&p, 1, &x);
+        if (s == HXQ_OK)
+            s = a_value(&p, &x);
+        root = x.n;
+    } else {
+        s = filter(&p, &root);
+    }
+    if (s == HXQ_OK) {
+        ws(&p);
+        if (p.i < p.n)
+            s = bad(&p, p.i, "");
+        else if (out ? !hxq__query_part_ok(q, root) : hxq_query_where(q, root) != HXQ_OK)
+            s = bad(&p, 0, "");
+        else if (hxq__query_has_params(q))
+            s = bad(&p, 0, "");
+    }
+    ql_end(&p);
+    if (s == HXQ_OK && out)
+        *out = root;
+    if (s != HXQ_E_SYNTAX)
+        return s;
+    if (err_at)
+        *err_at = p.err_at;
+    return HXQ_E_INVALID;
+}
+
+hxq_status hxq__ql_part(hxq_query *q, const char *text, size_t n, int32_t *out, size_t *err_at)
+{
+    return ix_text(q, text, n, out, err_at);
+}
+
+hxq_status hxq__ql_where(hxq_query *q, const char *text, size_t n, size_t *err_at)
+{
+    return ix_text(q, text, n, NULL, err_at);
+}
+
 hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
                            hxq_query **out, size_t *err_at, const char **err_msg)
 {
@@ -1458,28 +1532,12 @@ hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
     *out = NULL;
     if (!docs || (!text && len))
         return HXQ_E_INVALID;
-    memset(&p, 0, sizeof p);
-    p.mem = docs->mem;
-    p.s = (const uint8_t *)text;
-    p.n = len;
+    ql_begin(&p, docs->mem, text, len);
     s = hxq_query_new(docs, &p.q);
     if (s != HXQ_OK)
         return s;
-    hxq__buf_init(&p.lit, p.mem);
-    hxq__buf_init(&p.ops, p.mem);
-    hxq__buf_init(&p.vals, p.mem);
-    hxq__buf_init(&p.ord_at, p.mem);
-    hxq__buf_init(&p.fld_at, p.mem);
-    hxq__buf_init(&p.leaf_at, p.mem);
-    hxq__buf_init(&p.star_at, p.mem);
     s = query(&p);
-    hxq__buf_free(&p.fld_at);
-    hxq__buf_free(&p.leaf_at);
-    hxq__buf_free(&p.star_at);
-    hxq__buf_free(&p.lit);
-    hxq__buf_free(&p.ops);
-    hxq__buf_free(&p.vals);
-    hxq__buf_free(&p.ord_at);
+    ql_end(&p);
     if (s != HXQ_OK) {
         hxq_query_free(p.q);
         if (s == HXQ_E_SYNTAX) {

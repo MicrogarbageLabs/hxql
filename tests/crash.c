@@ -833,6 +833,8 @@ static char dallowed[DOC_MAXW + 1]; /* prefixes that end outside a transaction *
 static int dtxn_commits, dtxn_rollbacks, dtxn_open, doc_checkpoints, doc_from_ckpt;
 static int doc_compactions, doc_compaction_cut; /* in steps; cut in the middle */
 static int doc_kept, doc_loaded, doc_loaded_compacted; /* indexes (milestone 45) */
+#define IX12 "n % 10, length(pad) where n < 900" /* (12.0, milestone 65) */
+static int doc_expr_loaded;
 static int doc_converted, doc_converted_cut, doc_wide_loaded; /* to 10.0 (milestones 53, 56) */
 static int doc_multi_loaded; /* multikey indexes loaded after a cut (milestone 56) */
 static const char *const dcoll[2] = { "c", "cc" };
@@ -971,6 +973,8 @@ static void doc_trial(uint32_t seed)
      * and a multikey one are declared (they are saved as 7.0's are); its
      * documents have an array t */
     int wide = (seed >> 9) % 4 == 0 && !test_key, converted = 0; /* (11.0 has 10.0's) */
+    int newest = (seed >> 11) % 2 && (wide || test_key); /* to 12.0, and an index on an
+                                                            expression, of part of it */
     int saving = seed % 2 || expiring || wide || test_key; /* (8.0 and 11.0 are 7.0 and more) */
     uint64_t next[2] = { 1, 1 }, next_saved[2] = { 1, 1 };
     medium *cur = &live_m, *inc = NULL; /* inc: a compaction in steps' copy */
@@ -997,6 +1001,7 @@ static void doc_trial(uint32_t seed)
         HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
         o.flags |= HXQ_OPEN_COMPOUND_INDEXES;
     }
+    o.format = newest ? 12 : 0;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n"), HXQ_OK);
@@ -1007,6 +1012,8 @@ static void doc_trial(uint32_t seed)
     if (test_key) { /* 11.0 has them from the start */
         HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n, pad"), HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
+        if (newest)
+            HXREQUIRE_EQ_INT(hxq_index_create(d, "c", IX12), HXQ_OK);
     }
     if (saving) { /* built now, so that it is kept up to date and saved */
         hxq_query *q = NULL;
@@ -1080,6 +1087,8 @@ static void doc_trial(uint32_t seed)
                 if (wide && !converted) { /* 10.0 now: two paths, and [*] */
                     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "n, pad"), HXQ_OK);
                     HXREQUIRE_EQ_INT(hxq_index_create(d, "c", "t[*]"), HXQ_OK);
+                    if (newest)
+                        HXREQUIRE_EQ_INT(hxq_index_create(d, "c", IX12), HXQ_OK);
                     HXREQUIRE_EQ_INT(hxq_index_build(d, "c"), HXQ_OK);
                     converted = 1;
                     doc_converted++;
@@ -1202,12 +1211,13 @@ static void doc_trial(uint32_t seed)
                 HXCHECK_EQ_INT(hxq_index_check(d, "c", k), HXQ_OK);
                 doc_wide_loaded++;
                 doc_multi_loaded += k == 2;
+                doc_expr_loaded += k == 3;
             }
         }
         if (wide) { /* 10.0 once the conversion's copy took over */
             hxq_stats stt;
             HXREQUIRE_EQ_INT(hxq_get_stats(db, &stt), HXQ_OK);
-            HXCHECK_EQ_UINT(stt.format_major == 10, (uint32_t)(converted || cur != &live_m ||
+            HXCHECK_EQ_UINT(stt.format_major == (newest ? 12 : 10), (uint32_t)(converted || cur != &live_m ||
                                                               compacted));
         }
         if (!index_order_matches(d, model))
@@ -1240,7 +1250,8 @@ static void documents_through_power_cuts_body(void)
                  "paths or multikey loaded after a cut, %d of them multikey",
                  doc_converted, doc_converted_cut, doc_wide_loaded, doc_multi_loaded);
     HXCHECK((test_key || (doc_converted > 20 && doc_converted_cut > 10)) && doc_wide_loaded > 10);
-    HXCHECK(doc_multi_loaded > 5);
+    hxtests_note("%d on an expression, of part of the collection", doc_expr_loaded);
+    HXCHECK(doc_multi_loaded > 5 && doc_expr_loaded > 5);
     free(alt_m.data);
     hxtests_note("document transactions: %d committed, %d rolled back, %d open at the crash",
                  dtxn_commits, dtxn_rollbacks, dtxn_open);

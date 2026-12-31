@@ -86,7 +86,7 @@ void hxq__aead_tag(hxq__aead *a, uint8_t tag[16]);
 int hxq__ct_eq(const void *a, const void *b, size_t n); /* in constant time */
 void hxq__wipe(void *p, size_t n);                     /* not optimised away */
 
-#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 10 are read */
+#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 12 are read */
 #define HXQ_FORMAT_COMPRESSED 5 /* 5.0: a database that compresses values */
 #define HXQ_FORMAT_EXPIRY 6     /* 6.0: a database with a clock: keys may expire */
 #define HXQ_FORMAT_SAVED_IX 7   /* 7.0: checkpoints may save documents' indexes */
@@ -94,8 +94,11 @@ void hxq__wipe(void *p, size_t n);                     /* not optimised away */
 #define HXQ_FORMAT_INDEXES 9    /* 9.0: 8.0, and indexes of several paths, or unique */
 #define HXQ_FORMAT_MULTIKEY 10  /* 10.0: 9.0, and indexes of a [*] path */
 #define HXQ_FORMAT_ENCRYPTED 11 /* 11.0: 10.0, encrypted (header flag 1) */
-#define HXQ_FORMAT_MAJOR_MAX 11
-#define HXQ_HDR_ENCRYPTED 0x1u  /* header flags (11.0): the records are encrypted */
+#define HXQ_FORMAT_EXPR_IX 12   /* 12.0: 10.0, encrypted or not (header flag 1), and
+                                   indexes on expressions or of part of a collection */
+#define HXQ_FORMAT_MAJOR_MAX 12
+#define HXQ_HDR_ENCRYPTED 0x1u  /* header flags (11.0: always; 12.0: or not): the
+                                   records are encrypted */
 #define HXQ_REC_COMPRESSED 0x01 /* record flags (5.0): a PUT's value is compressed:
                                    u32 its length, then the stream (hxq_lz.c) */
 #define HXQ_REC_EXPIRES 0x02    /* (6.0): a PUT's stored value starts with its
@@ -148,14 +151,19 @@ typedef struct hxq_header
     uint16_t major, minor;
     uint32_t flags;
     uint64_t epoch; /* bytes 16..23: 0 before 4.1 */
+    int enc;        /* the file is encrypted */
 } hxq_header;
 
 /* The header of a new file: format major.minor (the current major: 4.1;
  * an older one, for tests that need an old file: x.0), flags 0, epoch 0.
- * The _epoch form writes that epoch (4.1: a compaction's copy). */
+ * The _epoch form writes that epoch (4.1: a compaction's copy); both are
+ * of an encrypted file when major is 11, and of one that is not for any
+ * other: the _enc form says (12.0 may be either). */
 void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major);
 void hxq__header_encode_epoch(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
                               uint64_t epoch);
+void hxq__header_encode_enc(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
+                            uint64_t epoch, int enc);
 
 /* HXQ_E_CORRUPT: bad magic, bad CRC or major 0. HXQ_E_FORMAT: a major
  * other than 1 to 3. Any minor is accepted; flags and reserved bytes are
@@ -205,12 +213,17 @@ uint32_t hxq__flags_min_vlen(uint8_t flags);
  * the hard cap, a tombstone with a value, or a payload
  * past the end. HXQ_E_TOO_LARGE: a PUT or DELETE that is well-formed, but
  * over this handle's max_key / max_value. Neither check reads the payload;
- * record_verify (and for a SYNC, sync_check) does.
+ * record_verify (and for a SYNC, sync_check) does. The _enc form is told
+ * whether the file is encrypted (its header's flag); without, only 11.0 is.
  */
 hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
                               uint16_t major, uint32_t max_key,
                               uint32_t max_value, uint64_t remaining,
                               hxq_record *r);
+hxq_status hxq__record_decode_enc(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
+                                  uint16_t major, int enc, uint32_t max_key,
+                                  uint32_t max_value, uint64_t remaining,
+                                  hxq_record *r);
 
 /* A whole sync marker for offset `at`: header, magic, `at`, CRC. */
 void hxq__sync_encode(uint8_t out[HXQ_SYNC_SIZE], uint64_t at);
@@ -602,7 +615,7 @@ hxq_status hxq__db_feed_view(hxq_db *db, uint64_t *epoch, uint64_t *synced);
  * compaction and a refresh onto a compacted file are HXQ_E_BUSY. */
 hxq_status hxq__db_feeds(hxq_db *db, int delta);
 uint16_t hxq__db_major(const hxq_db *db);
-/* Is the log encrypted (format 11.0)? */
+/* Is the log encrypted (format 11.0, or 12.0)? */
 int hxq__db_encrypted(const hxq_db *db);
 /* Is the store's section being written into a compaction's copy (whose
  * record offsets are not this log's)? */

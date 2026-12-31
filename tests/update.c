@@ -257,6 +257,7 @@ static void open_world(const char *p, uint32_t flags, hxq_db **db, hxq_docs **d)
     o.flags = flags;
     o.clock = test_clock;
     o.max_value_len = MAXV;
+    o.format = 12;
     HXREQUIRE_EQ_INT(hxq_open(p, &o, db), HXQ_OK);
     HXREQUIRE_EQ_INT(hxq_docs_open(*db, d), HXQ_OK);
 }
@@ -264,7 +265,11 @@ static void open_world(const char *p, uint32_t flags, hxq_db **db, hxq_docs **d)
 static void random_round(int round, tally *t)
 {
     static world w, saved, snap;
-    static const char *const ix[6] = { "n", "o", "t[*]", "o, n", "m.x", "o, t[*]" };
+    static const char *const ix[9] = { /* (their declarations fit MAXV: three a collection) */
+        "n", "o", "t[*]", "o, n", "m.x", "o, t[*]", "n + 1, o", "o where n > 3", "t[*] where n < 9",
+    };
+    /* (a missing value is never checked: three ways to say one thing) */
+    static const char *const us[3] = { "u", "coalesce(u, u)", "u where exists(u)" };
     char path[1024];
     uint32_t flags = HXQ_OPEN_COMPOUND_INDEXES;
     int indexed = round % 3, uniq = round % 3 != 1; /* 0: unique alone; 1: none; 2: all */
@@ -282,9 +287,10 @@ static void random_round(int round, tally *t)
     open_world(file ? path : NULL, flags | (file ? HXQ_OPEN_CREATE : HXQ_OPEN_RAM), &db, &d);
     HXREQUIRE_EQ_INT(hxq_coll_create(d, "c"), HXQ_OK);
     if (uniq)
-        HXREQUIRE_EQ_INT(hxq_index_create_unique(d, "c", "u"), HXQ_OK);
-    for (i = 0; indexed == 2 && i < 6; i++)
-        HXREQUIRE_EQ_INT(hxq_index_create(d, "c", ix[i]), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create_unique(d, "c", us[round % 2 ? 0 : (round / 6 + round / 2) % 3]), HXQ_OK);
+    for (i = 0; indexed == 2 && i < 9; i++)
+        if (round % 2 ? i < 6 : i == 6 || i == 7)
+            HXREQUIRE_EQ_INT(hxq_index_create(d, "c", ix[i]), HXQ_OK);
     for (step = 0; step < 700; step++) {
         uint32_t r = um_rnd() % 100;
         uint64_t before = log_size(db);
@@ -890,6 +896,51 @@ HXTEST(unique_values)
 /* Documents that share a unique value already (written past the layer, as
  * a replica's may be): an update that writes one is refused, before any
  * is written, though it does not touch that value. */
+/* A unique index of part of the collection (12.0): only its documents are
+ * checked, one that an update brings in too, in a transaction (checked
+ * before anything is written) and out. */
+HXTEST(unique_in_part)
+{
+    int mode;
+    for (mode = 0; mode < 2; mode++) {
+        hxq_options o;
+        hxq_db *db = NULL;
+        hxq_docs *d = NULL;
+        hxq_query *q;
+        uint64_t before;
+        hxq_options_init(&o);
+        o.flags = HXQ_OPEN_RAM;
+        o.format = 12;
+        HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_docs_open(db, &d), HXQ_OK);
+        HXREQUIRE_EQ_INT(hxq_index_create_unique(d, "c", "u where on = 1"), HXQ_OK);
+        HXREQUIRE_EQ_INT(put(d, "a", "{\"on\":1,\"u\":1}"), HXQ_OK);
+        HXREQUIRE_EQ_INT(put(d, "b", "{\"on\":0,\"u\":1}"), HXQ_OK);
+        HXREQUIRE_EQ_INT(put(d, "c", "{\"on\":0,\"u\":1}"), HXQ_OK);
+        HXCHECK_EQ_INT(put(d, "x", "{\"on\":1,\"u\":1}"), HXQ_E_EXISTS);
+        HXREQUIRE_EQ_INT(put(d, "y", "{\"on\":1,\"u\":2}"), HXQ_OK);
+        HXCHECK_EQ_INT(put(d, "y", "{\"on\":1,\"u\":1}"), HXQ_E_EXISTS); /* (in it before) */
+        if (mode)
+            HXREQUIRE_EQ_INT(hxq_docs_begin(d), HXQ_OK);
+        q = query(d); /* b and c share their value, outside it */
+        hxq_query_set(q, "z", lit(q, 5));
+        HXCHECK_EQ_INT(hxq_query_update(d, "c", q, NULL, NULL), HXQ_OK);
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+        HXCHECK_EQ_STR(get(d, "c"), "{\"u\":1,\"z\":5,\"on\":0}");
+        before = log_size(db);
+        q = query(d); /* and now would be in it */
+        hxq_query_set(q, "on", lit(q, 1));
+        HXCHECK_EQ_INT(hxq_query_update(d, "c", q, NULL, NULL), HXQ_E_EXISTS);
+        HXCHECK_EQ_INT(hxq_query_free(q), HXQ_OK);
+        HXCHECK_EQ_UINT(log_size(db), before);
+        if (mode)
+            HXREQUIRE_EQ_INT(hxq_docs_commit(d), HXQ_OK);
+        HXCHECK_EQ_STR(get(d, "b"), "{\"u\":1,\"z\":5,\"on\":0}");
+        HXCHECK_EQ_INT(hxq_docs_close(d), HXQ_OK);
+        hxq_close(db);
+    }
+}
+
 HXTEST(a_value_shared_already)
 {
     static const uint8_t key[] = { 0, 'd', 'c', 0, 'z' };

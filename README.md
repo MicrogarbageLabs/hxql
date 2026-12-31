@@ -22,7 +22,8 @@ every byte of I/O through a storage interface, so it fits embedded targets.
    parameters, order by, limit and offset, built in C or written in a small
    query language ([docs/QUERY.md](docs/QUERY.md)). Secondary indexes, on
    one path or (format 9.0) several, are used by queries on their own.
-   Multikey ones (format 10.0) index each element of an array.
+   Multikey ones (format 10.0) index each element of an array; others
+   (format 12.0) an expression, or part of a collection.
 4. **Transactions** (format 3.0), on keys and on documents.
 5. **Shared readers** beside a writer, for keys and documents
    (`hxq_refresh`, `hxq_docs_refresh`).
@@ -209,6 +210,14 @@ one.
   document without the field is not checked), in a transaction against
   its own writes; declaring one where two documents already share a value
   is refused too.
+* **Or be on an expression, or of part of a collection** (format 12.0:
+  `hxq_options.format = 12` makes a new database so, and a compaction
+  converts one). `hxq_index_create(d, "users", "lower(email)")` serves
+  `lower(email) = "ann@example.com"`, its order and its groups, for queries
+  that write the same expression; `"t where status = \"open\""` has entries
+  for the open documents alone, and serves the queries whose own filter
+  asks for no others. Either may be unique: `"email where deleted = false"`
+  lets a deleted user share an email.
 * **Namespaces keep keys apart.** `hxq_ns_open(db, "sessions", &ns)` gives
   a keyspace of its own, with the key-value API (`hxq_ns_put`, `_get`,
   `_delete`, `_count`, iteration in key order, `hxq_ns_drop`): one log,
@@ -481,6 +490,9 @@ hxql --compound my.db compact        # indexes of several paths, or of [*] (10.0
 hxql my.db index-create readings 'sensor, t'
 hxql my.db index-create posts 'tags[*]'
 hxql --unique my.db index-create users email   # a shared email: "exists"
+hxql --format 12 my.db compact       # indexes on expressions, or of a part (12.0):
+hxql my.db index-create users 'lower(email)'
+hxql my.db index-create orders 't where status = "open"'
 hxql my.db checkpoint                # (builds them first, for it to save)
 hxql my.db export people > people.jsonl   # {"id": ..., "doc": {...}} lines
 hxql other.db import people < people.jsonl

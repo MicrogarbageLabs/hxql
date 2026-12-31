@@ -58,8 +58,8 @@ static hxq_status read_record(hxq_feed *f, uint64_t at, uint64_t end, int key,
         return HXQ_E_CORRUPT;
     s = hxq__db_read_bytes(f->db, at, hdr, HXQ_RECORD_HEADER_SIZE);
     if (s == HXQ_OK)
-        s = hxq__record_decode(hdr, hxq__db_major(f->db), f->max_key, f->max_value,
-                               end - at, r);
+        s = hxq__record_decode_enc(hdr, hxq__db_major(f->db), hxq__db_encrypted(f->db),
+                                   f->max_key, f->max_value, end - at, r);
     if (s != HXQ_OK)
         return s;
     if (key && r->klen > f->max_key)

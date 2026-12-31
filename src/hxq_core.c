@@ -66,6 +66,10 @@ hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out)
         ((r.flags & HXQ_OPEN_READONLY) || r.storage))
         return HXQ_E_INVALID;
 
+    if (r.format && (r.format < HXQ_FORMAT_MAJOR || r.format > HXQ_FORMAT_MAJOR_MAX ||
+                     (r.format == HXQ_FORMAT_ENCRYPTED && !r.crypto)))
+        return HXQ_E_INVALID; /* no format, or an encrypted one without a key */
+
     if (r.max_key_len == 0)
         r.max_key_len = HXQ_DEFAULT_MAX_KEY;
     else if (r.max_key_len > HXQ_MAX_KEY_CAP)

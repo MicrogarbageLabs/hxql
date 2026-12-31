@@ -1,6 +1,6 @@
 # hxql: plan
 
-Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is done. Phase 24 (section 30: expressions, milestones 57-58) is done. The road to 1.0 (section 31: Phases 25-29, milestones 59-73) is planned; Phase 25 (section 32: encryption at rest, milestones 59-60) is done. Phase 26 (section 33: partial updates, milestones 61-62) is done. Phase 27 (section 34: element match and unwind, milestones 63-64) is done. `include/hxql.h` declares only what exists.
+Status: Phase 1 (sections 1-7, milestones 1-7), Phase 2 (section 8: durability, recovery, locking, compaction; milestones 8-11) and Phase 3 (section 9: documents and queries, milestones 12-16) are done. Phase 4 (section 10: transactions, milestones 17-18) is done. Phase 5 (section 11: concurrent readers, milestones 19-20) is done. Phase 6 (section 12: fast open, milestones 21-22) is done. Phase 7 (section 13: flash storage, milestones 23-24) is done. Phase 8 (section 14: a command-line tool, milestones 25-26) is done. Phase 9 (section 15: ordered keys, milestones 27-28) is done. Phase 10 (section 16: a change feed, milestones 29-30) is done. Phase 11 (section 17: incremental compaction, milestones 31-32) is done. Phase 12 (section 18: value compression, milestones 33-34) is done. Phase 13 (section 19: snapshots, milestones 35-36) is done. Phase 14 (section 20: document snapshots, milestones 37-38) is done. Phase 15 (section 21: key expiry, milestones 39-40) is done. Phase 16 (section 22: namespaces, milestones 41-42) is done. Phase 17 (section 23: indexes in checkpoints, milestones 43-44) is done. Phase 18 (section 24: indexes kept through compactions, milestones 45-46) is done. Phase 19 (section 25: document expiry, milestones 47-48) is done. Phase 20 (section 26: aggregates, milestones 49-50) is done. Phase 21 (section 27: rows, finished, milestones 51-52) is done. Phase 22 (section 28: better indexes, milestones 53-54) is done. Phase 23 (section 29: array elements, milestones 55-56) is done. Phase 24 (section 30: expressions, milestones 57-58) is done. The road to 1.0 (section 31: Phases 25-29, milestones 59-73) is planned; Phase 25 (section 32: encryption at rest, milestones 59-60) is done. Phase 26 (section 33: partial updates, milestones 61-62) is done. Phase 27 (section 34: element match and unwind, milestones 63-64) is done. Phase 28 (section 35: better indexes and explain) is in progress: milestone 65 is done, 66 is next. `include/hxql.h` declares only what exists.
 
 ## 1. Architecture
 
@@ -2158,7 +2158,7 @@ Decided (2026-12-26): hxql goes to a **1.0 release** after four more feature pha
 * **Phase 25: encryption at rest** (milestones 59-60). Records encrypted and authenticated with a key the caller gives (ChaCha20-Poly1305 from Monocypher, vendored: never a cipher of our own), keys and values both, and the checkpoints and saved indexes; a wrong key or a changed byte is `HXQ_E_CORRUPT`, never wrong data. A format step; a compaction encrypts a database, decrypts one, or changes its key; the tool and the flash adapter follow.
 * **Phase 26: partial updates** (milestones 61-62). A document changed in place without the caller reading and rewriting it: set, unset, increment (an atomic counter), push to and pull from an array, each written as expressions (`n = n + 1`), to one document or every match of a query, in one transaction; indexes, unique ones and the feed kept right. In the C API, the QL and the tool.
 * **Phase 27: element match and unwind** (milestones 63-64). One array element meeting several conditions (`any(items, sku = "x" and qty > 2)`), on a multikey index where one fits; and `[*]` in `group by` and `select`, a row per element (`group by tags[*] select count(*)`, `sum(items[*].price * items[*].qty)` of one element's values together).
-* **Phase 28: better indexes and explain** (milestones 65-66). Indexes of an expression (`lower(email)`, unique too; `floor(t / 3600)`), used by a query that writes the same expression; partial indexes, of the documents a filter selects; covering, a query answered from an index's keys alone (counts, projections of indexed paths) without reading documents; and a public `hxq_query_explain` (the plan a query takes, and why), with the tool's `explain`.
+* **Phase 28: better indexes and explain** (milestones 65-66). Indexes of an expression (`lower(email)`, unique too; `floor(t / 3600)`), used by a query that writes the same expression; partial indexes, of the documents a filter selects; covering, an aggregate query answered from an index's keys alone without reading documents (not projections: section 35); and a public `hxq_query_explain` (the plan a query takes, and why), with the tool's `explain`.
 * **Phase 29: 1.0 readiness** (milestones 67-73): below, beginning with a review of the cryptography by an outside person.
 
 Not before 1.0: full-text search, joins across collections, schema validation beyond unique indexes, values streamed in parts (blobs), sorts and groups that spill out of memory, language bindings, a CMake build, an amalgamated single file, and keys' index out of RAM (a 2.0 question, if ever).
@@ -2179,7 +2179,7 @@ Not before 1.0: full-text search, joins across collections, schema validation be
     * **The reviewer is found by the user.** Every finding is fixed or written down in `docs/CRYPTO.md` with its reason; a fix that changes the format is a format step, made before the freeze. Who reviewed, which commit and when are recorded there. A later change to that code before 1.0 goes back to the reviewer.
     * **1.0.0 waits for it**: without a finished review, 1.0 does not promise encryption at rest (it is documented as experimental, outside `STABILITY.md`'s promise), or is not released: the user's choice then.
 68. **API review and freeze**: every public declaration read once more, against `STABILITY.md`'s promise. What is wrong or will be is fixed now, while nothing depends on it:
-    * **Formats chosen by number** *(default)*: `hxq_options.format` (0: the default, the oldest format with what the database uses, as now) names the newest major an open may create or convert to; `HXQ_OPEN_SAVE_INDEXES` and `HXQ_OPEN_COMPOUND_INDEXES` stay as names for 7 and 10, documented as such (`HXQ_OPEN_COMPOUND_INDEXES` already means 10.0 and multikey, which its name does not say).
+    * **Formats chosen by number** *(default)*: `hxq_options.format` (0: the default, the oldest format with what the database uses, as now) names the least major an open creates or a compaction converts to (made in milestone 65, section 35; here it is reviewed with the rest); `HXQ_OPEN_SAVE_INDEXES` and `HXQ_OPEN_COMPOUND_INDEXES` stay as names for 7 and 10, documented as such (`HXQ_OPEN_COMPOUND_INDEXES` already means 10.0 and multikey, which its name does not say).
     * **Room to grow**: reserved fields (or a leading size) in the public structs callers allocate; `hxq_version()` (the library's version at run time, beside the macros) so a program can check what it is linked with.
     * **Duplicates and names**: the builders' pairs (`hxq_q_cmp` / `hxq_q_cmpx`, `hxq_query_order` / `_orderx`, `hxq_query_field` / `_selectx`) stay, documented as path shorthands of the expression forms; any name that reads wrongly now (each listed in the milestone's notes) is renamed with no alias, since nothing depends on it yet.
     * **Exported symbols**: an `HXQ_API` mark on every public function (visibility on GCC and clang, `dllexport`/`dllimport` on Windows), the rest hidden in a shared build; a test that lists the shared library's symbols and finds exactly `include/`'s.
@@ -2474,3 +2474,108 @@ hxq_status hxq_query_each(hxq_query *q, const char *path, hxq_qn f);
     * Tests: 3,500 random queries, 48,014 rows, each those of the lines; 27 planted bugs, 26 caught (two after tests were added), the one left equivalent (the parser's mark that it is in the rows, kept after an order: no filter outside an element is read after one).
 
 Not in this phase: naming the document's fields inside `any` or `each`, several arrays or nested ones unwound in one query, a line for a document with no element (an outer unwind), an element's place as a value, an index over two paths of one element (`items[*].sku, items[*].qty`: a format step), aggregates read from a multikey index, `[*]` in the path of an update's action, and functions over arrays (`sum(items[*].qty)` of one document inside a filter).
+
+## 35. Phase 28: better indexes and explain
+
+Decided (2026-12-30): Phase 28 finishes the indexes before 1.0: an index on an **expression** (`lower(email)`), an index of **part of a collection** (`t where status = "open"`), aggregates answered from an index's **keys alone**, and **`hxq_query_explain`**, which says what plan a query takes and why. It is the fourth phase of the road to 1.0 (section 31) and the last with features. The choices marked *(default)* were made while writing this plan and can be overruled before their milestone starts.
+
+### What planning changed in the road's outline
+
+* **A projection is not covered** *(the outline in section 31 said it would be)*. A row of a projection comes with its document's id, and an index entry holds a record's offset, not its id. The id is in the record's key, and a record has one CRC (and, encrypted, one tag) over its key and value together: to read the id checked is to read the document. Keeping ids in the entries would make every index larger for every user. Nor does a key say whether a number was written `1` or `1.0`, which a projection shows. So covering serves **aggregate queries**, whose rows have no id.
+* **`sum` gets a rule that does not depend on how numbers were written** *(default; it changes a result)*. Today `sum` is an integer only when every number summed was *encoded* as one: `[1, 2]` gives `3`, `[1.0, 2]` gives `3.0`, though `1` and `1.0` are one value everywhere else, and an index's key cannot tell them apart. From milestone 66 it is an integer when the **exact total** is one that fits int64 or uint64, and else the nearest double, as a group's value, a `min` and an expression's result are written already. It must change before the 1.0 freeze or never. `avg` stays a double.
+* **`hxq_options.format` comes now**, from milestone 68: the format below needs a way to be asked for, and a third flag beside `HXQ_OPEN_SAVE_INDEXES` and `HXQ_OPEN_COMPOUND_INDEXES` would be made only to be retired.
+
+### Why a format step: 12.0
+
+A reader before this phase takes a declaration of `lower(email)` for a bad path and one with a filter for a corrupt map, and a writer that ignored either would leave a unique index unchecked. So they need **format 12.0** (10.0 and more), which older libraries refuse cleanly (`HXQ_E_FORMAT`).
+
+* **Encrypted or not, by the header's flag.** 11.0 means encrypted; 12.0 is either, and header flag 1 says which. The places that today read `major >= HXQ_FORMAT_ENCRYPTED` as "encrypted" (the header, the record checks, opens, compactions, copies) ask the flag instead. In 11.0 the flag must still be there; in 12.0 its absence with a key given is `HXQ_E_KEY`, as for any database that is not encrypted.
+* **`hxq_options.format`**: 0 (as today) or the least major a new database is created as and a compaction converts to; what the other options need still raises it. 12 is the only way to 12.0. Values that name no format, or 11 without a key, are `HXQ_E_INVALID`. A compaction never lowers 12.0, but decrypts and encrypts it like any other. The tool's `--format N`.
+* **A declaration** in 12.0 is 9.0's map with an optional `"where"`, the filter's text (between `"paths"` and `"unique"`, where the deterministic encoding puts it); and an entry of `"paths"` may be an expression's text. What could be declared before is written as before, byte for byte. Saved indexes keep their form (`16k + 8` bytes an entry); a partial index has entries only for its documents.
+* **Meaning is now part of the format**: a saved index of `lower(email)` holds what `lower` gave when it was written. `FORMAT.md` says so, and names `QUERY.md`'s rules for expressions and filters as normative for it: after 1.0 they cannot change for what 12.0 can declare.
+
+### Indexes on expressions
+
+```
+hxq_index_create(d, "users", "lower(email)")
+hxq_index_create_unique(d, "users", "lower(email)")
+hxq_index_create(d, "log", "sensor, floor(t / 3600)")
+```
+
+* **A part of the list may be an expression** of paths and values, in the QL's grammar: at least one path, no parameter, no `[*]`, no `@` *(default)*. A part that reads as a path is that path, as today (`a-b` is a field; the difference is `a - b`). Commas inside brackets belong to the expression. Four parts at most, as now, in any mix; one may still be a path with `[*]`.
+* **The key is the value's**, 16 bytes, as a path's; a missing result (`lower` of a number) is a missing value.
+* **A query uses it by writing the same expression**: the same functions and operators on the same operands in the same order, whatever the blanks and brackets. `price * qty` does not serve `qty * price` *(default: no algebra)*. Values are the same when they are equal and of one encoding; a parameter counts as the value bound to it.
+* It then serves as a path does: `=`, `in`, ranges against values, and the order; and for aggregates the ends (`max(floor(t / 3600))`), rows in its order (`group by floor(t / 3600) as hour`) and `count(distinct lower(name))`. An expression that is not indexed uses no index, as today.
+* **Unique**: no two documents with one value of the expression; missing is not checked. The values are computed and compared, not only the keys.
+* **Evaluation without a query.** Expressions are nodes of an `hxq_query`; an index keeps a small one of its own, made when its declaration is read and not counted among the caller's. Computing a key may need memory: a write finds that out before it writes (`HXQ_E_NOMEM`, nothing changed).
+
+### Partial indexes
+
+```
+hxq_index_create(d, "orders", "t where status = \"open\"")
+hxq_index_create_unique(d, "users", "email where exists(email) and deleted = false")
+```
+
+* **`where` and a filter** after the parts: any filter without a parameter. The index has entries only for the documents it selects, so it is smaller, and a write that touches none of them costs the filter alone. An expired document is held as in any index.
+* **A query uses it only when its own filter implies the index's**, by these rules and no others *(default)*. Each condition joined by `and` at the top of the index's filter must follow from one condition at the top of the query's:
+    * the same condition, written the same (as for expressions);
+    * a comparison of the same path or expression that allows no value outside it: `n > 5`, `n = 7` or `n in [6, 7]` for `n > 0`; never on a path with `[*]`;
+    * for `exists(p)`: any `=`, `in` or range on `p`.
+  Conditions of a query's `each` do not count, nor do those inside an `any`: they are not of the document.
+* The conditions that are the index's own are met by every entry, so they do not stop an aggregate's index plan: `status = "open" select max(t)` reads one end of the index above.
+* **Unique among its documents**: two users may share an email if one is deleted. A document that comes to satisfy the filter is checked then.
+* Two indexes with one list and different filters are two indexes. `hxq_index_drop` takes the whole declaration, filter too. Among plans otherwise equal, a partial index is taken before a whole one; no choice between today's indexes changes.
+
+### Covering: aggregates from the keys
+
+* **An aggregate query reads no document** when every path and expression it names (filter, groups, aggregates) is a part of the index its plan reads, or is a condition of a partial index's own filter. The values are made again from each entry's key.
+* **Where a key does not say the value, that document is read**, entry by entry: text and bytes over 14 bytes, arrays, maps, and numbers of 2^53 or more in size. Smaller numbers, booleans, null, missing, short text and bytes are exact in a key. Results are the same bytes either way (which is why `sum` changes).
+* **A query with no condition an index helps with** reads a covering index instead of the collection: the one with the fewest parts, then the first declared. `select sum(n), avg(n)` on an index of `n` then reads no document. The index is built if it is not, as for any plan.
+* **Never** *(default)*: with a clock (an entry does not say that its document has expired), at a document snapshot (which changed documents are its own is known by id), on a multikey index, for rows per element, for an update.
+* A covered query does not read the documents, so it cannot find one damaged; `QUERY.md` says so. `hxq_index_check` does.
+
+### `hxq_query_explain`
+
+```c
+/* The plan q would take on the collection now, as a document (canonical
+ * CBOR, in a block for hxq_doc_free); nothing is read or built. */
+hxq_status hxq_query_explain(hxq_docs *docs, const char *coll, hxq_query *q,
+                             void **doc, size_t *len);
+/* The same at a document snapshot. */
+hxq_status hxq_dsnap_query_explain(hxq_dsnap *s, const char *coll, hxq_query *q,
+                                   void **doc, size_t *len);
+```
+
+* **A document, not a struct** *(default)*: it prints with `hxq_doc_json`, and later versions can add fields. Its shape is described in `QUERY.md`; which plan is chosen stays outside the 1.0 promise.
+* It says: `read` (`"collection"`, `"index"`, or `"count"` when nothing is), `index` (its declaration), `ranges` of keys, `order` (`"index"`, `"sort"` or `"none"`), for an aggregate how its rows are made (`"all"`, `"end"`, `"runs"`), `covered`, `documents` (the collection's count) and `entries` (the index's, when built).
+* **And why**: `indexes`, one item for each declared index, with whether it is built and a `why`: `"used"`, `"no condition on its first part"`, `"the filter does not imply its own"`, `"a better one was found"`, `"not built (a snapshot builds none)"`. The list of reasons is in `QUERY.md`.
+* It refuses what an open would refuse, with the same status (an unbound parameter, say). A query with actions is explained as the search for its matches.
+* **The plan is chosen apart from being carried out**: `plan` splits into a choice, which reads and builds nothing, and its use. Cursors and explain share the choice, so they cannot disagree.
+* The tool: `hxql my.db explain COLL 'QUERY'`, readable by default, `--json` for the document.
+
+### Milestones (each a separate commit)
+
+65. **Expression and partial indexes**: format 12.0 and `hxq_options.format`, declarations, their evaluation in every path that makes keys (writes, builds, unique checks, updates, refreshes, checks), the planner's matching and implication, the tool (`--format`, `index-create` and `index-drop` with the new texts), `FORMAT.md` (with a worked example), `QUERY.md`, README, AGENTS.md. Tests:
+    * `tests/format.c`: 12.0's header plain and encrypted, declarations pinned byte for byte, every older declaration unchanged; `tests/encrypt.c` and `tests/compact.c`: every conversion among 4.1, 10.0, 11.0 and 12.0, with and without a key;
+    * `tests/dindex.c`: declarations and their errors, the plans pinned, each implication rule at its edges (`n >= 0` does not imply `n > 0`; other classes; `[*]`; `any`; `or`; `not`), each result a full read's;
+    * `tests/query.c`: random queries on random expression and partial indexes, alone and in compound ones, against the model and an unindexed twin, with a count of how often each kind was used;
+    * `tests/unique.c`: unique expression and partial indexes against the model, documents moving in and out of the filter; `tests/update.c`: the same through updates;
+    * `tests/docckpt.c`, `tests/docshared.c`, `tests/docsnap.c`, `tests/replica.c`, `tests/crash.c`: entry for entry a build's, encrypted too; the allocation sweeps in `tests/docs.c`.
+    Done. An index with an expression or a filter keeps a small query of its own (`hxq__cindex.q`), whose nodes the evaluator, the parser and the planner's comparisons already understand. Decisions and changes:
+    * **A comparison of an expression with values alone is a node of its own** (`N_CMPV`; its side of values computed once, at the open), as one of a path already was: the planner reads both alike.
+    * **Expressions of operands are as they are written**: `lower("s")` is of the text, as in a query, and `(a)`, a path in brackets, is refused (write `a`).
+    * **`!=` in an index's filter is implied too** (`status = "open"` for `status != "done"`), and an `in` by an `in` within it.
+    * **A document outside a filter has no entry**, so upkeep keeps a partial index's keys as a multikey index's: none or more for each document.
+    * **`hxq_stats.encrypted`** (new): the major no longer says it. Every reader of records is told it by the header's flag (`db->enc`); the feed was found asking the major by the tests of `update` and `replica`.
+    * **Format 11 asked for by a database being decrypted** gives 10.0, as 11.0's own decryption does.
+    * The tool's `check` compares a partial index with one built anew, as it does a multikey one (no order gives all its documents).
+    * **The random queries are in `tests/dindex.c`**, not `tests/query.c`: against an unindexed twin, whose engine the models already check.
+    * Tests: 6,912 pairs of comparisons (filter and query), 984 of them implied, none wrongly and none missed that the rules cover; 4,200 random queries on random sets of these indexes, 2,462 through one (1,515 with an expression, 513 partial), each the unindexed twin's rows, 1,328 indexes checked against a build; twenty steps between formats, each whole and in steps; 43 planted bugs, 41 caught (three after tests were added), the two left equivalent (a reader's file never changes from encrypted to not, and format 11 without a key is 10.0 by another way too).
+66. **Covering and explain**: values from keys, the covering plans, `sum`'s rule, `hxq_query_explain` and its snapshot twin, the tool's `explain`, an example (`examples/doc_explain.c`: users found by `lower(email)`, open orders, a covered report, each with its plan), the documents. Tests:
+    * every value class at the edge of what a key says (14 and 15 bytes, 2^53 either side, both zeros, NaN, infinities, text with zero bytes): the value from the key is the document's, or the document is read;
+    * `tests/query.c`: random aggregate queries on covering indexes against the model, byte for byte, with the documents read counted (none for a covered query of exact keys); `tests/agg_model.h` and `tests/agg.c` learn `sum`'s rule;
+    * explain's plan is the cursor's for every random query of `tests/query.c`, and explaining builds nothing and leaves the store and its stats as they were; `tests/dindex.c`: each `why`; the allocation sweeps; `tests/tool.c`.
+
+Both end with the full native run, `DOCS=0`, TSan, planted bugs, and the changed suites under wine.
+
+Not in this phase: ids or whole values in index entries (covered projections), covering with a clock or at a snapshot, algebra on expressions (`qty * price` for `price * qty`), expressions of `[*]` paths in an index, unique multikey indexes, a plan using two indexes, statistics or costs in the choice of a plan, choosing an index by hand, and the documents a query really read (`explain` says what it would do, not what it did).

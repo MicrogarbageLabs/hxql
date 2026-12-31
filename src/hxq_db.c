@@ -96,6 +96,7 @@ struct hxq_db
     uint32_t iters;   /* open iterators: writes and close are HXQ_E_BUSY */
     uint32_t docs;    /* attached docs handles: close and compact are BUSY */
     uint16_t major;   /* the file's format major: 1 (no markers) or 2 */
+    int enc;          /* the file is encrypted (its header says so) */
     int dirty;        /* records appended since the last marker */
     uint64_t recovered; /* bytes of unsynced tail dropped at open */
     uint64_t last_txn;  /* the largest transaction id written or seen */
@@ -639,7 +640,7 @@ static hxq_status read_header(hxq_db *db, uint64_t off,
     s = st_read(db, off, hdr, HXQ_RECORD_HEADER_SIZE);
     if (s != HXQ_OK)
         return s;
-    return hxq__record_decode(hdr, db->major, db->opt.max_key_len,
+    return hxq__record_decode_enc(hdr, db->major, db->enc, db->opt.max_key_len,
                               db->opt.max_value_len, remaining, r);
 }
 
@@ -1030,7 +1031,7 @@ static hxq_status ckpt_open(hxq_db *db, uint64_t c, uint64_t mend, uint64_t *fro
         return HXQ_E_CORRUPT;
     s = st_read(db, c, hdr, sizeof hdr);
     if (s == HXQ_OK)
-        s = hxq__record_decode(hdr, db->major, db->opt.max_key_len,
+        s = hxq__record_decode_enc(hdr, db->major, db->enc, db->opt.max_key_len,
                                db->opt.max_value_len, mend - c, &r);
     if (s == HXQ_OK)
         s = ckpt_read(db, c, &r, db->ix, 1, &info);
@@ -1253,7 +1254,7 @@ static hxq_status torn_v1(hxq_db *db, uint64_t at, int *torn)
     s = st_read(db, at, hdr, sizeof hdr);
     if (s != HXQ_OK)
         return s;
-    s = hxq__record_decode(hdr, db->major, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
+    s = hxq__record_decode_enc(hdr, db->major, db->enc, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
                            (uint64_t)-1, &r);
     if (s == HXQ_OK && at + HXQ_RECORD_HEADER_SIZE + r.klen + r.vlen >= db->end)
         return HXQ_OK;
@@ -1406,27 +1407,36 @@ static hxq_status visible_end(hxq_db *db, uint64_t from, uint64_t *end,
  * writable open starts it again; *blank tells. A complete, valid header is
  * not blank.
  */
-/* The format a new database (or a compaction's copy) is written as: 10.0
- * with compound indexes, or for a copy of a 10.0 database; 9.0 for a copy
- * of a 9.0 database; 8.0 with a
- * clock (keys and documents may expire), or for a copy of an 8.0
- * database; 7.0 with saved indexes; 6.0 for a copy of a 6.0 database; 5.0
- * when values are compressed (compress_min), or the copy holds compressed
- * records; else 4.1. */
-static uint16_t new_major(const hxq_db *db)
+/* The format a new database, or a compaction's copy of db, is written as,
+ * encrypted or not: the oldest with what it uses. 12.0 for a copy of a 12.0
+ * database; 10.0 with compound indexes, or for a copy of a 10.0 one (or an
+ * 11.0 one, decrypted); 9.0 for a copy of a 9.0 one; 8.0 with a clock (keys
+ * and documents may expire), or for a copy of an 8.0 one; 7.0 with saved
+ * indexes; 6.0 for a copy of a 6.0 one; 5.0 when values are compressed
+ * (compress_min; else every value is written plain); else 4.1. Then at
+ * least hxq_options.format; and encrypted, at least 11.0. */
+static uint16_t new_major(const hxq_db *db, int enc)
 {
-    if ((db->opt.flags & HXQ_OPEN_COMPOUND_INDEXES) || db->major >= HXQ_FORMAT_MULTIKEY)
-        return HXQ_FORMAT_MULTIKEY; /* (10.0 is 9.0 and more) */
-    if (db->major >= HXQ_FORMAT_INDEXES)
-        return HXQ_FORMAT_INDEXES; /* (9.0 is 8.0 and more) */
-    if (db->opt.clock || db->major >= HXQ_FORMAT_DOC_EXPIRY)
-        return HXQ_FORMAT_DOC_EXPIRY; /* (8.0 is 7.0 and more) */
-    if ((db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX)
-        return HXQ_FORMAT_SAVED_IX; /* (7.0 is 6.0 and more) */
-    if (db->major >= HXQ_FORMAT_EXPIRY)
-        return HXQ_FORMAT_EXPIRY;
-    return db->opt.compress_min || db->major >= HXQ_FORMAT_COMPRESSED ? HXQ_FORMAT_COMPRESSED
-                                                                      : HXQ_FORMAT_MAJOR;
+    uint16_t m = db->major, want = (uint16_t)db->opt.format;
+    if (m >= HXQ_FORMAT_EXPR_IX)
+        m = HXQ_FORMAT_EXPR_IX; /* (12.0 is 10.0 and more) */
+    else if ((db->opt.flags & HXQ_OPEN_COMPOUND_INDEXES) || m >= HXQ_FORMAT_MULTIKEY)
+        m = HXQ_FORMAT_MULTIKEY; /* (10.0 is 9.0 and more) */
+    else if (m >= HXQ_FORMAT_INDEXES)
+        m = HXQ_FORMAT_INDEXES; /* (9.0 is 8.0 and more) */
+    else if (db->opt.clock || m >= HXQ_FORMAT_DOC_EXPIRY)
+        m = HXQ_FORMAT_DOC_EXPIRY; /* (8.0 is 7.0 and more) */
+    else if ((db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || m >= HXQ_FORMAT_SAVED_IX)
+        m = HXQ_FORMAT_SAVED_IX; /* (7.0 is 6.0 and more) */
+    else if (m >= HXQ_FORMAT_EXPIRY)
+        m = HXQ_FORMAT_EXPIRY;
+    else
+        m = db->opt.compress_min ? HXQ_FORMAT_COMPRESSED : HXQ_FORMAT_MAJOR;
+    if (want == HXQ_FORMAT_ENCRYPTED && !enc)
+        want = HXQ_FORMAT_MULTIKEY; /* (a compaction that decrypts) */
+    if (m < want)
+        m = want;
+    return enc && m < HXQ_FORMAT_ENCRYPTED ? HXQ_FORMAT_ENCRYPTED : m;
 }
 
 static hxq_status append_marker(hxq_db *db);
@@ -1439,7 +1449,8 @@ static hxq_status start_encrypted(hxq_db *db)
     hxq_status s = crypt_new(&db->cfg, &db->cr);
     if (s != HXQ_OK)
         return s;
-    hxq__header_encode_epoch(buf, HXQ_FORMAT_ENCRYPTED, db->epoch);
+    db->enc = 1;
+    hxq__header_encode_enc(buf, db->major, db->epoch, 1);
     key_record(&db->cr, buf + HXQ_HEADER_SIZE);
     s = st_append(db, buf, sizeof buf);
     if (s == HXQ_OK) {
@@ -1468,7 +1479,7 @@ static hxq_status key_check(hxq_db *db)
     s = db->end >= HXQ_HEADER_SIZE + HXQ_KEY_SIZE ? st_read(db, HXQ_HEADER_SIZE, rec, sizeof rec)
                                                   : HXQ_E_CORRUPT;
     if (s == HXQ_OK)
-        s = hxq__record_decode(rec, db->major, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
+        s = hxq__record_decode_enc(rec, db->major, db->enc, HXQ_MAX_KEY_CAP, HXQ_MAX_VALUE_CAP,
                                db->end - HXQ_HEADER_SIZE, &r);
     if (s == HXQ_OK && (r.op != HXQ_OP_KEY ||
                         hxq__crc32c(hxq__crc32c(0, rec, 16), rec + HXQ_RECORD_HEADER_SIZE,
@@ -1512,7 +1523,7 @@ static hxq_status blank_header(hxq_db *db, int *blank)
     *blank = 0;
     if (s != HXQ_OK)
         return s;
-    hxq__header_encode(want, db->has_cfg ? HXQ_FORMAT_ENCRYPTED : new_major(db));
+    hxq__header_encode_enc(want, new_major(db, db->has_cfg), 0, db->has_cfg);
     if (n == HXQ_HEADER_SIZE && memcmp(got, want, n) == 0)
         return HXQ_OK;
     for (i = 0; i < n; i++)
@@ -1652,13 +1663,13 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
 
     if (s == HXQ_OK && db->end == 0) {
         uint8_t hdr[HXQ_HEADER_SIZE];
-        db->major = db->has_cfg ? HXQ_FORMAT_ENCRYPTED : new_major(db);
+        db->major = new_major(db, db->has_cfg);
         if (db->readonly)
             s = HXQ_E_CORRUPT;
         else if (db->has_cfg) /* the header, the KEY record, a marker: synced */
             s = start_encrypted(db);
         else {
-            hxq__header_encode(hdr, db->major);
+            hxq__header_encode_enc(hdr, db->major, 0, 0);
             s = st_append(db, hdr, sizeof hdr);
             if (s == HXQ_OK)
                 s = st_status(db->st.sync(db->st.ctx));
@@ -1675,8 +1686,9 @@ hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out)
         if (s == HXQ_OK) {
             db->major = h.major;
             db->epoch = h.epoch;
+            db->enc = h.enc;
         }
-        if (s == HXQ_OK && db->major >= HXQ_FORMAT_ENCRYPTED)
+        if (s == HXQ_OK && db->enc)
             s = key_check(db); /* the key, before anything is read */
         else if (s == HXQ_OK && db->has_cfg)
             s = HXQ_E_KEY; /* a key for a database that is not encrypted */
@@ -2704,6 +2716,7 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out)
     out->live_bytes = HXQ_HEADER_SIZE + hxq__index_live_bytes(db->ix);
     out->recovered_bytes = db->recovered;
     out->format_major = db->major;
+    out->encrypted = db->enc != 0;
     out->checkpoint_at = db->ckpt;
     out->ordered_bytes = hxq__ord_bytes(db->ord);
     out->epoch = db->epoch;
@@ -2746,8 +2759,11 @@ static hxq_status switch_file(hxq_db *db, hxq_storage *nst)
     }
     { /* the new file's key (its own salt) */
         crypt cr = db->cr;
+        int enc = db->enc;
         db->cr = n->cr;
         n->cr = cr;
+        db->enc = n->enc;
+        n->enc = enc;
         db->nonce_ok = 0;
     }
     st = db->st, ix = db->ix, end = db->end, major = db->major;
@@ -2841,7 +2857,7 @@ hxq_status hxq__refresh_raw(hxq_db *db, int *changed, int notes)
         return s;
     if (mend <= db->end)
         return HXQ_OK; /* nothing synced since */
-    if (db->major >= HXQ_FORMAT_ENCRYPTED && !db->cr.on) {
+    if (db->enc && !db->cr.on) {
         /* opened before its creation was synced: its KEY record now */
         old = db->end;
         db->end = mend;
@@ -4024,6 +4040,7 @@ static void take_index(hxq_db *db, hxq_index *nix, hxq_ordered *nord, uint64_t e
     db->major = db->cp.major ? db->cp.major : HXQ_FORMAT_MAJOR;
     hxq__wipe(&db->cr, sizeof db->cr); /* the copy's cipher (and key) from now on */
     db->cr = db->cp.cr;
+    db->enc = db->cr.on;
     db->nonce_ok = 0;
     if (db->next_set) {
         hxq__wipe(&db->cfg, sizeof db->cfg);
@@ -4111,25 +4128,8 @@ static hxq_status cp_begin(hxq_db *db, const hxq_storage *dst, int how)
     s = c->cr.on ? new_index(db, cp_key_read, db, &c->nix)
                  : new_index(db, key_read_from, &c->dst, &c->nix);
     if (s == HXQ_OK) {
-        /* compound indexes: 10.0 (9.0 stays so without them); a clock:
-         * 8.0; saved indexes: 7.0;
-         * expiring records: 6.0 (compressed records stay so, and plain
-         * ones from compress_min on are squeezed); compress_min: 5.0,
-         * every value from it on compressed where that pays; else 4.1,
-         * every value plain (readable by 4.x hxql again) */
-        c->major = (db->opt.flags & HXQ_OPEN_COMPOUND_INDEXES) ||
-                           db->major >= HXQ_FORMAT_MULTIKEY
-                       ? HXQ_FORMAT_MULTIKEY
-                   : db->major >= HXQ_FORMAT_INDEXES ? HXQ_FORMAT_INDEXES
-                   : db->opt.clock || db->major >= HXQ_FORMAT_DOC_EXPIRY ? HXQ_FORMAT_DOC_EXPIRY
-                   : (db->opt.flags & HXQ_OPEN_SAVE_INDEXES) || db->major >= HXQ_FORMAT_SAVED_IX
-                       ? HXQ_FORMAT_SAVED_IX
-                   : db->major >= HXQ_FORMAT_EXPIRY ? HXQ_FORMAT_EXPIRY
-                   : db->opt.compress_min           ? HXQ_FORMAT_COMPRESSED
-                                                    : HXQ_FORMAT_MAJOR;
-        if (c->cr.on) /* encrypted: 11.0 (10.0 and more), its KEY record first */
-            c->major = HXQ_FORMAT_ENCRYPTED;
-        hxq__header_encode_epoch(hdr, c->major, db->epoch + 1); /* a new epoch */
+        c->major = new_major(db, c->cr.on);
+        hxq__header_encode_enc(hdr, c->major, db->epoch + 1, c->cr.on); /* a new epoch */
         s = dst_append(&c->dst, hdr, sizeof hdr, &c->at);
         if (s == HXQ_OK && c->cr.on) {
             uint8_t key[HXQ_KEY_SIZE];
@@ -4680,7 +4680,7 @@ hxq_status hxq_snap_copy_begin(hxq_snap *sn, const hxq_storage *dst)
     }
     /* the records as they are: a compressing database's copy is 5.0 */
     sn->copy.major = db->major >= HXQ_FORMAT_COMPRESSED ? db->major : HXQ_FORMAT_MAJOR;
-    hxq__header_encode(hdr, sn->copy.major);
+    hxq__header_encode_enc(hdr, sn->copy.major, 0, db->cr.on);
     if (db->cr.on) {
         key_record(&sn->copy.cr, hdr + HXQ_HEADER_SIZE);
         hlen += HXQ_KEY_SIZE;
@@ -5141,7 +5141,7 @@ uint16_t hxq__db_major(const hxq_db *db)
 
 int hxq__db_encrypted(const hxq_db *db)
 {
-    return db->cr.on;
+    return db->enc;
 }
 
 hxq_status hxq__db_expiry(hxq_db *db, uint64_t off, const hxq_record *r, uint64_t *at)

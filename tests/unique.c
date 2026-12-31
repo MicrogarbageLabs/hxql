@@ -34,6 +34,7 @@ static hxq_db *open_ram9(uint64_t (*clock)(void *))
     hxq_options_init(&o);
     o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES;
     o.clock = clock;
+    o.format = 12;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
     return db;
 }
@@ -94,19 +95,26 @@ typedef struct mindex
 {
     const char *text;
     int np, f[NF];
+    int zero;  /* its first path missing counts as 0 */
+    int where; /* 1: only documents whose c is 2; 2: with b, c not null */
 } mindex;
-static const mindex mix[4] = {
-    { "a", 1, { 0 } },
-    { "a, b", 2, { 0, 1 } },
-    { "b, c", 2, { 1, 2 } },
-    { "c, a, b", 3, { 2, 0, 1 } },
+#define NMIX 7
+static const mindex mix[NMIX] = {
+    { "a", 1, { 0 }, 0, 0 },
+    { "a, b", 2, { 0, 1 }, 0, 0 },
+    { "b, c", 2, { 1, 2 }, 0, 0 },
+    { "c, a, b", 3, { 2, 0, 1 }, 0, 0 },
+    /* 12.0 (milestone 65): an expression, and of part of the collection */
+    { "coalesce(a, 0), b", 2, { 0, 1 }, 1, 0 },
+    { "a where c = 2", 1, { 0 }, 0, 1 },
+    { "coalesce(b, 0) where exists(b) and c != null", 1, { 1 }, 1, 2 },
 };
 
 typedef struct world
 {
     int present[NIDS];
     int v[NIDS][NF];   /* pool index, -1: missing */
-    int declared[4];   /* which of mix are declared (unique) */
+    int declared[NMIX];   /* which of mix are declared (unique) */
 } world;
 
 static uint32_t rng;
@@ -118,13 +126,26 @@ static uint32_t rnd(void)
     return rng;
 }
 
+/* Is a document with values v one of index m's? */
+static int in_part(const mindex *m, const int *v)
+{
+    int c = v[2] < 0 ? -1 : eqcls[v[2]];
+    return m->where == 0 || (m->where == 1 ? c == 1 : v[1] >= 0 && c != 4);
+}
+
 /* Do values v and w (pool indexes) hold one value at index m's paths, none
  * missing? */
 static int same_at(const mindex *m, const int *v, const int *w)
 {
     int k;
+    if (!in_part(m, v) || !in_part(m, w))
+        return 0;
     for (k = 0; k < m->np; k++) {
         int a = v[m->f[k]], b = w[m->f[k]];
+        if (k == 0 && m->zero) {
+            a = a < 0 ? 3 : a; /* (pool's 0) */
+            b = b < 0 ? 3 : b;
+        }
         if (a < 0 || b < 0 || eqcls[a] != eqcls[b])
             return 0;
     }
@@ -135,7 +156,7 @@ static int same_at(const mindex *m, const int *v, const int *w)
 static int clashes(const world *w, int id, const int *v)
 {
     int k, j;
-    for (k = 0; k < 4; k++) {
+    for (k = 0; k < NMIX; k++) {
         if (!w->declared[k])
             continue;
         for (j = 0; j < NIDS; j++)
@@ -229,8 +250,8 @@ HXTEST(random_writes_against_a_model, .timeout_ms = 300000)
         HXREQUIRE_EQ_INT(hxq_coll_create(d, "u"), HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_coll_create(ref, "u"), HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_index_create(d, "u", "c"), HXQ_OK); /* (not unique) */
-        for (k = 0; k < 4; k++) /* some declared before any document */
-            if (round % 4 != 3 && rnd() % 2)
+        for (k = 0; k < NMIX; k++) /* some declared before any document */
+            if (round % 4 != 3 && rnd() % 3 == 0)
                 declare(d, &w, k, &decl_refused);
         for (step = 0; step < 1500; step++) {
             uint32_t r = rnd() % 100;
@@ -281,11 +302,11 @@ HXTEST(random_writes_against_a_model, .timeout_ms = 300000)
                 }
                 in_txn = 0;
             } else if (r < 91) { /* declare one (in a transaction too) */
-                k = (int)(rnd() % 4);
+                k = (int)(rnd() % NMIX);
                 if (!w.declared[k])
                     declare(d, &w, k, &decl_refused);
             } else if (r < 94) { /* drop one */
-                k = (int)(rnd() % 4);
+                k = (int)(rnd() % NMIX);
                 HXCHECK_EQ_INT(hxq_index_drop(d, "u", mix[k].text),
                                w.declared[k] ? HXQ_OK : HXQ_NOT_FOUND);
                 w.declared[k] = 0;
@@ -521,6 +542,7 @@ static int script(long fail, int once)
     c.fail_once = once;
     hxq_options_init(&o);
     o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES;
+    o.format = 12;
     o.alloc = &a;
     s = hxq_open(NULL, &o, &db);
     if (s != HXQ_OK) {
@@ -552,6 +574,10 @@ static int script(long fail, int once)
         STEP(hxq_index_create_unique(d, "u", "a"), HXQ_OK);
         STEP(hxq_index_create_unique(d, "u", "b"), HXQ_OK);
         STEP(hxq_index_create_unique(d, "u", "c"), HXQ_E_EXISTS);
+        STEP(hxq_index_create_unique(d, "u", "upper(b)"), HXQ_OK);
+        STEP(hxq_index_create_unique(d, "u", "c + 1"), HXQ_E_EXISTS);
+        STEP(hxq_index_create_unique(d, "u", "lower(b) where a >= 300"), HXQ_OK);
+        STEP(putj(d, "u", "x", "{\"a\":400,\"b\":\"SAME a long text 1\"}"), HXQ_E_EXISTS);
         STEP(putj(d, "u", "x", "{\"a\":3}"), HXQ_E_EXISTS);
         STEP(putj(d, "u", "x", "{\"a\":300,\"b\":\"same a long text 1\"}"), HXQ_E_EXISTS);
         STEP(putj(d, "u", "x", "{\"a\":300}"), HXQ_OK);

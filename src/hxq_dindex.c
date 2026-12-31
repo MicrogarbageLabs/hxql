@@ -28,6 +28,11 @@
  * reaches there (the other paths' keys with it), or one with that path
  * missing if it reaches none; so it may be in a range several times.
  *
+ * Format 12.0: a part of an index may be an expression, and an index may
+ * have a filter (a partial index: a document that does not satisfy it has
+ * no entry). Both are kept as a small query of the index's own (x->q),
+ * evaluated by hxq_query.c.
+ *
  * Public domain (CC0). No warranty.
  */
 #include "hxq_doc_internal.h"
@@ -424,31 +429,63 @@ static int blank(char ch)
 
 #define PIECES_DONE ((size_t)-1)
 
-/* The next piece of a list of paths, from *at (0 at first): its bytes
+/* "where" at t[i], after a blank, a bracket or a quote, and before
+ * something that is no more of a path. */
+static int where_at(const char *t, size_t len, size_t i)
+{
+    static const char w[] = "where";
+    size_t k;
+    char c;
+    if (i == 0 || !(blank(t[i - 1]) || t[i - 1] == ')' || t[i - 1] == ']' || t[i - 1] == '"'))
+        return 0;
+    for (k = 0; k < 5; k++)
+        if (i + k >= len || (t[i + k] | 0x20) != w[k])
+            return 0;
+    if (i + 5 == len)
+        return 1;
+    c = t[i + 5];
+    return blank(c) || c == '(' || c == '"';
+}
+
+/* The next part of a declaration, from *at (0 at first): its bytes
  * [*start, *start + *plen), blanks around it left out; *at moves past its
- * comma, or to PIECES_DONE after the last. 0 when there is none left (an
- * empty text is one empty piece, so is what follows a last comma). */
-static int next_piece(const char *t, size_t len, size_t *at, size_t *start, size_t *plen)
+ * comma, or to PIECES_DONE after the last. *where: where a filter after it
+ * begins (0: none). 0 when there is none left (an empty text is one empty
+ * part, so is what follows a last comma). A comma in brackets is an
+ * expression's; a field called where is one where a part begins. */
+static int next_part(const char *t, size_t len, size_t *at, size_t *start, size_t *plen,
+                     size_t *where)
 {
     size_t i = *at, e;
+    uint32_t depth = 0;
     int quoted = 0;
     if (i == PIECES_DONE)
         return 0;
     while (i < len && blank(t[i]))
         i++;
     *start = i;
-    while (i < len && (quoted || t[i] != ',')) {
+    *where = 0;
+    while (i < len && (quoted || depth || t[i] != ',')) {
         if (t[i] == '"')
             quoted = !quoted;
-        else if (quoted && t[i] == '\\' && i + 1 < len)
-            i++;
+        else if (quoted) {
+            if (t[i] == '\\' && i + 1 < len)
+                i++;
+        } else if (t[i] == '(')
+            depth++;
+        else if (t[i] == ')' && depth)
+            depth--;
+        else if (!depth && i > *start && where_at(t, len, i)) {
+            *where = i + 5;
+            break;
+        }
         i++;
     }
     e = i;
     while (e > *start && blank(t[e - 1]))
         e--;
     *plen = e - *start;
-    *at = i < len ? i + 1 : PIECES_DONE;
+    *at = i < len && !*where ? i + 1 : PIECES_DONE;
     return 1;
 }
 
@@ -461,59 +498,104 @@ void hxq__ix_decl_free(hxq_mem *mem, hxq__cindex *x)
     if (x->text)
         hxq__free(mem, x->text, x->tlen + 1);
     x->text = NULL;
+    hxq_query_free(x->q); /* (no cursor is ever open on it) */
+    x->q = NULL;
+}
+
+/* Is part i of a part j of b? */
+static int same_part(const hxq__cindex *a, uint32_t i, const hxq__cindex *b, uint32_t j)
+{
+    if (!a->path[i] || !b->path[j])
+        return !a->path[i] && !b->path[j] &&
+               hxq__query_same_expr(a->q, a->node[i], b->q, b->node[j]);
+    return hxq__path_eq(a->path[i], b->path[j]);
 }
 
 int hxq__ix_same(const hxq__cindex *a, const hxq__cindex *b)
 {
     uint32_t i;
-    if (a->np != b->np)
+    if (a->np != b->np || a->part != b->part)
         return 0;
     for (i = 0; i < a->np; i++)
-        if (!hxq__path_eq(a->path[i], b->path[i]))
+        if (!same_part(a, i, b, i))
             return 0;
-    return 1;
+    return !a->part || hxq__query_same_where(a->q, b->q);
 }
 
 int hxq__ix_wide(const hxq__cindex *x)
 {
-    return x->np > 1 || x->unique;
+    return x->np > 1 || x->unique || x->q;
 }
 
-/* x->path[x->np] from t[0..n), unless it repeats one before it. */
-static hxq_status add_path(hxq_mem *mem, hxq__cindex *x, const char *t, size_t n,
+/* x->q, made if there is none. */
+static hxq_status own_query(hxq_docs *d, hxq__cindex *x)
+{
+    return x->q ? HXQ_OK : hxq__query_new_own(d, &x->q);
+}
+
+/* x's part np from t[0..n), a path or else (exprs) an expression, unless
+ * it repeats one before it. */
+static hxq_status add_part(hxq_docs *d, hxq__cindex *x, const char *t, size_t n, int exprs,
                            size_t *err_at)
 {
-    uint32_t i;
-    hxq_status s = hxq__path_parse(mem, t, n, &x->path[x->np], err_at);
-    if (s != HXQ_OK)
+    uint32_t i, k = x->np;
+    size_t e = 0, xe = 0;
+    hxq_status s = hxq__path_parse(d->mem, t, n, &x->path[k], &e);
+    if (s == HXQ_E_INVALID && exprs) {
+        x->path[k] = NULL;
+        s = own_query(d, x);
+        if (s == HXQ_OK)
+            s = hxq__ql_part(x->q, t, n, &x->node[k], &xe);
+        if (s == HXQ_E_INVALID && xe > e)
+            e = xe;
+    }
+    if (s != HXQ_OK) {
+        if (err_at)
+            *err_at = e;
         return s;
-    if (x->path[x->np]->nstar && x->multi) { /* one [*] path an index */
-        hxq__path_free(mem, x->path[x->np]);
+    }
+    if (x->path[k] && x->path[k]->nstar && x->multi) { /* one [*] path an index */
+        hxq__path_free(d->mem, x->path[k]);
         if (err_at)
             *err_at = hxq__path_star_at(t, n);
         return HXQ_E_INVALID;
     }
-    for (i = 0; i < x->np; i++)
-        if (hxq__path_eq(x->path[i], x->path[x->np])) {
-            hxq__path_free(mem, x->path[x->np]);
+    for (i = 0; i < k; i++)
+        if (same_part(x, i, x, k)) {
+            hxq__path_free(d->mem, x->path[k]);
             if (err_at)
                 *err_at = 0;
-            return HXQ_E_INVALID; /* a path twice */
+            return HXQ_E_INVALID; /* a part twice */
         }
-    if (x->path[x->np]->nstar)
+    if (x->path[k] && x->path[k]->nstar)
         x->multi = 1;
     x->np++;
     return HXQ_OK;
 }
 
-/* x->text: the pieces t[at[i]..at[i] + len[i]) joined by ", ". */
-static hxq_status join(hxq_mem *mem, hxq__cindex *x, const char *const *t, const size_t *len)
+/* x's filter from t[0..n). */
+static hxq_status add_where(hxq_docs *d, hxq__cindex *x, const char *t, size_t n,
+                            size_t *err_at)
+{
+    hxq_status s = own_query(d, x);
+    if (s == HXQ_OK)
+        s = hxq__ql_where(x->q, t, n, err_at);
+    if (s == HXQ_OK)
+        x->part = 1;
+    return s;
+}
+
+/* x is read: its text, the parts t[i][0..len[i]) joined by ", " and the
+ * filter w[0..wl) (wl 0: none) after " where "; its own query made ready. */
+static hxq_status finish(hxq_docs *d, hxq__cindex *x, const char *const *t, const size_t *len,
+                         const char *w, size_t wl)
 {
     uint32_t i;
     size_t n = 0;
     for (i = 0; i < x->np; i++)
         n += len[i] + (i ? 2 : 0);
-    x->text = (char *)hxq__alloc(mem, n + 1);
+    n += wl ? 7 + wl : 0;
+    x->text = (char *)hxq__alloc(d->mem, n + 1);
     if (!x->text)
         return HXQ_E_NOMEM;
     x->tlen = n;
@@ -524,24 +606,33 @@ static hxq_status join(hxq_mem *mem, hxq__cindex *x, const char *const *t, const
             x->text[n++] = ' ';
         }
         memcpy(x->text + n, t[i], len[i]);
+        x->at[i] = n;
+        x->len[i] = len[i];
         n += len[i];
     }
+    if (wl) {
+        memcpy(x->text + n, " where ", 7);
+        x->wat = n + 7;
+        x->wlen = wl;
+        memcpy(x->text + x->wat, w, wl);
+        n = x->wat + wl;
+    }
     x->text[n] = 0;
-    return HXQ_OK;
+    return x->q ? hxq__query_fold(x->q) : HXQ_OK;
 }
 
-hxq_status hxq__ix_decl(hxq_mem *mem, const char *text, size_t len, hxq__cindex *x,
+hxq_status hxq__ix_decl(hxq_docs *d, const char *text, size_t len, hxq__cindex *x,
                         size_t *err_at)
 {
-    const char *t[HXQ_IX_PATHS];
-    size_t tl[HXQ_IX_PATHS], at = 0, start, plen;
+    const char *t[HXQ_IX_PATHS], *w = NULL;
+    size_t tl[HXQ_IX_PATHS], at = 0, start, plen, where = 0, wl = 0;
     hxq_status s = HXQ_OK;
     if (!text) {
         if (err_at)
             *err_at = 0;
         return HXQ_E_INVALID;
     }
-    while (s == HXQ_OK && next_piece(text, len, &at, &start, &plen)) {
+    while (s == HXQ_OK && next_part(text, len, &at, &start, &plen, &where)) {
         size_t e = 0;
         if (x->np == HXQ_IX_PATHS) {
             s = HXQ_E_TOO_LARGE;
@@ -549,14 +640,26 @@ hxq_status hxq__ix_decl(hxq_mem *mem, const char *text, size_t len, hxq__cindex 
         }
         t[x->np] = text + start;
         tl[x->np] = plen;
-        s = add_path(mem, x, text + start, plen, &e);
+        s = add_part(d, x, text + start, plen, 1, &e);
         if (s == HXQ_E_INVALID && err_at)
             *err_at = start + e;
     }
+    if (s == HXQ_OK && where) {
+        size_t e = 0;
+        while (where < len && blank(text[where]))
+            where++;
+        while (len > where && blank(text[len - 1]))
+            len--;
+        w = text + where;
+        wl = len - where;
+        s = add_where(d, x, w, wl, &e);
+        if (s == HXQ_E_INVALID && err_at)
+            *err_at = where + e;
+    }
     if (s == HXQ_OK)
-        s = join(mem, x, t, tl);
+        s = finish(d, x, t, tl, w, wl);
     if (s != HXQ_OK)
-        hxq__ix_decl_free(mem, x);
+        hxq__ix_decl_free(d->mem, x);
     return s;
 }
 
@@ -579,11 +682,11 @@ static int text_is(const char *t, size_t tl, const char *name)
     return tl == strlen(name) && memcmp(t, name, tl) == 0;
 }
 
-hxq_status hxq__ix_decl_cbor(hxq_mem *mem, const uint8_t *p, size_t n, size_t *used,
+hxq_status hxq__ix_decl_cbor(hxq_docs *d, const uint8_t *p, size_t n, size_t *used,
                              hxq__cindex *x)
 {
-    const char *t[HXQ_IX_PATHS], *k;
-    size_t tl[HXQ_IX_PATHS], at = 0, kl;
+    const char *t[HXQ_IX_PATHS], *k, *w = NULL;
+    size_t tl[HXQ_IX_PATHS], at = 0, kl, wl = 0;
     hxq_chead h;
     uint64_t e, m, entries;
     hxq_status s;
@@ -593,8 +696,8 @@ hxq_status hxq__ix_decl_cbor(hxq_mem *mem, const uint8_t *p, size_t n, size_t *u
     if (h.major == 3) { /* one path */
         s = cbor_text(p, n, &at, &t[0], &tl[0]);
         if (s == HXQ_OK)
-            s = add_path(mem, x, t[0], tl[0], NULL);
-    } else if (h.major == 5 && (h.arg == 1 || h.arg == 2)) { /* 9.0 */
+            s = add_part(d, x, t[0], tl[0], 0, NULL);
+    } else if (h.major == 5 && h.arg >= 1 && h.arg <= 3) { /* 9.0, 12.0 */
         at = h.len;
         s = cbor_text(p, n, &at, &k, &kl);
         if (s == HXQ_OK && !text_is(k, kl, "paths"))
@@ -608,60 +711,86 @@ hxq_status hxq__ix_decl_cbor(hxq_mem *mem, const uint8_t *p, size_t n, size_t *u
             for (e = 0; s == HXQ_OK && e < m; e++) {
                 s = cbor_text(p, n, &at, &t[e], &tl[e]);
                 if (s == HXQ_OK)
-                    s = add_path(mem, x, t[e], tl[e], NULL);
+                    s = add_part(d, x, t[e], tl[e], 1, NULL);
             }
         }
-        if (s == HXQ_OK && entries == 2) {
+        for (e = 1; s == HXQ_OK && e < entries; e++) { /* "where", then "unique" */
             s = cbor_text(p, n, &at, &k, &kl);
-            if (s == HXQ_OK && (!text_is(k, kl, "unique") || at >= n ||
-                                (p[at] != 0xF4 && p[at] != 0xF5)))
-                s = HXQ_E_CORRUPT;
-            if (s == HXQ_OK)
+            if (s != HXQ_OK)
+                break;
+            if (e == 1 && text_is(k, kl, "where")) {
+                s = cbor_text(p, n, &at, &w, &wl);
+                if (s == HXQ_OK)
+                    s = add_where(d, x, w, wl, NULL);
+            } else if (e + 1 == entries && text_is(k, kl, "unique") && at < n &&
+                       (p[at] == 0xF4 || p[at] == 0xF5)) {
                 x->unique = p[at++] == 0xF5;
-            if (s == HXQ_OK && x->unique && x->multi)
-                s = HXQ_E_CORRUPT; /* (never declared) */
+            } else {
+                s = HXQ_E_CORRUPT;
+            }
         }
+        if (s == HXQ_OK && x->unique && x->multi)
+            s = HXQ_E_CORRUPT; /* (never declared) */
     } else {
         s = HXQ_E_CORRUPT;
     }
     if (s == HXQ_E_INVALID)
         s = HXQ_E_CORRUPT;
     if (s == HXQ_OK)
-        s = join(mem, x, t, tl);
+        s = finish(d, x, t, tl, w, wl);
     if (s != HXQ_OK) {
-        hxq__ix_decl_free(mem, x);
+        hxq__ix_decl_free(d->mem, x);
         return s;
     }
     *used = at;
     return HXQ_OK;
 }
 
+static void put_text(hxq_buf *b, const char *t, size_t n)
+{
+    hxq__cbor_put_head(b, 3, n);
+    hxq__buf_put(b, t, n);
+}
+
 void hxq__ix_decl_put(const hxq__cindex *x, hxq_buf *b)
 {
-    size_t at = 0, start, plen;
+    uint32_t i;
     if (!hxq__ix_wide(x)) {
-        hxq__cbor_put_head(b, 3, x->tlen);
-        hxq__buf_put(b, x->text, x->tlen);
+        put_text(b, x->text, x->tlen);
         return;
     }
-    hxq__buf_byte(b, 0xA2);
-    hxq__cbor_put_head(b, 3, 5);
-    hxq__buf_put(b, "paths", 5);
+    hxq__buf_byte(b, x->part ? 0xA3 : 0xA2);
+    put_text(b, "paths", 5);
     hxq__cbor_put_head(b, 4, x->np);
-    while (next_piece(x->text, x->tlen, &at, &start, &plen)) {
-        hxq__cbor_put_head(b, 3, plen);
-        hxq__buf_put(b, x->text + start, plen);
+    for (i = 0; i < x->np; i++)
+        put_text(b, x->text + x->at[i], x->len[i]);
+    if (x->part) {
+        put_text(b, "where", 5);
+        put_text(b, x->text + x->wat, x->wlen);
     }
-    hxq__cbor_put_head(b, 3, 6);
-    hxq__buf_put(b, "unique", 6);
+    put_text(b, "unique", 6);
     hxq__buf_byte(b, x->unique ? 0xF5 : 0xF4);
+}
+
+hxq_status hxq__ix_holds(const hxq__cindex *x, const uint8_t *doc, size_t n, int *holds)
+{
+    *holds = 1;
+    return x->part ? hxq__query_holds(x->q, doc, n, holds) : HXQ_OK;
+}
+
+/* The key of doc's value at x's part i. */
+static hxq_status part_key(const uint8_t *doc, size_t n, const hxq__cindex *x, uint32_t i,
+                           uint8_t k[HXQ_IKEY])
+{
+    return x->path[i] ? hxq__ikey_doc(doc, n, x->path[i], k)
+                      : hxq__query_key(x->q, x->node[i], doc, n, k);
 }
 
 hxq_status hxq__ikeys_doc(const uint8_t *doc, size_t n, const hxq__cindex *x, uint8_t *k)
 {
     uint32_t i;
     for (i = 0; i < x->np; i++) {
-        hxq_status s = hxq__ikey_doc(doc, n, x->path[i], k + (size_t)i * HXQ_IKEY);
+        hxq_status s = part_key(doc, n, x, i, k + (size_t)i * HXQ_IKEY);
         if (s != HXQ_OK)
             return s;
     }
@@ -734,17 +863,21 @@ hxq_status hxq__ikeys_all(const uint8_t *doc, size_t n, const hxq__cindex *x, hx
     keyat a;
     size_t start = b->n;
     uint32_t i;
-    int stopped = 0;
-    hxq_status s = HXQ_OK;
+    int stopped = 0, holds;
+    hxq_status s = hxq__ix_holds(x, doc, n, &holds);
+    if (s != HXQ_OK || !holds) {
+        *count = 0;
+        return s;
+    }
     a.doc = doc;
     a.b = b;
     a.w = (size_t)x->np * HXQ_IKEY;
     a.slot = a.w; /* (none) */
     for (i = 0; s == HXQ_OK && i < x->np; i++)
-        if (x->path[i]->nstar)
+        if (x->path[i] && x->path[i]->nstar)
             a.slot = (size_t)i * HXQ_IKEY;
         else
-            s = hxq__ikey_doc(doc, n, x->path[i], a.k + (size_t)i * HXQ_IKEY);
+            s = part_key(doc, n, x, i, a.k + (size_t)i * HXQ_IKEY);
     if (s == HXQ_OK && a.slot < a.w)
         s = hxq__cbor_each(doc, n, x->path[a.slot / HXQ_IKEY], key_of, &a, &stopped);
     if (s == HXQ_OK && b->n == start) { /* one entry: no [*], or no value there */
@@ -802,7 +935,7 @@ hxq_status hxq__docs_ix_meta(hxq_docs *d, hxq__collection *c, const uint8_t *v,
         hxq__cindex *x = &c->ix[c->nix];
         size_t used;
         memset(x, 0, sizeof *x);
-        s = hxq__ix_decl_cbor(d->mem, v + pos, at + size - pos, &used, x);
+        s = hxq__ix_decl_cbor(d, v + pos, at + size - pos, &used, x);
         if (s != HXQ_OK)
             return s;
         c->nix++;
@@ -843,7 +976,8 @@ static int key_missing(const uint8_t *k, uint32_t np)
 }
 
 /* Do documents a and b have equal values at each of x's paths (the
- * query's equality)? HXQ_OK with *same, or HXQ_E_CORRUPT. */
+ * query's equality)? HXQ_OK with *same, HXQ_E_CORRUPT, or HXQ_E_NOMEM (an
+ * expression's). */
 static hxq_status same_values(const hxq__cindex *x, const uint8_t *a, size_t an,
                               const uint8_t *b, size_t bn, int *same)
 {
@@ -851,8 +985,15 @@ static hxq_status same_values(const hxq__cindex *x, const uint8_t *a, size_t an,
     *same = 1;
     for (i = 0; i < x->np && *same; i++) {
         size_t aa, as, ba, bs;
-        hxq_status s = hxq__cbor_find(a, an, x->path[i], &aa, &as);
-        hxq_status t = hxq__cbor_find(b, bn, x->path[i], &ba, &bs);
+        hxq_status s, t;
+        if (!x->path[i]) {
+            s = hxq__query_same(x->q, x->node[i], a, an, b, bn, same);
+            if (s != HXQ_OK)
+                return s == HXQ_E_NOMEM ? s : HXQ_E_CORRUPT;
+            continue;
+        }
+        s = hxq__cbor_find(a, an, x->path[i], &aa, &as);
+        t = hxq__cbor_find(b, bn, x->path[i], &ba, &bs);
         if (s == HXQ_NOT_FOUND || t == HXQ_NOT_FOUND) {
             *same = 0; /* (one key with a value missing: never here) */
             break;
@@ -966,18 +1107,19 @@ static hxq_status tup_add(hxq_docs *d, tuples *u, const hxq__cindex *x, const ui
         u->cap = cap;
     }
     for (i = 0; i < x->np; i++) {
-        size_t at, size, lat;
+        size_t at = 0, size = 0, lat;
         uint32_t l;
-        hxq_status s = hxq__cbor_find(doc, n, x->path[i], &at, &size);
-        if (s != HXQ_OK)
+        hxq_status s;
+        if (x->path[i] && hxq__cbor_find(doc, n, x->path[i], &at, &size) != HXQ_OK)
             return HXQ_E_CORRUPT; /* (its key has every value) */
         lat = u->t.n;
         hxq__buf_put(&u->t, "\0\0\0\0", 4);
         if (u->t.nomem)
             break;
-        s = hxq__cbor_canon_value(d->mem, doc + at, size, &u->t);
+        s = x->path[i] ? hxq__cbor_canon_value(d->mem, doc + at, size, &u->t)
+                       : hxq__query_canon(x->q, x->node[i], doc, n, &u->t);
         if (s != HXQ_OK)
-            return s;
+            return s == HXQ_NOT_FOUND ? HXQ_E_CORRUPT : s;
         l = (uint32_t)(u->t.n - lat - 4);
         memcpy(u->t.p + lat, &l, 4);
     }
@@ -1108,7 +1250,7 @@ hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
         uint8_t *ok = d->ikeys + (2 * (size_t)i) * HXQ_IKEY_MAX, *nk = ok + HXQ_IKEY_MAX;
         if (!x->ix)
             continue;
-        if (x->multi) { /* each one's keys in d->mk (never unique) */
+        if (x->multi || x->part) { /* its entries, 0 or more, in d->mk */
             ch->mat[i] = d->mk.n;
             if (ch->had_old) {
                 s = hxq__ikeys_all(d->old.p, d->old.n, x, &d->mk, &ch->nold[i]);
@@ -1121,14 +1263,21 @@ hxq_status hxq__docs_ix_prepare(hxq_docs *d, hxq__collection *c,
                     s = dix_reserve_n(d->mem, x->ix, ch->nnew[i]);
                 if (s != HXQ_OK)
                     return s == HXQ_E_NOMEM ? s : HXQ_E_INVALID;
+                if (x->unique && ch->nnew[i]) { /* (one: never multikey) */
+                    s = unique_check(d, x, d->mk.p + ch->mat[i] + ch->nold[i] * x->ix->w,
+                                     newdoc, newn, ch->had_old, ch->old_off);
+                    if (s != HXQ_OK)
+                        return s;
+                }
             }
             continue;
         }
-        if (ch->had_old && hxq__ikeys_doc(d->old.p, d->old.n, x, ok) != HXQ_OK)
-            return HXQ_E_CORRUPT;
+        if (ch->had_old && (s = hxq__ikeys_doc(d->old.p, d->old.n, x, ok)) != HXQ_OK)
+            return s == HXQ_E_NOMEM ? s : HXQ_E_CORRUPT;
         if (newdoc) {
-            if (hxq__ikeys_doc(newdoc, newn, x, nk) != HXQ_OK)
-                return HXQ_E_INVALID; /* checked documents always have one */
+            s = hxq__ikeys_doc(newdoc, newn, x, nk);
+            if (s != HXQ_OK) /* (checked documents always have one) */
+                return s == HXQ_E_NOMEM ? s : HXQ_E_INVALID;
             if (x->unique) {
                 s = unique_check(d, x, nk, newdoc, newn, ch->had_old, ch->old_off);
                 if (s != HXQ_OK)
@@ -1156,7 +1305,7 @@ void hxq__docs_ix_apply(hxq_docs *d, hxq__collection *c, const uint8_t *key,
         const uint8_t *ok = d->ikeys + (2 * (size_t)i) * HXQ_IKEY_MAX, *nk = ok + HXQ_IKEY_MAX;
         if (!x->ix)
             continue;
-        if (x->multi) {
+        if (x->multi || x->part) {
             const uint8_t *k = d->mk.p + ch->mat[i];
             size_t e, w = x->ix->w;
             for (e = 0; e < ch->nold[i]; e++, k += w)

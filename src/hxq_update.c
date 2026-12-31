@@ -515,11 +515,15 @@ static hxq_status check(upd *u)
         for (j = 0; s == HXQ_OK && j < c->nix; j++) {
             uint8_t nk[HXQ_IKEY_MAX];
             const hxq__cindex *x = &c->ix[j];
+            int holds;
             if (!x->unique)
                 continue;
-            if (hxq__ikeys_doc(d->buf.p, d->buf.n, x, nk) != HXQ_OK)
-                return HXQ_E_CORRUPT;
-            if (hxq__ikey_missing(nk, x->np))
+            s = hxq__ix_holds(x, d->buf.p, d->buf.n, &holds);
+            if (s == HXQ_OK && holds)
+                s = hxq__ikeys_doc(d->buf.p, d->buf.n, x, nk);
+            if (s != HXQ_OK)
+                return s == HXQ_E_NOMEM ? s : HXQ_E_CORRUPT;
+            if (!holds || hxq__ikey_missing(nk, x->np))
                 continue;
             if (!same)
                 s = check_unique(u, x, u->seen[j], nk, i, off);

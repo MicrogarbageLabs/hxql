@@ -603,7 +603,8 @@ top-level `and`s on its paths. On an index of paths `p1, ..., pk` it uses:
 
 Among the indexes, the one with the longest prefix of `=` and `in` wins,
 then one that gives the order, then one with ranges, then the one whose
-first such condition comes first in the filter, then the first declared.
+first such condition comes first in the filter, then one of part of the
+collection, then the first declared.
 For indexes of one path this is: `path = v` or `path in [...]` on an
 indexed path; otherwise an `order by` whose first key is an indexed path;
 otherwise ranges on an indexed path.
@@ -626,10 +627,46 @@ parameters alone is computed when the query opens and is then `path op
 value` above: `t > 3600 * 24` uses an index on `t` as `t > 86400` does
 (and so does `coalesce(3, 3) = a`, turned round). Such a side that is
 missing (`a = 1 / 0`) makes its condition false, and uses no index. A
-condition whose path is inside an expression (`a + 0 = 3`, `abs(a) =
-3`), or with paths on both sides (`a > b`), never uses an index, nor
-does an order whose first key is an expression; they read the
-candidates the rest of the filter gives, as `!=` does.
+condition with paths on both sides (`a > b`) never uses an index; one whose
+path is inside an expression (`a + 0 = 3`, `abs(a) = 3`), and an order whose
+first key is an expression, use only an index on that expression. Else they
+read the candidates the rest of the filter gives, as `!=` does.
+
+An index **on an expression** (format 12.0): a part of an index may be an
+expression where a path may, `"lower(email)"`, `"sensor, floor(t / 3600)"`,
+written as an order key is (so its first operand is read as a path), with at
+least one path and no parameter, `[*]` or `@` (`HXQ_E_INVALID`); below 12.0
+it is `HXQ_E_FORMAT`. A part that reads as a path is that path: `a-b` is a
+field, `a - b` a difference. A query uses it by **writing the same
+expression**: the same functions and operators on the same operands in the
+same order, blanks and brackets apart. `price * qty` does not serve `qty *
+price`; two values are the same when they are equal and of one encoding (`3`
+is not `3.0`), and a parameter is the value bound to it. Then everything
+said here of a path is so of the expression: `=`, `in` and ranges against
+values, the order, and the aggregate plans below. A document for which the
+expression is missing has an entry with it missing, and a unique index does
+not check it.
+
+An index **of part of a collection** (a **partial** index, format 12.0) has
+a filter after its parts: `"t where status = \"open\""`. The filter is any
+without a parameter. Only the documents that satisfy it have entries, and a
+unique one checks only those: `"email where deleted = false"` lets a deleted
+user share an email. (A field called `where` is a path where a part begins.)
+A query uses it **only when its own filter implies the index's**: when each
+condition joined by `and` at the top of the index's filter follows from one
+joined by `and` at the top of the query's, by one of these:
+
+* it is written the same (as for expressions above);
+* both compare the same path (without `[*]`) or expression with values, by
+  `=`, `!=` (the index's), `in` or ranges, and no value satisfies the
+  query's and not the index's: `n > 5`, `n >= 5`, `n = 7` and `n in [6, 7]`
+  each imply `n > 2` and `n != 3`;
+* it is `exists(p)`, and the query's is `=`, `in` or a range on `p`.
+
+The conditions of an `any` or an `each` imply nothing (they are of an
+element), though an `any` written the same does. A query that implies the
+filter and has nothing else for an index reads the whole of the partial
+index instead of the collection.
 
 A **multikey** index (format 10.0) has one path with `[*]`, at most one
 (`"tags[*]"`, `"author, tags[*]"`, `"items[*].sku"`): a document has an
@@ -661,13 +698,13 @@ of a class).
 
 An aggregate query chooses the same way (its `order by` orders the
 rows, not the documents), except that, before that, an index can answer
-it more directly, for aggregates and groups of plain paths (one of an
-expression never; an item over the rows, computed from each row, changes
+it more directly, for aggregates and groups of plain paths, or of
+expressions the index is on (an item over the rows, computed from each row, changes
 nothing: `select max(t) * 2 as m` reads the end of an index on `t`):
 
 * `min(p)` or `max(p)` alone, on an index where `p` is a path that
   every path before it has an `=` (`=`, not `in`), with no condition
-  other than those and ranges on `p`: the index is read from that end
+  other than those, ranges on `p` and a partial index's own: the index is read from that end
   (of the ranges' part of that combination), a run of equal keys at a
   time, until a run holds a document that matches and has not expired,
   instead of every document. So `sensor = "s1" select max(t)` reads one

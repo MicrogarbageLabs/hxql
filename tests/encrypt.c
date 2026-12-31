@@ -849,6 +849,126 @@ HXTEST(compactions_encrypt_decrypt_and_rekey)
     }
 }
 
+/* Every step between formats, by compactions, with a key and without: 12.0
+ * is either (the header's flag says), stays 12.0, and is what
+ * hxq_options.format asks for; every way of reading a 12.0 one. */
+HXTEST(formats_with_a_key_and_without)
+{
+    static const struct
+    {
+        uint32_t format, flags; /* asked for at the second open */
+        int from_key, to_key;
+        uint32_t from, want;
+    } steps[] = {
+        { 0, 0, 0, 0, 0, 4 },   { 12, 0, 0, 0, 0, 12 },  { 12, 0, 0, 1, 0, 12 },
+        { 0, 0, 0, 1, 0, 11 },  { 11, 0, 1, 1, 0, 11 },  { 12, 0, 1, 1, 0, 12 },
+        { 0, 0, 1, 0, 0, 10 },  { 11, 0, 1, 0, 0, 10 },  { 12, 0, 1, 0, 0, 12 },
+        { 0, 0, 0, 0, 12, 12 }, { 0, 0, 0, 1, 12, 12 },  { 0, 0, 1, 1, 12, 12 },
+        { 0, 0, 1, 0, 12, 12 }, { 11, 0, 1, 0, 12, 12 }, { 7, 0, 0, 0, 0, 7 },
+        { 5, 0, 0, 0, 7, 7 },   { 9, 0, 0, 0, 7, 9 },    { 4, 0, 0, 0, 10, 10 },
+        { 6, HXQ_OPEN_COMPOUND_INDEXES, 0, 0, 0, 10 },
+        { 12, HXQ_OPEN_COMPOUND_INDEXES, 0, 0, 0, 12 },
+    };
+    hxq_crypto a = make_key(5), b = make_key(6);
+    char path[1024];
+    size_t i;
+    snprintf(path, sizeof path, "%s", test_path("enc_formats.db"));
+    for (i = 0; i < sizeof steps / sizeof *steps; i++) {
+        hxq_options o;
+        hxq_db *db = NULL, *r = NULL;
+        hxq_stats st;
+        int how;
+        for (how = 0; how < 2; how++) { /* a compaction whole, and in steps */
+            uint32_t from = steps[i].from ? steps[i].from : steps[i].from_key ? 11 : 4;
+            int done = 0;
+            remove(path);
+            hxq_options_init(&o);
+            o.flags = HXQ_OPEN_CREATE;
+            o.format = steps[i].from;
+            o.crypto = steps[i].from_key ? &a : NULL;
+            HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
+            fill(db, 60);
+            HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+            HXCHECK_EQ_UINT(st.format_major, from);
+            HXCHECK_EQ_UINT(st.encrypted, (uint32_t)steps[i].from_key);
+            HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+            o.format = steps[i].format;
+            o.flags = steps[i].flags;
+            HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
+            HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+            HXCHECK_EQ_UINT(st.format_major, from); /* (an open converts nothing) */
+            if (steps[i].from_key != steps[i].to_key || how)
+                HXREQUIRE_EQ_INT(hxq_compact_crypto(db, steps[i].to_key ? &b : NULL), HXQ_OK);
+            if (!how) {
+                HXREQUIRE_EQ_INT(hxq_compact(db), HXQ_OK);
+            } else {
+                HXREQUIRE_EQ_INT(hxq_compact_begin(db), HXQ_OK);
+                while (!done)
+                    HXREQUIRE_EQ_INT(hxq_compact_step(db, 900, &done), HXQ_OK);
+            }
+            HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
+            HXCHECK_EQ_UINT(st.format_major, steps[i].want);
+            HXCHECK_EQ_UINT(st.encrypted, (uint32_t)steps[i].to_key);
+            HXREQUIRE_EQ_INT(hxq_put(db, "more", 4, "SECRET-m", 8), HXQ_OK);
+            HXCHECK(all_there(db, 60));
+            HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+            /* opened again, everything read; with the key it has, or none */
+            o.format = 0;
+            o.flags = HXQ_OPEN_CHECK_ALL;
+            o.crypto = steps[i].to_key ? NULL : &b;
+            HXCHECK_EQ_INT(hxq_open(path, &o, &db), HXQ_E_KEY);
+            o.crypto = !steps[i].to_key                              ? NULL
+                       : steps[i].from_key == steps[i].to_key && !how ? &a
+                                                                      : &b;
+            HXREQUIRE_EQ_INT(hxq_open(path, &o, &db), HXQ_OK);
+            HXCHECK(all_there(db, 60));
+            HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+            { /* a shared reader; a replica; a snapshot's copy */
+                hxq_options so = o;
+                hxq_storage ram;
+                hxq_snap *sn = NULL;
+                hxq_db *cp = NULL;
+                so.flags = HXQ_OPEN_SHARED;
+                HXREQUIRE_EQ_INT(hxq_open(path, &so, &r), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_put(db, "last", 4, "SECRET-l", 8), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+                HXCHECK_EQ_INT(hxq_refresh(r), HXQ_OK);
+                HXCHECK(all_there(r, 60) && hxq_count(r) == hxq_count(db));
+                HXREQUIRE_EQ_INT(hxq_close(r), HXQ_OK);
+                so.flags = HXQ_OPEN_RAM;
+                HXREQUIRE_EQ_INT(hxq_open(NULL, &so, &r), HXQ_OK);
+                HXCHECK_EQ_INT(hxq_replicate(db, r, 0, NULL), HXQ_OK);
+                HXCHECK(all_there(r, 60));
+                HXREQUIRE_EQ_INT(hxq_close(r), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_snapshot(db, &sn), HXQ_OK);
+                HXREQUIRE_EQ_INT(hxq_snap_copy_to(sn, &ram), HXQ_OK);
+                hxq_snap_close(sn);
+                so.flags = 0;
+                so.storage = &ram;
+                HXREQUIRE_EQ_INT(hxq_open(NULL, &so, &cp), HXQ_OK);
+                HXCHECK(all_there(cp, 60));
+                HXREQUIRE_EQ_INT(hxq_get_stats(cp, &st), HXQ_OK);
+                HXCHECK_EQ_UINT(st.format_major, steps[i].want);
+                HXCHECK_EQ_UINT(st.encrypted, (uint32_t)steps[i].to_key);
+                HXREQUIRE_EQ_INT(hxq_close(cp), HXQ_OK);
+            }
+            HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
+        }
+    }
+    { /* formats that cannot be asked for */
+        static const uint32_t bad[] = { 1, 2, 3, 11, 13, 99 };
+        hxq_options o;
+        hxq_db *db = NULL;
+        hxq_options_init(&o);
+        o.flags = HXQ_OPEN_RAM;
+        for (i = 0; i < sizeof bad / sizeof *bad; i++) {
+            o.format = bad[i];
+            HXCHECK_EQ_INT(hxq_open(NULL, &o, &db), HXQ_E_INVALID);
+        }
+    }
+}
+
 /* ---- the random source ----------------------------------------------------------------------------- */
 
 HXTEST(a_random_source_that_fails)

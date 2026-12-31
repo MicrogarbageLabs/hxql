@@ -1,4 +1,4 @@
-# hxql on-disk format, version 11.0
+# hxql on-disk format, version 12.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -37,19 +37,26 @@ refuses as a bad path (Metadata, and Saved indexes, under Documents,
 below); 10.0 is 9.0 and more. Version 11.0 is **encrypted**: the keys,
 values and checkpoints of an 11.0 stream are encrypted and authenticated
 (Encrypted streams, below), which every reader before 11.0 would take for
-the data itself; 11.0 is 10.0 and more, and only an encrypted stream is
-11.0. Everything else is unchanged.
+the data itself; 11.0 is 10.0 and more, and every 11.0 stream is
+encrypted. Version 12.0 lets a documents' index be on an **expression**,
+and of the **part of its collection** a filter selects: declarations every
+reader before 12.0 refuses, and an index a writer before it would not keep
+(Metadata, and Saved indexes, under Documents, below); 12.0 is 10.0 and
+more, and may be encrypted as 11.0 is, or not (the header's flag says).
+Everything else is unchanged.
 hxql writes new databases as 4.1, as 5.0 when it is asked to compress
 values, as 7.0 when it is asked to save indexes, as 8.0 when it is given
 a clock (it wrote 6.0 then before 8.0 existed), as 10.0 when it is
-asked for compound indexes (it wrote 9.0 then before 10.0 existed), or as
-11.0 when it is given a key. It
+asked for compound indexes (it wrote 9.0 then before 10.0 existed), as
+11.0 when it is given a key, or as the format it is asked for
+(`hxq_options.format`, the only way to 12.0) when that is newer. It
 still reads and writes every older file as what it is: 1.0 without
 markers, only 3.0 and later with transactions, 1.0 to 3.0 without
 checkpoints or epochs, only 5.0 and later with compressed values, only
 6.0 and later with expiring keys, only 8.0 and later with expiring
 documents, only 9.0 and later with declarations of several paths, and
-only 10.0 with paths with `[*]` in declarations. Where the versions
+only 10.0 and later with paths with `[*]` in declarations, and only 12.0
+with expressions or filters in them. Where the versions
 differ, this document says so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
@@ -85,9 +92,9 @@ trailer.
 | offset | size | field | value |
 |---:|---:|---|---|
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
-| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too; 9 for one whose indexes may have several paths; 10 for one whose indexes may have a path with `[*]`; 11 for one that is encrypted (1, 2 or 3 for an older file) |
+| 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too; 9 for one whose indexes may have several paths; 10 for one whose indexes may have a path with `[*]`; 11 for one that is encrypted; 12 for one whose indexes may be on expressions or of part of a collection (1, 2 or 3 for an older file) |
 | 10 | 2 | format minor | 1 for 4.1; 0 for 5.0 and later majors, and any older file |
-| 12 | 4 | flags | 0; 11.0: 1 (bit 0: encrypted) |
+| 12 | 4 | flags | 0; 11.0: 1 (bit 0: encrypted); 12.0: 0 or 1 |
 | 16 | 8 | epoch (4.1 and later) | 0 for a new database; reserved, 0, before 4.1 |
 | 24 | 4 | reserved | 0 |
 | 28 | 4 | CRC32C of bytes 0..27 | |
@@ -96,11 +103,12 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1 to 11, the format is unknown:
+3. If the major is anything other than 1 to 12, the format is unknown:
    refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
    newer major this way: a 2.0 reader would otherwise apply the writes of
    transactions that never committed.
-4. 11.0: flag bit 0 must be set (else the stream is corrupt). Otherwise
+4. 11.0: flag bit 0 must be set (else the stream is corrupt); 12.0: it is
+   set in an encrypted stream only. Otherwise
    accept any minor, and ignore the flags and the reserved bytes. A later
    minor version may only add things that an x.0 reader of the same major
    can safely skip. Anything else needs a new major.
@@ -262,6 +270,8 @@ CRC32C `0x4AEEEADE`):
 
 ## Encrypted streams (11.0)
 
+(What this document says of 11.0's encryption, here and elsewhere, is so of
+a 12.0 stream whose header has flag bit 0 set, and not of one without.)
 An 11.0 stream is encrypted with **ChaCha20-Poly1305** (RFC 8439) under
 a key of its own: **HChaCha20**(the master key, the stream's 16-byte
 salt). The master key is 32 bytes the writer and readers are given; a
@@ -657,7 +667,7 @@ collection, in any order. Each entry is a 5-element array:
 3. the next number id (0: every id is taken);
 4. `true` if the metadata key is there;
 5. an array of the declared indexes, in the order of the metadata, each
-   as the metadata has it (a text string, or in 9.0 a map).
+   as the metadata has it (a text string, or from 9.0 on a map).
 
 No name appears twice. A reader that starts from it applies the document
 and metadata keys after the checkpoint in log order. A PUT of a document
@@ -682,7 +692,11 @@ entry for each distinct key among the values that path reaches (the
 other paths' keys with it), or one with that path's key missing (16
 zero bytes) when it reaches none: no array there, or an empty one;
 entries of one document differ in their keys, so the order by key, then
-offset, is still strict. A reader that starts from the checkpoint may build the
+offset, is still strict. In 12.0, a part that is an expression has the
+key of its value for the document, and an index with a filter has entries
+only for the documents that satisfy it. So what `docs/QUERY.md` says of the
+value of an expression and of when a filter holds is part of this format:
+an index saved by one version of hxql is read by the next. A reader that starts from the checkpoint may build the
 index from them, reading no document, and then apply the records after
 the checkpoint as for the rest. A reader before 7.0 refuses a sixth
 element (8.0 is 7.0 and more: the same). hxql saves the indexes built in the checkpoints of the stream
@@ -783,7 +797,14 @@ may have `[*]` steps (`tags[*]`, `a, items[*].sku`): a multikey index,
 never unique (a map with one and `"unique": true` is corrupt). hxql
 writes a single such path as a text string, like any other; a reader
 before 10.0 refuses it as a path it cannot parse, and a 10.0 reader
-refuses two of them, or one in a unique index, as corrupt. The indexes
+refuses two of them, or one in a unique index, as corrupt. In 12.0 a
+string of `"paths"` that is not a field path is an expression
+(`docs/QUERY.md`: `lower(email)`, `floor(t / 3600)`), of at least one path,
+with no parameter, `[*]` or `@`; and the map may have, between `"paths"` and
+`"unique"`, the key `"where"`: a text string, a filter without parameters
+(`docs/QUERY.md`), the index then being of the documents that satisfy it
+(and `"unique": true` a promise about those alone). hxql always writes such
+a declaration as a map, with `"unique"`. The indexes
 themselves are not stored: they are built in memory from the documents.
 Example, indexes on `a` and `n.x`:
 
@@ -797,6 +818,19 @@ and in 9.0, indexes on `a` and on `a` then `n.x`:
 value  a1 67 69 6e 64 65 78 65 73 82 61 61              {"indexes": ["a",
        a2 65 70 61 74 68 73 82 61 61 63 6e 2e 78          {"paths": ["a", "n.x"],
        66 75 6e 69 71 75 65 f4                             "unique": false}]}
+```
+
+and in 12.0, indexes on `a`, on `lower(s)` then `a`, and a unique one on
+`b` of the documents with `a > 1`:
+
+```
+value  a1 67 69 6e 64 65 78 65 73 83 61 61              {"indexes": ["a",
+       a2 65 70 61 74 68 73 82                            {"paths": [
+       68 6c 6f 77 65 72 28 73 29 61 61                    "lower(s)", "a"],
+       66 75 6e 69 71 75 65 f4                             "unique": false},
+       a3 65 70 61 74 68 73 81 61 62                      {"paths": ["b"],
+       65 77 68 65 72 65 65 61 20 3e 20 31                 "where": "a > 1",
+       66 75 6e 69 71 75 65 f5                             "unique": true}]}
 ```
 
 ## Not in the format
@@ -830,4 +864,5 @@ An 11.0 stream's copy is 11.0 again, under a new salt (its records
 decrypted and sealed again under the copy's key, compressed ones as they
 were); asked to (`hxq_compact_crypto`), a compaction encrypts a stream
 (the copy 11.0, under the master key it is given), changes its master
-key, or decrypts it (the copy 10.0: what 11.0 is without encryption).
+key, or decrypts it (the copy 10.0: what 11.0 is without encryption). A
+12.0 stream's copy is 12.0, encrypted or not.

@@ -954,6 +954,7 @@ static int script(long fail, int once, uint32_t flags)
     /* HXQ_OPEN_ORDERED: collections walked by prefix; 9.0 for an index of
      * two paths (milestone 53) */
     o.flags = HXQ_OPEN_RAM | HXQ_OPEN_COMPOUND_INDEXES | flags;
+    o.format = 12;
     o.alloc = &a;
     s = hxq_open(NULL, &o, &db);
     if (s != HXQ_OK) {
@@ -989,9 +990,12 @@ static int script(long fail, int once, uint32_t flags)
         STEP(hxq_index_create(d, "odd", "name, i"));
         /* and a multikey one (10.0, milestone 56): an entry per value */
         STEP(hxq_index_create(d, "odd", "t[*]"));
+        /* one on an expression, of part of it (12.0, milestone 65) */
+        STEP(hxq_index_create(d, "odd", "upper(name), i where i > 5"));
         STEP(hxq_index_build(d, "odd"));
         drain(d, "t[*] in [1, 2, 4] and i > 3", &nomems); /* a document met again */
         drain(d, "t[*] >= 0 select count(*)", &nomems);
+        drain(d, "i > 5 and upper(name) >= \"A\" order by upper(name)", &nomems);
         {
             hxq_query *q = NULL;
             static const char text[] = "i > 3 and i < 30 order by i desc, name limit 5";
