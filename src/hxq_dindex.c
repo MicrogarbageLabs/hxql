@@ -112,6 +112,62 @@ void hxq__ikey_item(const uint8_t *item, uint8_t k[HXQ_IKEY])
     }
 }
 
+int hxq__ikey_value(const uint8_t k[HXQ_IKEY], uint8_t v[HXQ_IVAL_MAX], size_t *n)
+{
+    uint64_t u = 0, m;
+    double d;
+    int i, w;
+    *n = 0;
+    switch (k[0]) {
+    case 0:
+        return 1; /* missing */
+    case HXQ_CL_NULL:
+        v[0] = 0xF6;
+        *n = 1;
+        return 1;
+    case HXQ_CL_BOOL:
+        v[0] = k[1] ? 0xF5 : 0xF4;
+        *n = 1;
+        return 1;
+    case HXQ_CL_TEXT:
+    case HXQ_CL_BYTES:
+        if (k[15] > 14)
+            return 0;
+        v[0] = (uint8_t)((k[0] == HXQ_CL_TEXT ? 0x60 : 0x40) | k[15]);
+        memcpy(v + 1, k + 1, k[15]);
+        *n = 1 + (size_t)k[15];
+        return 1;
+    case HXQ_CL_NUM:
+        break;
+    default:
+        return 0;
+    }
+    for (i = 0; i < 8; i++)
+        u = u << 8 | k[1 + i];
+    if (u == UINT64_MAX) {
+        u = 0x7FF8000000000000ull; /* NaN */
+    } else {
+        u = (u >> 63) ? u & 0x7FFFFFFFFFFFFFFFull : ~u;
+        memcpy(&d, &u, 8);
+        if (!(d > -9007199254740992.0 && d < 9007199254740992.0))
+            return 0; /* integers past 2^53 share keys */
+        if (d == (double)(int64_t)d) { /* an integer, as canonical values are */
+            m = d < 0 ? (uint64_t)(-(int64_t)d - 1) : (uint64_t)d;
+            w = m < 24 ? 0 : m <= 0xFF ? 1 : m <= 0xFFFF ? 2 : m <= 0xFFFFFFFFu ? 4 : 8;
+            v[0] = (uint8_t)((d < 0 ? 0x20 : 0) |
+                             (w == 0 ? m : w == 1 ? 24 : w == 2 ? 25 : w == 4 ? 26 : 27));
+            for (i = 0; i < w; i++)
+                v[1 + i] = (uint8_t)(m >> (8 * (w - 1 - i)));
+            *n = 1 + (size_t)w;
+            return 1;
+        }
+    }
+    v[0] = 0xFB;
+    put_be64(v + 1, u);
+    *n = 9;
+    return 1;
+}
+
 hxq_status hxq__ikey_doc(const uint8_t *doc, size_t n, const hxq_path *path,
                          uint8_t k[HXQ_IKEY])
 {

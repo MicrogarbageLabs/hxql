@@ -293,7 +293,17 @@ static hxq_mem *test_mem(void)
     return &m;
 }
 
-static int checked_sets, int_results, inf_results;
+static int checked_sets, int_results, inf_results, int_of_doubles;
+
+/* Is s (units of 2^-1074) an integer: no bit below 2^0 set? */
+static int b_integral(const big *s)
+{
+    int k;
+    for (k = 0; k < 1074; k++)
+        if ((s->l[k / 32] >> (k % 32)) & 1)
+            return 0; /* (two's complement: true of a negative too) */
+    return 1;
+}
 
 /* xs[0..n) (finite or not), summed in several orders against the model. */
 static void check_set(const num *xs, int n)
@@ -365,23 +375,21 @@ static void check_set(const num *xs, int n)
         HXREQUIRE(isinf(m0) && (m0 > 0) == pinf);
     } else {
         big want;
-        if (!has_float) {
-            /* an integer total: exact while it fits */
-            if (kind0 == 0)
-                b_int(&want, si0);
-            else if (kind0 == 1)
-                b_uint(&want, ui0);
-            if (kind0 != 2) {
-                HXREQUIRE_EQ_INT(b_cmp(&want, &s), 0);
-                int_results++;
-            } else {
-                big lo, hi; /* past int64 and uint64 both */
-                b_int(&lo, INT64_MIN);
-                b_uint(&hi, UINT64_MAX);
-                HXREQUIRE(b_cmp(&s, &lo) < 0 || b_cmp(&s, &hi) > 0);
-            }
-        } else {
-            HXREQUIRE_EQ_INT(kind0, 2);
+        /* an integral total is an integer while it fits, doubles in it or not */
+        if (kind0 == 0)
+            b_int(&want, si0);
+        else if (kind0 == 1)
+            b_uint(&want, ui0);
+        if (kind0 != 2) {
+            HXREQUIRE_EQ_INT(b_cmp(&want, &s), 0);
+            HXREQUIRE(kind0 == 0 || ui0 > INT64_MAX);
+            int_results++;
+            int_of_doubles += has_float;
+        } else if (b_integral(&s)) {
+            big lo, hi; /* past int64 and uint64 both */
+            b_int(&lo, INT64_MIN);
+            b_uint(&hi, UINT64_MAX);
+            HXREQUIRE(b_cmp(&s, &lo) < 0 || b_cmp(&s, &hi) > 0);
         }
         if (kind0 == 2) {
             HXREQUIRE(nearest(&s, d0, 1));
@@ -442,9 +450,20 @@ HXTEST(sums_and_means_are_exact)
         }
         check_set(xs, n);
     }
-    hxtests_note("%d sets, %d integer totals, %d infinite", checked_sets, int_results,
-                 inf_results);
-    HXCHECK(int_results > 500 && inf_results > 20);
+    for (t = 0; t < 3000; t++) { /* doubles that are integers, and halves */
+        int n = 1 + (int)(rnd() % 6);
+        for (k = 0; k < n; k++) {
+            xs[k] = random_num(1);
+            if (rnd() % 4) {
+                xs[k].t = 0;
+                xs[k].d = (double)((int64_t)rnd64() >> (rnd() % 64)) / (rnd() % 4 ? 1 : 2);
+            }
+        }
+        check_set(xs, n);
+    }
+    hxtests_note("%d sets, %d integer totals (%d with doubles), %d infinite", checked_sets,
+                 int_results, int_of_doubles, inf_results);
+    HXCHECK(int_results > 500 && int_of_doubles > 500 && inf_results > 20);
 }
 
 static num D(double d)
@@ -511,11 +530,31 @@ HXTEST(edges)
     xs[1] = I(INT64_MIN);
     HXCHECK_EQ_INT(sum_of(xs, 2, &si, &ui, &d), 0);
     HXCHECK_EQ_INT(si, INT64_MAX);
-    /* a double makes a double, even integral */
+    /* an integral total is an integer, doubles in it or not */
     xs[0] = I(2);
     xs[1] = D(1.0);
+    HXCHECK_EQ_INT(sum_of(xs, 2, &si, &ui, &d), 0);
+    HXCHECK_EQ_INT(si, 3);
+    xs[0] = D(0.5);
+    xs[1] = D(-1.5);
+    HXCHECK_EQ_INT(sum_of(xs, 2, &si, &ui, &d), 0);
+    HXCHECK_EQ_INT(si, -1);
+    xs[0] = D(-9223372036854775808.0);
+    HXCHECK_EQ_INT(sum_of(xs, 1, &si, &ui, &d), 0);
+    HXCHECK(si == INT64_MIN);
+    xs[1] = I(-1);
     HXCHECK_EQ_INT(sum_of(xs, 2, &si, &ui, &d), 2);
-    HXCHECK(d == 3.0);
+    HXCHECK(d == -9223372036854775808.0);
+    xs[0] = D(9223372036854775808.0);
+    HXCHECK_EQ_INT(sum_of(xs, 2, &si, &ui, &d), 0);
+    HXCHECK(si == INT64_MAX);
+    HXCHECK_EQ_INT(sum_of(xs, 1, &si, &ui, &d), 1);
+    HXCHECK_EQ_UINT(ui, 9223372036854775808ull);
+    xs[0] = D(18446744073709551616.0);
+    HXCHECK_EQ_INT(sum_of(xs, 2, &si, &ui, &d), 1);
+    HXCHECK_EQ_UINT(ui, UINT64_MAX);
+    HXCHECK_EQ_INT(sum_of(xs, 1, &si, &ui, &d), 2);
+    HXCHECK(d == 18446744073709551616.0);
     /* cancellation: what a double sum loses */
     xs[0] = D(1e308);
     xs[1] = D(1e-300);
@@ -554,8 +593,8 @@ HXTEST(edges)
     HXCHECK(d == 9.8813129168249309e-324);
     /* -0.0 alone: 0 */
     xs[0] = D(-0.0);
-    HXCHECK_EQ_INT(sum_of(xs, 1, &si, &ui, &d), 2);
-    HXCHECK(d == 0);
+    HXCHECK_EQ_INT(sum_of(xs, 1, &si, &ui, &d), 0);
+    HXCHECK_EQ_INT(si, 0);
 }
 
 HXTEST(means)

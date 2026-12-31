@@ -195,6 +195,20 @@ its milestones in order, one commit each.
   against an unindexed twin; `docckpt`, `docshared`, `docsnap`, `unique`,
   `update`, `replica` and `crash` carry them too (entry for entry a
   build's), and `tests/encrypt.c` every step between formats.
+- Covered queries and explain (milestone 66): an aggregate query whose
+  paths and expressions are all parts of its index is computed from the
+  keys (`hxq__ikey_value`; `c->cov` maps the query's paths and nodes to
+  parts, and `path_value` and `xeval` read `q->cov` while an entry is
+  computed), and a document is read only when a key does not say a value.
+  Anything new the evaluator reads of a document must go through those, or
+  make `covers` say no. A plan is chosen by `choose`, which reads and builds
+  nothing, and carried out by `plan`; explain shows the choice.
+  `tests/plan_check.h`'s `plan_agrees` checks explain against the cursor for
+  every random query of `query`, `dindex` and `docsnap`; `tests/dindex.c`
+  pins the values keys say, the covered plans with the documents each reads,
+  and every `why`; `tests/query.c`'s rounds 12 to 14 are the aggregate
+  model's on covering indexes. `sum` does not depend on how its numbers were
+  written (`tests/agg.c`).
 - `tests/unique.c` covers unique indexes (9.0): random writes against a
   model of which ones a unique index refuses (`HXQ_E_EXISTS`, the store
   and log unchanged), the documents a reference database's that took

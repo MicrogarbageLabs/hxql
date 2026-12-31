@@ -254,6 +254,23 @@ int hxq__xsum_result(const hxq_xsum *x, int64_t *si, uint64_t *ui, double *d)
     neg = wide_neg(t, W);
     if (neg)
         wide_negate(t, W);
+    /* integral, and it fits: an integer, however its numbers were written */
+    if (!any_below(t, INT_SHIFT) && top_bit(t, W) < INT_SHIFT + 64) {
+        uint64_t u = t[INT_SHIFT / 64] >> (INT_SHIFT % 64) |
+                     t[INT_SHIFT / 64 + 1] << (64 - INT_SHIFT % 64);
+        if (neg && u <= 1ull << 63) {
+            *si = -(int64_t)(u - 1) - 1; /* (u > 0) */
+            return 0;
+        }
+        if (!neg && u <= INT64_MAX) {
+            *si = (int64_t)u;
+            return 0;
+        }
+        if (!neg) {
+            *ui = u;
+            return 1;
+        }
+    }
     *d = round_wide(t, W, 0, neg);
     return 2;
 }

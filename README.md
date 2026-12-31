@@ -98,6 +98,10 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     compaction encrypts, decrypts or rekeys a database; shared readers,
     snapshots, the feed, replicas, flash and the tool all work encrypted
     ([examples/kv_encrypted.c](examples/kv_encrypted.c)).
+23. **Covered queries and explain**: totals and groups answered from an
+    index's keys without reading a document, and the plan of any query, with
+    why each index is used or not
+    ([examples/doc_explain.c](examples/doc_explain.c)).
 
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
@@ -280,6 +284,11 @@ one.
   makes a line per element, in which every such path is of that element.
   `each(items, price > 100)` keeps only those elements
   ([examples/doc_orders.c](examples/doc_orders.c)).
+* **See what a query reads.** `hxq_query_explain(d, "books", q, &doc, &len)`
+  gives its plan as a document: the index it reads or none, whether that
+  index's keys alone answer it, and for every other index why not. Nothing
+  is read or built (docs/QUERY.md, "The plan of a query";
+  [examples/doc_explain.c](examples/doc_explain.c)).
 * **Change documents in place.** `set n = n + 1, unset draft, add tags
   "new" where price < 20` is an update: actions (`set`, `unset`, `push`,
   `add`, which is push unless it is there, and `pull`, of a value or of
@@ -482,6 +491,7 @@ hxql my.db find people 'age >= 30 order by age desc limit 10'
 hxql my.db find people 'group by city select count(*), avg(age)'   # rows
 hxql my.db find people 'age > 30 select name, city'                 # fields
 hxql my.db find orders 'price * qty > 100 select price * qty as total'  # computed
+hxql my.db explain people 'age > 30 select name'    # the plan, and why
 hxql my.db collections               # names, counts, indexes
 hxql --ttl 60 my.db doc-insert readings '{"t": 21.5}'   # gone in a minute (8.0)
 hxql --save-indexes my.db compact    # checkpoints keep the indexes (7.0),

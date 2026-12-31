@@ -136,6 +136,16 @@ typedef struct qact
     size_t off, len;
 } qact;
 
+/* A value an index entry's key says (hxq__ikey_value). */
+typedef struct keyval
+{
+    uint8_t v[HXQ_IVAL_MAX];
+    size_t n; /* 0: missing */
+} keyval;
+
+#define COV_NONE 0xFF /* not a part of the index */
+#define COV_TRUE 0xFE /* a condition every entry satisfies */
+
 struct hxq_query
 {
     hxq_docs *d;
@@ -170,6 +180,10 @@ struct hxq_query
     int32_t each;  /* each(p, f), an ELEM node (-1: none) */
     size_t el_at, el_n; /* the line being computed: its element in the
                            document (scratch, as xs is) */
+    const uint8_t *cov; /* computing from an index's entry, not a document
+                           (scratch too; NULL: a document): which of its
+                           parts each path is, then each node (COV_*), */
+    const keyval *cv;   /* and their values */
     uint64_t limit, offset;
     int has_limit;
     uint32_t cursors;
@@ -218,6 +232,12 @@ struct hxq_cursor
     uint8_t peek[HXQ_IKEY_MAX]; /* the key ix_peek last saw */
     size_t kw, rw;       /* the index's key width; a run's (its first paths') */
     int multi;           /* a multikey index: a document may come again */
+    uint8_t *cov;        /* AGG: covered: what of the query the index's parts */
+                         /* are (the query's cov; NULL: not covered), */
+    uint32_t cused;      /* the parts it asks for (bits), */
+    int fromkey;         /* the candidate is an entry, its values in cv, */
+    keyval cv[HXQ_IX_PATHS]; /* not a document in val */
+    uint64_t ndocs, nkeys; /* candidates of each kind (for tests) */
     uint64_t *seen;      /* ... the offsets of those read (0: a free slot), */
     size_t nseen, cseen; /* a hash set of cseen slots (a power of 2) */
     const char *name;
@@ -2128,6 +2148,37 @@ static hxq_status q_find(const hxq_query *q, const uint8_t *doc, size_t n, const
     return s;
 }
 
+/* What part of the index's entry being computed from is k, a path (or
+ * npath + a node)? COV_NONE: none, or a document is computed from. */
+static uint8_t cov_part(const hxq_query *q, uint32_t k)
+{
+    return q->cov ? q->cov[k] : COV_NONE;
+}
+
+/* The value of the entry's part m: HXQ_NOT_FOUND if missing. */
+static hxq_status cov_value(const hxq_query *q, uint8_t m, const uint8_t **item, size_t *n)
+{
+    if (m >= HXQ_IX_PATHS || !q->cv[m].n)
+        return HXQ_NOT_FOUND;
+    *item = q->cv[m].v;
+    *n = q->cv[m].n;
+    return HXQ_OK;
+}
+
+/* The value at q's path pi, in the document or from the entry. */
+static hxq_status path_value(const hxq_query *q, uint32_t pi, const uint8_t *doc, size_t n,
+                             const uint8_t **item, size_t *size)
+{
+    size_t at;
+    hxq_status s;
+    if (q->cov)
+        return cov_value(q, q->cov[pi], item, size);
+    s = q_find(q, doc, n, q->path[pi], &at, size);
+    if (s == HXQ_OK)
+        *item = doc + at;
+    return s;
+}
+
 static hxq_status xeval(const hxq_query *q, uint32_t i, const uint8_t *doc, size_t n,
                        const uint8_t *row, xv *out);
 
@@ -2204,10 +2255,16 @@ static hxq_status xeval(const hxq_query *q, uint32_t i, const uint8_t *doc, size
 {
     const qnode *nd = &q->node[i];
     uint8_t tmp[9];
-    size_t tn, at;
+    size_t tn;
     xv a, b;
     hxq_status s;
+    uint8_t m = row ? COV_NONE : cov_part(q, q->npath + i);
     out->where = XV_MISSING;
+    if (m != COV_NONE) { /* the index is on this expression */
+        if (cov_value(q, m, &out->p, &out->n) == HXQ_OK)
+            out->where = XV_AT;
+        return HXQ_OK;
+    }
     switch (nd->kind) {
     case N_XPATH:
         if (row) {
@@ -2217,15 +2274,14 @@ static hxq_status xeval(const hxq_query *q, uint32_t i, const uint8_t *doc, size
             out->where = out->p ? XV_AT : XV_MISSING;
             return HXQ_OK;
         }
-        if (!doc)
+        if (!doc && !q->cov)
             return HXQ_OK;
-        s = q_find(q, doc, n, q->path[nd->path], &at, &out->n);
+        s = path_value(q, nd->path, doc, n, &out->p, &out->n);
         if (s == HXQ_NOT_FOUND)
             return HXQ_OK;
         if (s != HXQ_OK)
             return s;
         out->where = XV_AT;
-        out->p = doc + at;
         return HXQ_OK;
     case N_XVAL:
         operand(q, nd->a, &out->p, &out->n);
@@ -2368,12 +2424,16 @@ static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
                        size_t n, const uint8_t *row, int *out)
 {
     const qnode *nd = &q->node[i];
-    const uint8_t *f;
-    size_t at, size;
+    const uint8_t *f = NULL;
+    size_t size = 0;
     hxq_status s;
     uint32_t k;
     int r, ne;
 
+    if (!row && cov_part(q, q->npath + i) == COV_TRUE) {
+        *out = 1; /* the index's own condition: it has no entry otherwise */
+        return HXQ_OK;
+    }
     switch (nd->kind) {
     case N_AND:
     case N_OR: {
@@ -2452,8 +2512,7 @@ static hxq_status eval(const hxq_query *q, uint32_t i, const uint8_t *doc,
         *out = ne ? !r : r;
         return s;
     } else {
-        s = hxq__cbor_find(doc, n, q->path[nd->path], &at, &size);
-        f = s == HXQ_OK ? doc + at : NULL;
+        s = path_value(q, nd->path, doc, n, &f, &size);
     }
     if (s == HXQ_NOT_FOUND) {
         *out = ne;
@@ -2869,6 +2928,11 @@ static void free_group(hxq_cursor *c)
     c->ne = c->pos = c->end = 0;
 }
 
+static size_t cov_size(const hxq_query *q)
+{
+    return (size_t)q->npath + q->nnode + 1;
+}
+
 static void cursor_free(hxq_cursor *c)
 {
     hxq_mem *mem = c->d->mem;
@@ -2886,6 +2950,8 @@ static void cursor_free(hxq_cursor *c)
         hxq__free(mem, c->r, (size_t)c->cr * sizeof *c->r);
     if (c->seen)
         hxq__free(mem, c->seen, c->cseen * sizeof *c->seen);
+    if (c->cov)
+        hxq__free(mem, c->cov, cov_size(c->q));
     hxq__buf_free(&c->val);
     hxq__buf_free(&c->row);
     hxq__free(mem, c, sizeof *c);
@@ -2959,7 +3025,28 @@ static hxq_status seen_add(hxq_cursor *c, uint64_t off)
     return HXQ_OK;
 }
 
-/* The next candidate: its id and document (c->val). HXQ_NOT_FOUND at the
+/* Does the key k of a covering index's entry say every value the query asks
+ * for? Then they are in c->cv. */
+static int key_says(hxq_cursor *c, const uint8_t *k)
+{
+    uint32_t m;
+    for (m = 0; c->cused >> m; m++)
+        if ((c->cused >> m & 1) &&
+            !hxq__ikey_value(k + (size_t)m * HXQ_IKEY, c->cv[m].v, &c->cv[m].n))
+            return 0;
+    return 1;
+}
+
+static void ix_advance(hxq_cursor *c)
+{
+    if (!c->rev)
+        hxq__dix_next(c->ix, &c->at.p);
+    else if (!hxq__dix_prev(c->ix, &c->at.p))
+        c->at.exhausted = 1;
+}
+
+/* The next candidate: its id and document (c->val), or in a covered query an
+ * index entry (c->fromkey: no document, and no id to use). HXQ_NOT_FOUND at the
  * end. If there is no memory to read it, the source stays on it. An index
  * entry of an expired document is passed over as *id NULL: no candidate. */
 static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
@@ -2969,7 +3056,8 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
     hxq_status s;
     while (c->src == SRC_INDEX) {
         uint64_t off;
-        if (!ix_peek(c, &off)) {
+        const uint8_t *ek = ix_peek(c, &off);
+        if (!ek) {
             if (!c->ds)
                 return HXQ_NOT_FOUND;
             /* a snapshot's: the index gave the documents unchanged since;
@@ -2983,6 +3071,14 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
         if (c->multi && seen_has(c, off)) { /* met again in a multikey index */
             hxq__dix_next(c->ix, &c->at.p); /* (never walked backwards) */
             continue;
+        }
+        c->fromkey = c->cov && key_says(c, ek);
+        if (c->fromkey) {
+            ix_advance(c);
+            c->nkeys++;
+            *id = c->key;
+            *idlen = 0;
+            return HXQ_OK;
         }
         c->val.n = 0;
         s = hxq__db_read_live_at(c->d->db, off, c->key, &kl, c->val.p, (uint32_t)c->val.cap,
@@ -3004,12 +3100,8 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
                 return a; /* (the source stays on it) */
         }
         c->val.n = vl;
-        if (c->rev) {
-            if (!hxq__dix_prev(c->ix, &c->at.p))
-                c->at.exhausted = 1;
-        } else {
-            hxq__dix_next(c->ix, &c->at.p);
-        }
+        ix_advance(c);
+        c->ndocs++;
         if (s == HXQ_NOT_FOUND) { /* expired (an index holds it until a purge) */
             *id = NULL; /* (one entry a call: a group must not run on) */
             return HXQ_OK;
@@ -3047,6 +3139,7 @@ static hxq_status candidate(hxq_cursor *c, const uint8_t **id, uint32_t *idlen)
         s = hxq_iter_value(c->it, c->val.p, vl, &vl);
         if (s != HXQ_OK)
             return s;
+        c->ndocs++;
         c->val.n = vl;
         *id = k + 3 + c->nlen;
         *idlen = kl - 3 - c->nlen;
@@ -3506,7 +3599,6 @@ static hxq_status group_of(hxq_cursor *c, aggs *a, agroup **out)
 static hxq_status value_of(const hxq_query *q, const uint8_t *doc, size_t n, uint32_t path,
                            int32_t expr, const uint8_t **item, size_t *size)
 {
-    size_t at;
     hxq_status s;
     if (expr >= 0) {
         xv v;
@@ -3519,9 +3611,7 @@ static hxq_status value_of(const hxq_query *q, const uint8_t *doc, size_t n, uin
         *size = v.n;
         return HXQ_OK;
     }
-    s = q_find(q, doc, n, q->path[path], &at, size);
-    if (s == HXQ_OK)
-        *item = doc + at;
+    s = path_value(q, path, doc, n, item, size);
     return s == HXQ_OK || s == HXQ_NOT_FOUND ? s : HXQ_E_CORRUPT;
 }
 
@@ -3649,7 +3739,7 @@ static void agg_result(const qagg *ag, const astate *st, hxq_buf *b)
             hxq__cbor_put_head(b, 0, ui);
             return;
         default:
-            break; /* a double, even when integral */
+            break;
         }
         break;
     case HXQ_AGG_AVG:
@@ -3748,11 +3838,22 @@ static void aggs_init(hxq_cursor *c, aggs *a)
     hxq__buf_init(&a->tmp, c->d->mem);
 }
 
-/* The matching candidate c->val (if it matches) into its group. */
+/* The candidate (if it matches) into its group. */
 static hxq_status agg_take(hxq_cursor *c, aggs *a)
 {
     int m;
-    hxq_status s = matches(c->q, c->val.p, c->val.n, &m);
+    hxq_status s;
+    if (c->fromkey) { /* the values are the entry's */
+        c->q->cov = c->cov;
+        c->q->cv = c->cv;
+        s = matches(c->q, NULL, 0, &m);
+        if (s == HXQ_OK && m)
+            s = aggregate(c, a);
+        c->q->cov = NULL;
+        c->q->cv = NULL;
+        return s;
+    }
+    s = matches(c->q, c->val.p, c->val.n, &m);
     if (s != HXQ_OK || !m)
         return s;
     if (!c->unwind)
@@ -4236,17 +4337,21 @@ static int not_implied(const hxq_query *r, const qnode *f, const qnode *el, void
     return !conds_of(m.q, &m.q->node[m.q->root], NULL, implies, &m);
 }
 
-/* May the plan of c use col's i-th index? One of part of the collection
- * only if q asks for no document outside it. A snapshot's cursor takes only
- * one built already (col is then the collection as it is now). */
+/* Does every document q asks for have entries in x? One of part of the
+ * collection only if q asks for none outside it. */
+static int implied(const hxq_query *q, const hxq__cindex *x)
+{
+    return !x->part ||
+           (q->root >= 0 &&
+            !conds_of(x->q, &x->q->node[x->q->root], NULL, not_implied, (void *)q));
+}
+
+/* May the plan of c use col's i-th index? A snapshot's cursor takes only one
+ * built already (col is then the collection as it is now). */
 static int usable(const hxq_cursor *c, const hxq__collection *col, uint32_t i)
 {
     const hxq__cindex *x = &col->ix[i];
-    if (c->ds && !x->ix)
-        return 0;
-    return !x->part ||
-           (c->q->root >= 0 &&
-            !conds_of(x->q, &x->q->node[x->q->root], NULL, not_implied, (void *)c->q));
+    return !(c->ds && !x->ix) && implied(c->q, x);
 }
 
 enum { COND_EQIN, COND_EQ, COND_RANGE };
@@ -4380,6 +4485,8 @@ typedef struct ixplan
     const qnode *eq[HXQ_IX_PATHS];
     uint64_t combos;
     int order, range, part;
+    int cov;        /* covering: see "covered queries" */
+    uint32_t np;
     uint32_t first; /* where its first condition is (UINT32_MAX: none) */
 } ixplan;
 
@@ -4389,8 +4496,9 @@ static void ix_score(const hxq_query *q, const hxq__cindex *x, uint32_t nord, ix
     p->j = 0;
     p->mo = x->np;
     p->combos = 1;
-    p->order = p->range = 0;
+    p->order = p->range = p->cov = 0;
     p->part = x->part;
+    p->np = x->np;
     p->first = UINT32_MAX;
     for (m = 0; m < x->np; m++) {
         const qnode *e = cond_on(q, x, m, COND_EQIN, &pos);
@@ -4423,8 +4531,9 @@ static void ix_score(const hxq_query *q, const hxq__cindex *x, uint32_t nord, ix
 }
 
 /* Is plan a better than b? The longest prefix of = and in, then the
- * order, then ranges, then the first condition, then one of part of the
- * collection, then the first declared:
+ * order, then ranges, then the first condition, then a covering one, then
+ * one of part of the collection, then (covering, without a condition) the
+ * one with the fewest parts, then the first declared:
  * for indexes of one path, = or in, then the order, then ranges, each on
  * the first condition's index. */
 static int better(const ixplan *a, const ixplan *b)
@@ -4437,8 +4546,12 @@ static int better(const ixplan *a, const ixplan *b)
         return a->range;
     if (a->first != b->first)
         return a->first < b->first;
+    if (a->cov != b->cov)
+        return a->cov;
     if (a->part != b->part)
         return a->part;
+    if (a->cov && a->first == UINT32_MAX && a->np != b->np)
+        return a->np < b->np;
     return a->ix < b->ix;
 }
 
@@ -4485,6 +4598,159 @@ static hxq_status make_ranges(hxq_cursor *c, const hxq__cindex *x, const ixplan 
     return HXQ_OK;
 }
 
+/* ---- covered queries (milestone 66) ------------------------------------------------------ */
+
+/*
+ * An aggregate query is covered by the index its plan reads when all it asks
+ * of a document (in its filter, groups and aggregates) is a part of that
+ * index, or a condition of its own filter: then an entry's key has the
+ * values (hxq__ikey_value), and the document is read only when the key does
+ * not say one. Never with a clock (an entry does not say its document has
+ * expired), a snapshot (nor that it has changed), a multikey index or rows
+ * per element.
+ *
+ * These find out: 0 if something is in no part. map (NULL: only asking)
+ * gets each path's and node's part, *used the parts asked for, as bits.
+ */
+typedef struct covat
+{
+    const hxq_query *q;
+    const hxq__cindex *x;
+    uint8_t *map;
+    uint32_t used;
+} covat;
+
+static int cov_is(covat *v, uint32_t k, uint32_t m)
+{
+    if (v->map)
+        v->map[k] = (uint8_t)m;
+    v->used |= 1u << m;
+    return 1;
+}
+
+static int cov_path(covat *v, uint32_t pi)
+{
+    uint32_t m;
+    for (m = 0; m < v->x->np; m++)
+        if (is_part(v->q, pi, -1, v->x, m))
+            return cov_is(v, pi, m);
+    return 0;
+}
+
+static int cov_expr(covat *v, uint32_t i)
+{
+    const qnode *nd = &v->q->node[i];
+    uint32_t m, k;
+    for (m = 0; m < v->x->np; m++)
+        if (is_part(v->q, 0, (int32_t)i, v->x, m))
+            return cov_is(v, v->q->npath + i, m);
+    switch (nd->kind) {
+    case N_XPATH:
+        return cov_path(v, nd->path);
+    case N_XVAL:
+        return 1;
+    case N_XARITH:
+        return cov_expr(v, nd->a) && cov_expr(v, nd->x);
+    case N_XNEG:
+        return cov_expr(v, nd->a);
+    case N_XFN:
+        for (k = 0; k < nd->n; k++)
+            if (!cov_expr(v, v->q->kid[nd->a + k]))
+                return 0;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Is condition f of an index's filter this one of q's? */
+typedef struct ownat
+{
+    const hxq_query *q;
+    uint32_t leaf;
+} ownat;
+
+static int its_own(const hxq_query *r, const qnode *f, const qnode *el, void *ctx)
+{
+    const ownat *o = (const ownat *)ctx;
+    return !el && same_cond(o->q, o->leaf, r, (uint32_t)(f - r->node));
+}
+
+/* Is condition i of q one of the index's own (its filter's)? */
+static int own_cond(const hxq_query *q, uint32_t i, const hxq__cindex *x)
+{
+    ownat w;
+    w.q = q;
+    w.leaf = i;
+    return x->part && conds_of(x->q, &x->q->node[x->q->root], NULL, its_own, &w);
+}
+
+/* top: i is and-ed at the top of the filter. */
+static int cov_cond(covat *v, uint32_t i, int top)
+{
+    const hxq_query *q = v->q;
+    const qnode *nd = &q->node[i];
+    uint32_t k;
+    if (top && own_cond(q, i, v->x)) {
+        if (v->map)
+            v->map[q->npath + i] = COV_TRUE;
+        return 1;
+    }
+    switch (nd->kind) {
+    case N_AND:
+    case N_OR:
+        top = top == 2 && nd->kind == N_AND; /* (its kids, once) */
+        for (;;) {
+            for (k = 0; k < nd->n; k++)
+                if (!cov_cond(v, q->kid[nd->a + k], top))
+                    return 0;
+            if (nd->prev < 0)
+                return 1;
+            nd = &q->node[nd->prev];
+        }
+    case N_NOT:
+        return cov_cond(v, nd->a, 0);
+    case N_CMPX:
+        return cov_expr(v, nd->a) && cov_expr(v, nd->x);
+    case N_CMPV:
+    case N_INX:
+        return cov_expr(v, nd->x);
+    case N_ELEM:
+        return 0; /* (of an array: no key has one) */
+    default:
+        return cov_path(v, nd->path);
+    }
+}
+
+/* Does index x cover q? */
+static int covers(const hxq_cursor *c, const hxq__cindex *x, uint8_t *map, uint32_t *used)
+{
+    const hxq_query *q = c->q;
+    covat v;
+    uint32_t k;
+    if (!is_agg(q) || c->ds || c->unwind || x->multi || hxq__db_has_clock(c->d->db))
+        return 0;
+    v.q = q;
+    v.x = x;
+    v.map = map;
+    v.used = 0;
+    if (q->root >= 0 && !cov_cond(&v, (uint32_t)q->root, 2))
+        return 0;
+    for (k = 0; k < q->ngrp; k++)
+        if (!(q->grp[k].expr >= 0 ? cov_expr(&v, (uint32_t)q->grp[k].expr)
+                                  : cov_path(&v, q->grp[k].path)))
+            return 0;
+    for (k = 0; k < q->nagg; k++) {
+        const qagg *a = &q->agg[k];
+        if (a->expr >= 0 ? !cov_expr(&v, (uint32_t)a->expr)
+                         : a->path != NO_PATH && !cov_path(&v, a->path))
+            return 0;
+    }
+    if (used)
+        *used = v.used;
+    return 1;
+}
+
 /* Read from index x of col: built now if it is not. */
 static hxq_status use_index(hxq_cursor *c, hxq__collection *col, uint32_t i)
 {
@@ -4525,19 +4791,6 @@ typedef struct onlyat
     uint32_t m; /* the aggregate's path is x's path m */
 } onlyat;
 
-/* Is condition f of an index's filter this one of q's? */
-typedef struct ownat
-{
-    const hxq_query *q;
-    uint32_t leaf;
-} ownat;
-
-static int its_own(const hxq_query *r, const qnode *f, const qnode *el, void *ctx)
-{
-    const ownat *o = (const ownat *)ctx;
-    return !el && same_cond(o->q, o->leaf, r, (uint32_t)(f - r->node));
-}
-
 /* A condition other than ranges on x's part m, = on its parts before, and
  * those of its own filter (which every entry satisfies)? */
 static int other_cond(const hxq_query *q, const qnode *leaf, const qnode *el, void *ctx)
@@ -4552,13 +4805,7 @@ static int other_cond(const hxq_query *q, const qnode *leaf, const qnode *el, vo
         for (k = 0; k < o->m; k++)
             if (on_part(q, leaf, el, o->x, k))
                 return 0;
-    if (o->x->part) {
-        ownat w;
-        w.q = q;
-        w.leaf = (uint32_t)(leaf - q->node);
-        return !conds_of(o->x->q, &o->x->q->node[o->x->q->root], NULL, its_own, &w);
-    }
-    return 1;
+    return !own_cond(q, (uint32_t)(leaf - q->node), o->x);
 }
 
 /* Every aggregate count(*)? */
@@ -4571,142 +4818,192 @@ static int counts_only(const hxq_query *q)
     return q->nagg > 0;
 }
 
-/* An aggregate query answered from an index (ENDS, ROWS, DISTINCT), if one
- * can be: *done when planned. A snapshot's cursor never: its index is the
- * database's, and the documents changed since come after it, out of the
- * index's order. */
-static hxq_status agg_plan(hxq_cursor *c, hxq__collection *col, int *done)
+/* What a plan is, chosen (choose) apart from being carried out (plan):
+ * choosing reads and builds nothing, and hxq_query_explain shows what it
+ * says. */
+typedef struct choice
+{
+    int src, mode, aplan, rev;
+    uint32_t ix;      /* SRC_INDEX: which, */
+    ixplan pl;        /* its ranges, */
+    int skip_missing; /* without the missing values */
+    size_t rw;        /* a run's width (0: a path's) */
+    int cov;          /* covered by it */
+} choice;
+
+/* Can index i of col answer q, one min, max or count(distinct) without a
+ * group? Its part *m is the aggregate's, with = on each part before it
+ * (pl->eq), and nothing else but ranges on it (else some end may hold no
+ * match): one combination, read a run of equal keys at a time (the runs
+ * hold different values). */
+static int ends_ok(const hxq_cursor *c, const hxq__collection *col, uint32_t i, ixplan *pl,
+                   uint32_t *mp)
 {
     const hxq_query *q = c->q;
-    uint32_t i, m = 0;
-    ixplan pl;
+    const hxq__cindex *x = &col->ix[i];
+    onlyat o;
+    uint32_t k, m;
+    if (c->ds || c->unwind || q->ngrp || q->nagg != 1 || /* (never count(*)'s kind) */
+        (q->agg[0].kind != HXQ_AGG_MIN && q->agg[0].kind != HXQ_AGG_MAX &&
+         q->agg[0].kind != HXQ_AGG_COUNT_DISTINCT))
+        return 0;
+    if (x->multi)
+        return 0;
+    for (m = 0; m < x->np && !is_part(q, q->agg[0].path, q->agg[0].expr, x, m); m++)
+        ;
+    if (m == x->np || !usable(c, col, i))
+        return 0;
+    for (k = 0; k < m; k++)
+        if ((pl->eq[k] = cond_on(q, x, k, COND_EQ, NULL)) == NULL)
+            return 0;
+    o.x = x;
+    o.m = m;
+    *mp = m;
+    return !each_cond(q, other_cond, &o);
+}
+
+/* Can q's rows come in the order of index i, whose first part is q's first
+ * group: one run's groups at a time? (rows_apt: could any index's?) */
+static int rows_apt(const hxq_cursor *c, const hxq__collection *col)
+{
+    const hxq_query *q = c->q;
     eqat e;
-    hxq_status s;
-    *done = 0;
-    if (c->ds)
-        return HXQ_OK;
-    memset(&pl, 0, sizeof pl);
-    pl.combos = 1;
     e.c = c;
     e.col = col;
-    if (q->ngrp == 0 && q->nagg == 1 && /* (never count(*)'s kind) */
-        (q->agg[0].kind == HXQ_AGG_MIN || q->agg[0].kind == HXQ_AGG_MAX ||
-         q->agg[0].kind == HXQ_AGG_COUNT_DISTINCT)) {
-        /* an index whose path m is the aggregate's, = on each path before
-         * it, and nothing else but ranges on it: one combination, read a
-         * run of equal keys at a time (the runs hold different values) */
-        for (i = 0; i < col->nix; i++) {
-            const hxq__cindex *x = &col->ix[i];
-            onlyat o;
-            uint32_t k;
-            if (x->multi)
-                continue;
-            for (m = 0; m < x->np && !is_part(q, q->agg[0].path, q->agg[0].expr, x, m); m++)
-                ;
-            if (m == x->np || !usable(c, col, i))
-                continue;
-            for (k = 0; k < m; k++)
-                if ((pl.eq[k] = cond_on(q, x, k, COND_EQ, NULL)) == NULL)
-                    break;
-            o.x = x;
-            o.m = m;
-            if (k == m && !each_cond(q, other_cond, &o))
-                break; /* (else some end may hold no match) */
+    return !c->ds && !c->unwind && q->ngrp && (q->nord == 0 || order_col(q, 0) == 0) &&
+           !each_cond(q, eqin_indexed, &e);
+}
+
+static int rows_ok(const hxq_cursor *c, const hxq__collection *col, uint32_t i)
+{
+    const hxq_query *q = c->q;
+    return !col->ix[i].multi &&
+           is_part(q, q->grp[0].path, q->grp[0].expr, &col->ix[i], 0) && usable(c, col, i);
+}
+
+/* An aggregate query answered from an index (ENDS, ROWS, DISTINCT), if one
+ * can be. A snapshot's cursor never: its index is the database's, and the
+ * documents changed since come after it, out of the index's order. */
+static int agg_choose(const hxq_cursor *c, const hxq__collection *col, choice *h)
+{
+    const hxq_query *q = c->q;
+    uint32_t i, m = 0, at = col->nix;
+    ixplan pl;
+    memset(&pl, 0, sizeof pl);
+    pl.combos = 1;
+    for (i = 0; i < col->nix; i++)
+        if (ends_ok(c, col, i, &pl, &m)) {
+            pl.j = m;
+            h->skip_missing = 1;
+            h->rw = (size_t)(m + 1) * HXQ_IKEY;
+            h->aplan = q->agg[0].kind == HXQ_AGG_COUNT_DISTINCT ? AP_DISTINCT : AP_ENDS;
+            h->rev = q->agg[0].kind == HXQ_AGG_MAX;
+            at = i;
+            break;
         }
-        if (i == col->nix)
-            return HXQ_OK;
-        pl.j = m;
-        s = make_ranges(c, &col->ix[i], &pl, 1);
-        if (s == HXQ_OK)
-            s = use_index(c, col, i);
-        if (s != HXQ_OK)
-            return s;
-        c->rw = (size_t)(m + 1) * HXQ_IKEY;
-        c->aplan = q->agg[0].kind == HXQ_AGG_COUNT_DISTINCT ? AP_DISTINCT : AP_ENDS;
-        c->rev = q->agg[0].kind == HXQ_AGG_MAX;
-    } else if (q->ngrp && (q->nord == 0 || order_col(q, 0) == 0) &&
-               !each_cond(q, eqin_indexed, &e)) {
-        /* rows in the order of an index whose first path is the first
-         * group path: one run's groups at a time */
-        for (i = 0; i < col->nix; i++)
-            if (!col->ix[i].multi &&
-                is_part(q, q->grp[0].path, q->grp[0].expr, &col->ix[i], 0) && usable(c, col, i))
-                break;
-        if (i == col->nix)
-            return HXQ_OK;
-        s = make_ranges(c, &col->ix[i], &pl, 0);
-        if (s == HXQ_OK)
-            s = use_index(c, col, i);
-        if (s != HXQ_OK)
-            return s;
-        c->aplan = AP_ROWS;
-        c->rev = q->nord && q->ord[0].desc;
-    } else {
-        return HXQ_OK;
+    if (at == col->nix && rows_apt(c, col)) {
+        for (i = 0; i < col->nix; i++) /* the first, or the first covering */
+            if (rows_ok(c, col, i)) {
+                int cov = covers(c, &col->ix[i], NULL, NULL);
+                if (at == col->nix || cov)
+                    at = i;
+                if (cov)
+                    break;
+            }
+        h->aplan = at == col->nix ? AP_ALL : AP_ROWS;
+        h->rev = at != col->nix && q->nord && q->ord[0].desc;
     }
-    *done = 1;
-    return HXQ_OK;
+    if (at == col->nix)
+        return 0;
+    pl.ix = at;
+    h->src = SRC_INDEX;
+    h->ix = at;
+    h->pl = pl;
+    h->cov = covers(c, &col->ix[at], NULL, NULL);
+    return 1;
+}
+
+/* Has index i of col something for c's query? Its plan then. */
+static int helps(const hxq_cursor *c, const hxq__collection *col, uint32_t i, ixplan *t)
+{
+    const hxq_query *q = c->q;
+    if (!usable(c, col, i))
+        return 0;
+    ix_score(q, &col->ix[i], is_agg(q) ? 0 : q->nord, t); /* (an aggregate query
+                                                             orders its rows) */
+    t->ix = i;
+    t->cov = covers(c, &col->ix[i], NULL, NULL);
+    return t->j || t->order || t->range || t->part || t->cov;
 }
 
 /* Index conditions among the top-level ands: choose a plan. col: the
  * collection whose indexes may be used (none: NULL). */
-static hxq_status plan(hxq_cursor *c, hxq__collection *col)
+static void choose(const hxq_cursor *c, const hxq__collection *col, choice *h)
 {
     const hxq_query *q = c->q;
-    uint32_t i, nord;
-    ixplan best, t;
-    int have = 0;
-    hxq_status s;
+    uint32_t i;
+    ixplan t;
 
-    c->src = SRC_SCAN;
-    c->mode = is_agg(q) ? M_AGG : q && q->nord ? M_SORTED : M_STREAM;
-    c->aplan = AP_ALL;
+    memset(h, 0, sizeof *h);
+    h->src = SRC_SCAN;
+    h->mode = is_agg(q) ? M_AGG : q && q->nord ? M_SORTED : M_STREAM;
+    h->aplan = AP_ALL;
     if (is_agg(q) && !c->unwind && q->ngrp == 0 && q->root < 0 && counts_only(q) &&
         !hxq__db_has_clock(c->d->db)) {
-        c->aplan = AP_COUNT; /* (c->total is the count) */
-        return HXQ_OK;
+        h->aplan = AP_COUNT; /* (c->total is the count) */
+        return;
     }
     if (!q || !col || col->nix == 0)
-        return HXQ_OK;
-    if (is_agg(q) && !c->unwind) { /* (an index has a document's equal
-                                      elements once: no lines) */
-        int done;
-        s = agg_plan(c, col, &done);
-        if (s != HXQ_OK || done)
-            return s;
-    }
-    nord = is_agg(q) ? 0 : q->nord; /* (an aggregate query orders its rows) */
-    for (i = 0; i < col->nix; i++) {
-        if (!usable(c, col, i))
-            continue;
-        ix_score(q, &col->ix[i], nord, &t);
-        t.ix = i;
-        if (!(t.j || t.order || t.range || t.part))
-            continue; /* nothing this index helps with */
-        if (!have || better(&t, &best)) {
-            best = t;
-            have = 1;
+        return;
+    if (is_agg(q) && agg_choose(c, col, h))
+        return;
+    for (i = 0; i < col->nix; i++)
+        if (helps(c, col, i, &t) && (h->src != SRC_INDEX || better(&t, &h->pl))) {
+            h->pl = t;
+            h->src = SRC_INDEX;
         }
-    }
-    if (!have)
-        return HXQ_OK;
-    s = make_ranges(c, &col->ix[best.ix], &best, 0);
-    if (s == HXQ_OK)
-        s = use_index(c, col, best.ix);
-    if (s != HXQ_OK)
-        return s;
-    if (c->mode == M_AGG)
-        return HXQ_OK; /* (every candidate is taken at its open) */
+    if (h->src != SRC_INDEX)
+        return;
+    h->ix = h->pl.ix;
+    h->cov = h->pl.cov;
+    if (h->mode == M_AGG)
+        return; /* (every candidate is taken at its open) */
     if (c->ds) {
         /* a snapshot's cursor takes every candidate at its open: the index
          * is the database's now, which later writes may change or free */
-        c->mode = M_SORTED;
-        return HXQ_OK;
+        h->mode = M_SORTED;
+    } else if (h->pl.order) {
+        h->mode = M_GROUPED;
+        h->rev = q->ord[0].desc;
+        h->rw = (size_t)(h->pl.mo + 1) * HXQ_IKEY;
     }
-    if (best.order) {
-        c->mode = M_GROUPED;
-        c->rev = q->ord[0].desc;
-        c->rw = (size_t)(best.mo + 1) * HXQ_IKEY;
+}
+
+/* Choose c's plan and carry it out: an index is built if it is not. */
+static hxq_status plan(hxq_cursor *c, hxq__collection *col)
+{
+    choice h;
+    hxq_status s;
+    choose(c, col, &h);
+    c->mode = h.mode;
+    c->aplan = h.aplan;
+    c->rev = h.rev;
+    c->src = SRC_SCAN;
+    if (h.src != SRC_INDEX)
+        return HXQ_OK;
+    s = make_ranges(c, &col->ix[h.ix], &h.pl, h.skip_missing);
+    if (s == HXQ_OK)
+        s = use_index(c, col, h.ix);
+    if (s != HXQ_OK)
+        return s;
+    if (h.rw)
+        c->rw = h.rw;
+    if (h.cov) {
+        c->cov = (uint8_t *)hxq__alloc(c->d->mem, cov_size(c->q));
+        if (!c->cov)
+            return HXQ_E_NOMEM;
+        memset(c->cov, COV_NONE, cov_size(c->q));
+        covers(c, &col->ix[h.ix], c->cov, &c->cused);
     }
     return HXQ_OK;
 }
@@ -4741,52 +5038,42 @@ hxq_status hxq__query_fold(hxq_query *q)
     return HXQ_OK;
 }
 
-/* A cursor on the database (ds NULL) or on a document snapshot. */
-static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hxq_query *q,
-                             int update, hxq_cursor **out)
+/* May q be run (update: as one, its actions ignored)? The operands of
+ * expressions alone are computed then; *u is the array of a query with rows
+ * per element. */
+static hxq_status query_ready(hxq_docs *docs, hxq_query *q, int update, unwound *u)
 {
-    const hxq__collection *col;
-    hxq_cursor *c;
-    hxq_status s;
     uint32_t i;
-    unwound u;
-    u.p = NULL;
-    u.n = 0;
-    if (!out)
-        return HXQ_E_INVALID;
-    *out = NULL;
+    int why;
+    u->p = NULL;
+    u->n = 0;
     if (!docs || (q && q->d != docs))
         return HXQ_E_INVALID;
-    if (q) {
-        if (q->err != HXQ_OK)
-            return q->err;
-        if (q->nact && !update)
-            return HXQ_E_INVALID; /* an update: hxq_query_update runs it */
-        for (i = 0; i < q->npar; i++)
-            if (!q->par[i].p)
-                return HXQ_E_INVALID;
-        int why;
-        if (hxq__query_bad_order(q) != NO_PATH)
-            return HXQ_E_INVALID; /* an order key that is no field of the rows */
-        if (hxq__query_bad_field(q, &why) != NO_PATH)
+    if (!q)
+        return HXQ_OK;
+    if (q->err != HXQ_OK)
+        return q->err;
+    if (q->nact && !update)
+        return HXQ_E_INVALID; /* an update: hxq_query_update runs it */
+    for (i = 0; i < q->npar; i++)
+        if (!q->par[i].p)
             return HXQ_E_INVALID;
-        find_unwound(q, &u);
-        if (u.bad != NO_PATH || (q->each >= 0 && !hxq__query_has_rows(q)))
-            return HXQ_E_INVALID; /* [*] that names no line's element */
-        if (q->hroot >= 0 && (!is_agg(q) || !having_ok(q, (uint32_t)q->hroot)))
-            return HXQ_E_INVALID;
-        if (!q->cursors) {
-            s = hxq__query_fold(q);
-            if (s != HXQ_OK)
-                return s;
-        }
-    }
-    s = ds ? hxq__dsnap_coll(ds, coll, &col) : hxq__docs_coll(docs, coll, &col);
-    if (s != HXQ_OK)
-        return s;
-    c = (hxq_cursor *)hxq__alloc(docs->mem, sizeof *c);
-    if (!c)
-        return HXQ_E_NOMEM;
+    if (hxq__query_bad_order(q) != NO_PATH)
+        return HXQ_E_INVALID; /* an order key that is no field of the rows */
+    if (hxq__query_bad_field(q, &why) != NO_PATH)
+        return HXQ_E_INVALID;
+    find_unwound(q, u);
+    if (u->bad != NO_PATH || (q->each >= 0 && !hxq__query_has_rows(q)))
+        return HXQ_E_INVALID; /* [*] that names no line's element */
+    if (q->hroot >= 0 && (!is_agg(q) || !having_ok(q, (uint32_t)q->hroot)))
+        return HXQ_E_INVALID;
+    return q->cursors ? HXQ_OK : hxq__query_fold(q);
+}
+
+/* c, zeroed, as a cursor of q on col (ds's if not NULL), before its plan. */
+static void cursor_start(hxq_cursor *c, hxq_docs *docs, hxq_dsnap *ds, hxq_query *q,
+                         const hxq__collection *col, const unwound *u)
+{
     memset(c, 0, sizeof *c);
     c->d = docs;
     c->ds = ds;
@@ -4795,28 +5082,62 @@ static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hx
                             snapshot's never does) */
     c->nlen = col->len;
     c->total = col->count;
-    if (u.p) {
+    if (u->p) {
         c->unwind = 1;
-        c->arr.nseg = u.n;
-        c->arr.seg = u.p->seg;
+        c->arr.nseg = u->n;
+        c->arr.seg = u->p->seg;
     }
     c->skip = q ? q->offset : 0;
     c->left = q && q->has_limit ? q->limit : UINT64_MAX;
     hxq__buf_init(&c->val, docs->mem);
     hxq__buf_init(&c->row, docs->mem);
-    if (ds) { /* the indexes built now, of the collection now */
-        const hxq__collection *now = NULL;
-        s = hxq__docs_coll(docs, coll, &now);
-        if (s == HXQ_NOT_FOUND)
-            s = HXQ_OK, now = NULL;
-        if (s == HXQ_OK)
-            s = plan(c, (hxq__collection *)now);
-        if (s == HXQ_OK && c->src == SRC_INDEX) {
-            c->ixtext = NULL; /* (the collection now may go) */
-            c->ixused = 1;
-        }
-    } else {
-        s = plan(c, (hxq__collection *)col);
+}
+
+/* The collection whose indexes a cursor on col may use: itself, or (ds) the
+ * one of that name now, NULL if there is none. */
+static hxq_status index_coll(hxq_docs *docs, hxq_dsnap *ds, const char *coll,
+                             const hxq__collection *col, const hxq__collection **out)
+{
+    hxq_status s;
+    *out = col;
+    if (!ds)
+        return HXQ_OK;
+    s = hxq__docs_coll(docs, coll, out);
+    if (s == HXQ_NOT_FOUND) {
+        *out = NULL;
+        return HXQ_OK;
+    }
+    return s;
+}
+
+/* A cursor on the database (ds NULL) or on a document snapshot. */
+static hxq_status query_open(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hxq_query *q,
+                             int update, hxq_cursor **out)
+{
+    const hxq__collection *col, *now = NULL;
+    hxq_cursor *c;
+    hxq_status s;
+    uint32_t i;
+    unwound u;
+    if (!out)
+        return HXQ_E_INVALID;
+    *out = NULL;
+    s = query_ready(docs, q, update, &u);
+    if (s != HXQ_OK)
+        return s;
+    s = ds ? hxq__dsnap_coll(ds, coll, &col) : hxq__docs_coll(docs, coll, &col);
+    if (s != HXQ_OK)
+        return s;
+    c = (hxq_cursor *)hxq__alloc(docs->mem, sizeof *c);
+    if (!c)
+        return HXQ_E_NOMEM;
+    cursor_start(c, docs, ds, q, col, &u);
+    s = index_coll(docs, ds, coll, col, &now);
+    if (s == HXQ_OK)
+        s = plan(c, (hxq__collection *)now);
+    if (s == HXQ_OK && ds && c->src == SRC_INDEX) {
+        c->ixtext = NULL; /* (the collection now may go) */
+        c->ixused = 1;
     }
     if (s == HXQ_OK && c->src == SRC_SCAN && !(c->mode == M_AGG && c->aplan == AP_COUNT))
         s = ds ? hxq__dsnap_iter(ds, col->name, col->len, &c->it)
@@ -5159,6 +5480,165 @@ void hxq_cursor_close(hxq_cursor *cur)
     if (cur->q)
         cur->q->cursors--;
     cursor_free(cur);
+}
+
+/* ---- explaining a plan (milestone 66) ---------------------------------------------------- */
+
+static void put_text(hxq_buf *b, const char *t)
+{
+    size_t n = strlen(t);
+    hxq__cbor_put_head(b, 3, n);
+    hxq__buf_put(b, t, n);
+}
+
+static void put_named(hxq_buf *b, const char *name, const char *t)
+{
+    put_text(b, name);
+    put_text(b, t);
+}
+
+static void put_count(hxq_buf *b, const char *name, uint64_t v)
+{
+    put_text(b, name);
+    hxq__cbor_put_head(b, 0, v);
+}
+
+static void put_flag(hxq_buf *b, const char *name, int v)
+{
+    put_text(b, name);
+    hxq__buf_byte(b, v ? 0xF5 : 0xF4);
+}
+
+/* Why index i of col is, or is not, the one of plan h (docs/QUERY.md has
+ * the list). */
+static const char *why_index(const hxq_cursor *c, const hxq__collection *col, uint32_t i,
+                             const choice *h)
+{
+    ixplan t;
+    uint32_t m;
+    if (h->src == SRC_INDEX && h->ix == i)
+        return "used";
+    if (h->aplan == AP_COUNT)
+        return "nothing is read";
+    if (!c->q)
+        return "no condition on its first part";
+    if (!implied(c->q, &col->ix[i]))
+        return "the filter does not imply its own";
+    if (c->ds && !col->ix[i].ix)
+        return "not built (a snapshot builds none)";
+    if (helps(c, col, i, &t) ||
+        (is_agg(c->q) &&
+         (ends_ok(c, col, i, &t, &m) || (rows_apt(c, col) && rows_ok(c, col, i)))))
+        return "a better one was found";
+    return "no condition on its first part";
+}
+
+/* Plan h of c as a document, its fields in any order, into b. */
+static void put_plan(hxq_buf *b, const hxq_cursor *c, const hxq__collection *col,
+                     const choice *h)
+{
+    static const char *const made[] = { "all", "end", "runs", NULL, "runs" }; /* AP_* */
+    const hxq_query *q = c->q;
+    int agg = is_agg(q), ix = h->src == SRC_INDEX, count = h->aplan == AP_COUNT;
+    uint32_t i, nix = col ? col->nix : 0;
+    const hxq__cindex *x = ix ? &col->ix[h->ix] : NULL;
+    hxq__cbor_put_head(b, 5, 4u + (ix ? 3 : 0) + (ix && x->ix ? 1 : 0) + (agg && !count));
+    put_named(b, "read", count ? "count" : ix ? "index" : "collection");
+    if (ix) {
+        put_named(b, "index", x->text);
+        put_count(b, "ranges", c->nr);
+        put_flag(b, "covered", h->cov);
+        if (x->ix)
+            put_count(b, "entries", hxq__dix_count(x->ix));
+    }
+    if (agg && !count)
+        put_named(b, "rows", made[h->aplan]);
+    put_named(b, "order",
+              agg ? (!q->ngrp ? "none" : h->aplan == AP_ROWS ? "index" : "sort")
+                  : (!q || !q->nord ? "none" : h->mode == M_GROUPED ? "index" : "sort"));
+    put_count(b, "documents", c->total);
+    put_text(b, "indexes");
+    hxq__cbor_put_head(b, 4, nix);
+    for (i = 0; i < nix; i++) {
+        hxq__cbor_put_head(b, 5, 3);
+        put_named(b, "index", col->ix[i].text);
+        put_flag(b, "built", col->ix[i].ix != NULL);
+        put_named(b, "why", why_index(c, col, i, h));
+    }
+}
+
+static hxq_status explain(hxq_docs *docs, hxq_dsnap *ds, const char *coll, hxq_query *q,
+                          void **doc, size_t *len)
+{
+    const hxq__collection *col, *now;
+    hxq_cursor c; /* (never opened: only to choose with) */
+    choice h;
+    unwound u;
+    hxq_buf b, t;
+    hxq_status s;
+    if (doc)
+        *doc = NULL;
+    if (len)
+        *len = 0;
+    if (!doc || !len || !docs)
+        return HXQ_E_INVALID;
+    s = q && q->nact ? hxq__query_update_ok(docs, q, 0) : HXQ_OK;
+    if (s == HXQ_OK)
+        s = query_ready(docs, q, 1, &u);
+    if (s != HXQ_OK)
+        return s;
+    s = ds ? hxq__dsnap_coll(ds, coll, &col) : hxq__docs_coll(docs, coll, &col);
+    if (s == HXQ_OK)
+        s = index_coll(docs, ds, coll, col, &now);
+    if (s != HXQ_OK)
+        return s;
+    cursor_start(&c, docs, ds, q, col, &u);
+    choose(&c, now, &h);
+    if (h.src == SRC_INDEX) { /* how many ranges */
+        s = make_ranges(&c, &now->ix[h.ix], &h.pl, h.skip_missing);
+        if (c.r)
+            hxq__free(docs->mem, c.r, (size_t)c.cr * sizeof *c.r);
+        if (s != HXQ_OK)
+            return s;
+    }
+    hxq__buf_init(&b, docs->mem);
+    hxq__buf_init(&t, docs->mem);
+    put_plan(&b, &c, now, &h);
+    s = b.nomem ? HXQ_E_NOMEM : hxq__cbor_canon(docs->mem, b.p, b.n, HXQ_DOC_MAX_DEPTH, &t, NULL);
+    if (s == HXQ_OK) {
+        uint8_t *p = hxq__doc_block(docs, t.n);
+        if (p) {
+            memcpy(p, t.p, t.n);
+            *doc = p;
+            *len = t.n;
+        } else {
+            s = HXQ_E_NOMEM;
+        }
+    }
+    hxq__buf_free(&b);
+    hxq__buf_free(&t);
+    return s;
+}
+
+hxq_status hxq_query_explain(hxq_docs *docs, const char *coll, hxq_query *q, void **doc,
+                             size_t *len)
+{
+    return explain(docs, NULL, coll, q, doc, len);
+}
+
+hxq_status hxq_dsnap_query_explain(hxq_dsnap *s, const char *coll, hxq_query *q, void **doc,
+                                   size_t *len)
+{
+    return explain(s ? s->d : NULL, s, coll, q, doc, len);
+}
+
+int hxq__cursor_covered(const hxq_cursor *c, uint64_t *docs, uint64_t *keys)
+{
+    if (docs)
+        *docs = c->ndocs;
+    if (keys)
+        *keys = c->nkeys;
+    return c->cov != NULL;
 }
 
 const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges)

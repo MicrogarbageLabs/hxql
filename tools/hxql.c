@@ -68,6 +68,8 @@
     "                        set n = n + 1, unset x, push tags \"a\" where n > 3\n" \
     "                        order by n limit 10 (also add, a push unless there, and\n" \
     "                        pull, by value or pull t (@ > 3)); with --id ID, the actions alone, on that document\n" \
+    "  explain COLL [QUERY]  the plan of a find or update: what it reads, the index,\n" \
+    "                        and why each index is used or not (--json: as JSON)\n" \
     "  index-create COLL PATHS | index-drop COLL PATHS\n"                             \
     "                        PATHS: a path, or several (\"a, b\": --compound)\n"     \
     "                        (a path tags[*]: an entry per element, --compound)\n"  \
@@ -77,6 +79,7 @@
     "  export COLL           a collection's documents as JSON lines\n"                \
     "  import COLL           JSON lines from standard input, in one transaction\n"    \
     "ids: text, x:HEX, or #N for a number id\n"                                       \
+    "--json: explain prints the plan as a JSON object\n" \
     "--id ID: update changes that document; --upsert: made first if it is absent\n"
 #else
 #  define USAGE_DOCS ""
@@ -85,7 +88,7 @@
 #define USAGE_HEAD                                                                         \
     "usage: hxql [--readonly | --shared | --flash BLOCK] [--reverse] [--compress MIN]\n"   \
     "            [--clock] [--now T] [--expires T | --ttl N] [--ns NAME]\n"            \
-    "            [--save-indexes] [--compound] [--unique] [--id ID [--upsert]]\n"                            \
+    "            [--save-indexes] [--compound] [--unique] [--id ID [--upsert]] [--json]\n"                   \
     "            [--format N]\n"                                                          \
     "            [--key-file FILE] [--new-key-file FILE]\n"                             \
     "            DATABASE COMMAND [ARGS]\n"                                               \
@@ -161,6 +164,7 @@ typedef struct cli
     int unique;            /* --unique */
     const char *id;        /* --id ID: update's document */
     int upsert;            /* --upsert */
+    int json;              /* --json: explain's */
     int has_key, has_new;  /* --key-file, --new-key-file */
     hxq_crypto key, new_key;
     hxq_ns *nsh;           /* its handle */
@@ -1494,6 +1498,101 @@ static int cmd_find(cli *c, const char *coll, const char *text)
     return r;
 }
 
+/* A scalar of explain's JSON as text: a string's bytes, a number, or yes
+ * and no. 0, or -1 (out of memory). */
+static int plan_scalar(jp *p, bytes *b)
+{
+    size_t at;
+    if (json_string(p, b) == 0)
+        return 0;
+    for (at = p->i; p->i < p->n && !strchr(",}]", p->s[p->i]); p->i++)
+        ;
+    if (p->i == at || (b->p = (unsigned char *)malloc(p->i - at + 4)) == NULL)
+        return -1;
+    b->n = p->i - at;
+    memcpy(b->p, p->s + at, b->n);
+    if (b->p[0] == 't' || b->p[0] == 'f') {
+        b->n = b->p[0] == 't' ? 3 : 2;
+        memcpy(b->p, b->n == 3 ? "yes" : "no", b->n);
+    }
+    return 0;
+}
+
+/* The object of explain's JSON at p, a line for each field in their order;
+ * or (index) one of its indexes, on one line. 0, or -1. */
+static int print_plan(cli *c, jp *p, int index)
+{
+    bytes name, v, ix, why;
+    int r = lit(p, '{') ? 0 : -1, built = 1, first = 1;
+    memset(&ix, 0, sizeof ix);
+    memset(&why, 0, sizeof why);
+    while (r == 0) {
+        r = json_string(p, &name) != 0 || !lit(p, ':') ? -1 : 0;
+        if (r == 0 && lit(p, '[')) { /* the indexes */
+            while (r == 0 && !lit(p, ']')) {
+                if (first)
+                    fprintf(c->out, "indexes\n");
+                first = 0;
+                r = print_plan(c, p, 1);
+                lit(p, ',');
+            }
+        } else if (r == 0 && (r = plan_scalar(p, &v)) == 0) {
+            if (!index) {
+                fprintf(c->out, "%-10.*s %.*s\n", (int)name.n, (const char *)name.p, (int)v.n,
+                        (const char *)v.p);
+                free(v.p);
+            } else if (name.n == 3) { /* why */
+                why = v;
+            } else if (v.n && name.p[0] == 'i') { /* index */
+                ix = v;
+            } else { /* built */
+                built = v.n == 3;
+                free(v.p);
+            }
+        }
+        free(name.p);
+        if (r == 0 && !lit(p, ','))
+            break;
+    }
+    if (r == 0 && !lit(p, '}'))
+        r = -1;
+    if (r == 0 && index)
+        fprintf(c->out, "  %.*s: %.*s%s\n", (int)ix.n, (const char *)ix.p, (int)why.n,
+                (const char *)why.p, built ? "" : "; not built now");
+    free(ix.p);
+    free(why.p);
+    return r;
+}
+
+/* explain COLL [QUERY]: the plan of a find, or of an update's search. */
+static int cmd_explain(cli *c, const char *coll, const char *text)
+{
+    hxq_query *q = NULL;
+    void *doc = NULL;
+    char *json = NULL;
+    size_t len = 0;
+    jp p;
+    hxq_status s;
+    if (text && parse_text(c, text, &q) != 0)
+        return 1;
+    s = hxq_query_explain(c->docs, coll, q, &doc, &len);
+    if (s == HXQ_E_INVALID)
+        fprintf(c->err, "hxql: explain: a query has no parameters (?) here\n");
+    hxq_query_free(q);
+    if (s == HXQ_OK)
+        s = hxq_doc_json(c->docs, doc, len, &json, &len);
+    if (s == HXQ_OK && c->json)
+        fprintf(c->out, "%.*s\n", (int)len, json);
+    p.s = json;
+    p.n = len;
+    p.i = 0;
+    if (s == HXQ_OK && !c->json && print_plan(c, &p, 0) != 0)
+        s = HXQ_E_NOMEM;
+    hxq_doc_free(c->docs, json);
+    hxq_doc_free(c->docs, doc);
+    return s == HXQ_OK ? 0 : fail(c, "explain", s);
+}
+
 /* update COLL TEXT: every match, or --id's document. */
 static int cmd_update(cli *c, const char *coll, const char *text)
 {
@@ -2270,6 +2369,7 @@ static const command commands[] = {
     { "doc-put", 3, 3, 2, 1 },     { "doc-insert", 2, 2, 2, 1 }, { "doc-delete", 2, 2, 1, 1 },
     { "index-create", 2, 2, 2, 1 }, { "index-drop", 2, 2, 1, 1 }, { "export", 1, 1, 0, 1 },
     { "import", 1, 1, 2, 1 },       { "update", 2, 2, 1, 1 },
+    { "explain", 1, 2, 0, 1 },
 #endif
 };
 
@@ -2417,6 +2517,8 @@ static int run_command(cli *c, char **args, int nargs)
                    : fail(c, "index-drop", s);
     if (is(c, "update"))
         return cmd_update(c, args[0], args[1]);
+    if (is(c, "explain"))
+        return cmd_explain(c, args[0], nargs > 1 ? args[1] : NULL);
     if (is(c, "import"))
         return cmd_import(c, args[0]);
 #endif
@@ -2464,6 +2566,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
         }
         else if (strcmp(argv[i], "--unique") == 0)
             c.unique = 1;
+        else if (strcmp(argv[i], "--json") == 0)
+            c.json = 1;
         else if (strcmp(argv[i], "--upsert") == 0)
             c.upsert = 1;
         else if (strcmp(argv[i], "--id") == 0) {
@@ -2551,6 +2655,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
         flags |= HXQ_OPEN_CHECK_ALL;
     if ((c.id || c.upsert) && !is(&c, "update"))
         return usage(&c, "--id and --upsert are for update");
+    if (c.json && !is(&c, "explain"))
+        return usage(&c, "--json is for explain");
     if (c.upsert && !c.id)
         return usage(&c, "--upsert needs --id");
     if (c.ns && !is(&c, "get") && !is(&c, "put") && !is(&c, "delete") && !is(&c, "keys") &&

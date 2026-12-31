@@ -23,6 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "plan_check.h"
+
 /* ---- the model: collection "r" (the query model's documents), "s" ------------------ */
 
 #define NS 10    /* "s": documents s0..s9, {"v": n} */
@@ -248,8 +250,10 @@ static const char *run_snap(hxq_dsnap *ds, const char *coll, hxq_query *q, int s
 {
     hxq_cursor *cur = NULL;
     hxq_status s = hxq_dsnap_query_open(ds, coll, q, &cur);
-    if (s == HXQ_OK && hxq__cursor_plan(cur, NULL, NULL))
-        ix_plans++;
+    if (s == HXQ_OK) {
+        ix_plans += hxq__cursor_plan(cur, NULL, NULL) != NULL;
+        plan_agrees(ds->d, ds, coll, q, cur);
+    }
     return drain(cur, s, sort);
 }
 
@@ -574,6 +578,8 @@ static int check_aggs(hxq_docs *d, hxq_dsnap *ds, const world *w, int nq)
             ix_plans += hxq__cursor_plan(cur, &mode, NULL) != NULL;
             HXCHECK(mode == 3 || mode == 6); /* (never an index's end or order) */
             count_plans += mode == 6;
+            HXCHECK(!hxq__cursor_covered(cur, NULL, NULL));
+            plan_agrees(ds->d, ds, "r", q, cur);
         }
         while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {
             HXREQUIRE(n < MAXROWS && len <= sizeof got[0] && idlen == 0);

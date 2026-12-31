@@ -1323,6 +1323,54 @@ HXTEST(document_commands)
                    "{\"id\": 0, \"doc\": {\"n\":3}}\n");
 }
 
+HXTEST(explains)
+{
+    fresh("ex.db");
+    HXCHECK_EQ_INT(run(NULL, "--format", "12", DB("ex.db"), "doc-put", "c", "k",
+                       "{\"n\":1,\"s\":\"open\"}", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "explain", "c", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "read       collection\norder      none\ndocuments  1\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "index-create", "c", "n", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "index-create", "c", "n where s = \"open\"", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "explain", "c", "n > 0 order by n", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "read       index\n"
+                            "index      n\n"
+                            "order      index\n"
+                            "ranges     1\n"
+                            "covered    no\n"
+                            "indexes\n"
+                            "  n: used; not built now\n"
+                            "  n where s = \"open\": the filter does not imply its own; not built now\n"
+                            "documents  1\n");
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "explain", "c", "n > 1 and n < \"a\" select sum(n)",
+                       NULL), 0);
+    HXCHECK(strstr(out_buf, "rows       all\n") != NULL);
+    HXCHECK(strstr(out_buf, "ranges     0\n") != NULL);
+    HXCHECK(strstr(out_buf, "covered    no\n") != NULL); /* (12.0: opened with a clock) */
+    fresh("ex4.db"); /* a 4.1 one: without */
+    HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "index-create", "c", "n", NULL), 0);
+    HXCHECK_EQ_INT(run(NULL, DB("ex4.db"), "explain", "c", "select sum(n)", NULL), 0);
+    HXCHECK(strstr(out_buf, "covered    yes\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, "--json", DB("ex4.db"), "explain", "c", "select count(*)", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"read\":\"count\",\"order\":\"none\",\"indexes\":["
+                            "{\"why\":\"nothing is read\",\"built\":false,\"index\":\"n\"}],"
+                            "\"documents\":0}\n");
+    /* an update's search, and nothing changed by it */
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "explain", "c", "set n = 2 where n = 1", NULL), 0);
+    HXCHECK(strstr(out_buf, "index      n\n") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "doc-get", "c", "k", NULL), 0);
+    HXCHECK_EQ_STR(out_buf, "{\"n\":1,\"s\":\"open\"}\n");
+    /* what is wrong */
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "explain", "c", "n = ?", NULL), 1);
+    HXCHECK(strstr(err_buf, "no parameters") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "explain", "c", "n = ", NULL), 1);
+    HXCHECK(strstr(err_buf, "hxql: explain: ") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "explain", "nobody", NULL), 1);
+    HXCHECK(strstr(err_buf, "not found") != NULL);
+    HXCHECK_EQ_INT(run(NULL, DB("ex.db"), "explain", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--json", DB("ex.db"), "find", "c", NULL), 2);
+}
+
 HXTEST(updates)
 {
     static const char *const docs[3] = { "{\"n\":1,\"t\":[\"a\"]}", "{\"n\":2}",
@@ -1756,7 +1804,7 @@ HXTEST(aggregate_rows)
     HXCHECK_EQ_STR(out_buf, "{\"n\":2,\"s\":\"a\",\"avg(t)\":20.0,\"max(t)\":20.5}\n"
                             "{\"n\":1,\"s\":\"b\",\"avg(t)\":22.0,\"max(t)\":22}\n");
     HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r", "select sum(t), count(s)", NULL), 0);
-    HXCHECK_EQ_STR(out_buf, "{\"sum(t)\":63.0,\"count(s)\":3}\n");
+    HXCHECK_EQ_STR(out_buf, "{\"sum(t)\":63,\"count(s)\":3}\n");
     HXCHECK_EQ_INT(run(NULL, DB("ag.db"), "find", "r", "group by s order by x", NULL), 1);
     HXCHECK(strstr(err_buf, "not a field of the rows") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--help", NULL), 0);

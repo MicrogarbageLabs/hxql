@@ -30,7 +30,7 @@ static void purge_hook(void *ctx, uint32_t budget); /* purge_step_bytes */
 
 /* ---- blocks for hxq_doc_free ---------------------------------------------------- */
 
-static uint8_t *block_alloc(hxq_docs *d, size_t n)
+uint8_t *hxq__doc_block(hxq_docs *d, size_t n)
 {
     uint8_t *b;
     size_t total;
@@ -1701,7 +1701,7 @@ hxq_status hxq_doc_get(hxq_docs *docs, const char *coll, const void *id,
     s = fetch(docs, coll, id, idlen);
     if (s != HXQ_OK)
         return s;
-    b = block_alloc(docs, docs->buf.n);
+    b = hxq__doc_block(docs, docs->buf.n);
     if (!b)
         return HXQ_E_NOMEM;
     memcpy(b, docs->buf.p, docs->buf.n);
@@ -1727,7 +1727,7 @@ hxq_status hxq_doc_get_json(hxq_docs *docs, const char *coll, const void *id,
                           &docs->json);
     if (s != HXQ_OK)
         return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
-    b = block_alloc(docs, docs->json.n + 1);
+    b = hxq__doc_block(docs, docs->json.n + 1);
     if (!b)
         return HXQ_E_NOMEM;
     memcpy(b, docs->json.p, docs->json.n);
@@ -1772,7 +1772,7 @@ hxq_status hxq_doc_json(hxq_docs *docs, const void *doc, size_t n, char **json, 
     if (s == HXQ_OK)
         s = hxq__cbor_to_json(docs->mem, c.p, c.n, 2 * HXQ_DOC_MAX_DEPTH + 1, &j);
     if (s == HXQ_OK) {
-        b = block_alloc(docs, j.n + 1);
+        b = hxq__doc_block(docs, j.n + 1);
         if (!b)
             s = HXQ_E_NOMEM;
     }
@@ -2040,7 +2040,7 @@ hxq_status hxq_dsnap_doc_get(hxq_dsnap *ds, const char *coll, const void *id, ui
     s = dsnap_fetch(ds, coll, id, idlen);
     if (s != HXQ_OK)
         return s;
-    b = block_alloc(ds->d, ds->d->buf.n);
+    b = hxq__doc_block(ds->d, ds->d->buf.n);
     if (!b)
         return HXQ_E_NOMEM;
     memcpy(b, ds->d->buf.p, ds->d->buf.n);
@@ -2067,7 +2067,7 @@ hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *ds, const char *coll, const void *i
     s = hxq__cbor_to_json(d->mem, d->buf.p, d->buf.n, HXQ_DOC_MAX_DEPTH, &d->json);
     if (s != HXQ_OK)
         return s == HXQ_E_INVALID ? HXQ_E_CORRUPT : s;
-    b = block_alloc(d, d->json.n + 1);
+    b = hxq__doc_block(d, d->json.n + 1);
     if (!b)
         return HXQ_E_NOMEM;
     memcpy(b, d->json.p, d->json.n);

@@ -469,9 +469,10 @@ inside arrays and maps. (`1.0` shows as `1`, `-0.0` as `0`.)
 
 Sums and means are **exact**: the total is computed exactly, whatever the
 order the documents come in, and rounded once, so an index never changes
-it. `sum` is an integer when every number summed is an integer and the
-total fits int64 (or uint64); otherwise it is the exact total rounded to
-the nearest double (ties to even), infinite beyond the largest. `avg` is
+it. `sum` is an integer when the exact total is one that fits int64 or
+uint64, however its numbers were written (`1.0` and `2` give `3`, `0.5`
+and `0.5` give `1`); otherwise it is the exact total rounded to the
+nearest double (ties to even), infinite beyond the largest. `avg` is
 the exact mean rounded to the nearest double. Either is NaN when a NaN
 was among the numbers, or both infinities; infinite when one infinity
 was. `sum` over no numbers is `0`.
@@ -603,8 +604,8 @@ top-level `and`s on its paths. On an index of paths `p1, ..., pk` it uses:
 
 Among the indexes, the one with the longest prefix of `=` and `in` wins,
 then one that gives the order, then one with ranges, then the one whose
-first such condition comes first in the filter, then one of part of the
-collection, then the first declared.
+first such condition comes first in the filter, then one that covers the
+query (below), then one of part of the collection, then the first declared.
 For indexes of one path this is: `path = v` or `path in [...]` on an
 indexed path; otherwise an `order by` whose first key is an indexed path;
 otherwise ranges on an indexed path.
@@ -730,6 +731,30 @@ ways: an index has one entry for a document's equal elements.
 A document snapshot's query never reads an index's end or order: the
 documents changed since come after the index's, out of its order.
 
+**Covered queries.** An aggregate query reads no document when everything it
+asks of one, in its filter, groups and aggregates, is a part of the index its
+plan reads (a path, an expression the index is on, or an expression of
+those), or a condition of a partial index's own filter: the values are made
+again from the index's keys. With an index of `sensor, t`, `sensor = "s1"
+group by floor(t / 3600) as hour select count(*), max(t)` is covered. The
+result is the same, byte for byte. A key does not say every value: for text
+and bytes over 14 bytes, arrays, maps, infinities and numbers of 2^53 or more
+in size, that entry's document is read, and only that one.
+
+* A query no index would help otherwise reads a covering one instead of the
+  collection: one of part of the collection first, then the one with the
+  fewest parts, then the first declared. So `select sum(n), avg(n)` reads an
+  index of `n`, which is built if it is not, as for any plan.
+* For rows in an index's order, the first index that covers the query is
+  taken before the first that gives the order.
+* Never covered: a query on a database with a clock (an entry does not say
+  that its document has expired) or at a document snapshot; one through a
+  multikey index, or with rows per element; one with an `any`, unless it is a
+  partial index's own condition; and one that gives documents or projections,
+  whose rows carry their document's id.
+* A covered query cannot find a document it does not read damaged;
+  `hxq_index_check` compares an index with its documents.
+
 Each document read is checked against the whole filter, and dropped if
 it has expired: an index holds an expired document until it is deleted,
 so its entry only costs a read.
@@ -744,6 +769,44 @@ docs handle, and built again after `hxq_docs_compact`, after
 `hxq_docs_rollback` for the collections the transaction wrote to, and
 after an `hxq_docs_refresh` that could not follow the writer record by
 record (out of memory, or the writer compacted).
+
+### The plan of a query
+
+`hxq_query_explain` (at a snapshot, `hxq_dsnap_query_explain`; in the tool,
+`hxql my.db explain COLL 'QUERY'`) gives the plan a query would take now, as
+a document. It reads no document and builds no index. It chooses as an open
+does, so the plan is the one the next open takes, unless a write, a
+declaration or a build comes between. An update is explained as the search
+for its matches. A query an open would refuse is refused with the same status.
+
+| field       | value                                                                       |
+|-------------|-----------------------------------------------------------------------------|
+| `read`      | `"collection"`, `"index"`, or `"count"`: the collection's count, nothing read |
+| `index`     | the index read, as declared                                                 |
+| `ranges`    | how many ranges of its keys are read (0: no document can match)             |
+| `covered`   | whether the query is answered from the keys, as above                       |
+| `entries`   | the index's entries, if it is built                                         |
+| `rows`      | an aggregate query's: `"all"` (every match, then the rows), `"end"` (`min` or `max` from an end), `"runs"` (a run of equal keys at a time) |
+| `order`     | `"index"` (results come in it), `"sort"`, or `"none"`; an aggregate query's rows are always in order when it has groups |
+| `documents` | the collection's documents                                                  |
+| `indexes`   | for each index declared: `index`, `built`, and `why`                        |
+
+`index`, `ranges` and `covered` are there when an index is read, `rows` when
+an aggregate query reads anything. `why` is one of:
+
+* `"used"`;
+* `"a better one was found"`: it could have served;
+* `"no condition on its first part"`: nor an order, a group or an aggregate it
+  could serve, nor does it cover the query;
+* `"the filter does not imply its own"`: a partial index, which may lack
+  documents the query asks for;
+* `"not built (a snapshot builds none)"`;
+* `"nothing is read"`: the plan is the collection's count.
+
+Which plan is chosen, and these reasons, may change in a later version, and
+fields may be added; the results may not. The tool opens a database of format
+6.0 or later with a clock, and never covers a query there, where a program
+that gives no clock does.
 
 ## 6. The same query in C
 

@@ -209,9 +209,10 @@ void hxq__xsum_free(hxq_mem *mem, hxq_xsum *x);
 /* Add the item if it is a number (HXQ_NOT_FOUND if not); HXQ_E_NOMEM
  * leaves x as it was. */
 hxq_status hxq__xsum_add(hxq_mem *mem, hxq_xsum *x, const uint8_t *item, size_t n);
-/* The sum: 0 and *si (an integer total that fits int64), 1 and *ui (one
- * that fits uint64), or 2 and *d: the exact total rounded once, to
- * nearest, ties to even (NaN for any NaN or both infinities). */
+/* The sum: 0 and *si (the exact total is an integer that fits int64), 1
+ * and *ui (one that fits uint64), or 2 and *d: the exact total rounded
+ * once, to nearest, ties to even (NaN for any NaN or both infinities). It
+ * does not depend on whether 1 was written 1 or 1.0. */
 int hxq__xsum_result(const hxq_xsum *x, int64_t *si, uint64_t *ui, double *d);
 /* The exact mean, rounded once (x->n > 0). */
 double hxq__xsum_mean(const hxq_xsum *x);
@@ -261,6 +262,12 @@ typedef struct hxq__ixpos
 
 /* The key of a value (item: one CBOR item, or NULL for missing). */
 void hxq__ikey_item(const uint8_t *item, uint8_t k[HXQ_IKEY]);
+/* The value whose key is k, when the key says it: 1, its canonical CBOR in
+ * v[0..*n) (*n 0: missing), a double in 8 bytes. 0: several values have this
+ * key (text and bytes over 14 bytes, arrays, maps, numbers of 2^53 and more
+ * in size, infinities), and only the document has it. */
+#define HXQ_IVAL_MAX 16
+int hxq__ikey_value(const uint8_t k[HXQ_IKEY], uint8_t v[HXQ_IVAL_MAX], size_t *n);
 /* The key of the value at path in a document; HXQ_E_INVALID if malformed. */
 hxq_status hxq__ikey_doc(const uint8_t *doc, size_t n, const hxq_path *path,
                          uint8_t k[HXQ_IKEY]);
@@ -473,6 +480,13 @@ hxq_status hxq__docs_ix_load(hxq_docs *d, hxq__cindex *x, const uint8_t *e, size
  * index's order, 6 count(*) from the collection's count, 7 count(distinct
  * p) a run of an index at a time), *ranges of keys. */
 const char *hxq__cursor_plan(const hxq_cursor *c, int *mode, uint32_t *ranges);
+/* ... Is its query answered from an index's keys (covered), and how many
+ * documents an aggregate's cursor has read so far, how many entries it took
+ * from their keys alone. */
+int hxq__cursor_covered(const hxq_cursor *c, uint64_t *docs, uint64_t *keys);
+
+/* n bytes for hxq_doc_free (NULL: no memory). */
+uint8_t *hxq__doc_block(hxq_docs *d, size_t n);
 
 /* Do two parsed paths name the same value? */
 int hxq__path_eq(const hxq_path *a, const hxq_path *b);

@@ -22,6 +22,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "plan_check.h"
+
 /* ---- helpers ----------------------------------------------------------------------- */
 
 /* Rounds whose documents may expire (milestone 47): the databases have
@@ -1105,10 +1107,11 @@ static hxq_qn and_cond(hxq_query *q, hxq_qn f, int *m, int p, int in, int op)
 
 /* Compound rounds (milestone 53): each declares one of these sets of
  * indexes, several paths each, some sharing a first path. */
-static const char *const compound_sets[3][4] = {
+static const char *const compound_sets[4][4] = {
     { "a, b", "b, n.x, c", "n.x", NULL },
     { "n.x, a", "c, b", "a", "a, c, b, n.x" },
     { "b, a", "b", "c, n.x", NULL },
+    { "a, b, n.x, c", "c, b", "b", NULL },
 };
 
 /* Multikey rounds (milestone 56): sets with [*] paths, alone and among
@@ -1339,6 +1342,7 @@ HXTEST(indexes_give_the_same_results, .timeout_ms = 300000)
 
             HXREQUIRE_EQ_INT(hxq_query_open(d[1], "r", q2, &cur), HXQ_OK);
             ixp = hxq__cursor_plan(cur, &mode, NULL);
+            plan_agrees(d[1], NULL, "r", q2, cur);
             used += ixp != NULL;
             grouped += mode == 2;
             wide += ixp && strchr(ixp, ',') != NULL;
@@ -1750,6 +1754,7 @@ HXTEST(random_projections_against_a_model, .timeout_ms = 300000)
             }
             HXREQUIRE_EQ_INT(hxq_query_open(d[1], "r", q2, &cur), HXQ_OK);
             on_index += hxq__cursor_plan(cur, NULL, NULL) != NULL;
+            plan_agrees(d[1], NULL, "r", q2, cur);
             hxq_cursor_close(cur);
             for (i = 0; b[i]; i++)
                 rowsn += b[i] == ';';
@@ -1857,17 +1862,21 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
     int round, t, i, queries = 0, rows = 0, multi = 0, on_index = 0;
     int plans[8] = { 0 }, havings = 0, named = 0, distinct = 0, wide[8] = { 0 };
     int xgroups = 0, xaggs = 0, items = 0, hidden = 0, xorders = 0, xhavings = 0;
-    for (round = 0; round < 12; round++) {
+    int covered = 0, exact = 0;
+    uint64_t from_keys = 0, from_docs = 0;
+    for (round = 0; round < 15; round++) {
         /* 6 to 8: compound indexes, and = before the path of min, max or
          * count(distinct p); 9 to 11: expressions in rows (milestone 58)
          * and in filters (10 expires, on the ordered index; 11 on compound
-         * indexes) */
+         * indexes); 12 to 14: an index of every path, whose keys answer
+         * most queries (milestone 66; 13 and 14 with expressions) */
         hxq_db *db1, *db2;
         hxq_docs *d[2];
-        int compound = round >= 6 && round < 9 ? round - 6 : round == 11 ? 0 : -1;
+        int compound = round >= 6 && round < 9 ? round - 6 : round == 11 ? 0
+                       : round >= 12 ? 3 : -1;
         int ordered = round == 3 || round == 10;
         expiring = round == 4 || round == 5 || round == 8 || round == 10;
-        ag_exprs = qm_exprs = round >= 9;
+        ag_exprs = qm_exprs = round >= 9 && round != 12;
         qm_now = 200;
         db1 = open_ram_flags(ordered ? HXQ_OPEN_ORDERED : 0);
         db2 = open_ram_flags((ordered ? HXQ_OPEN_ORDERED : 0) |
@@ -1972,7 +1981,16 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
             {
                 int mode = -1;
                 const char *ixp = hxq__cursor_plan(cur, &mode, NULL);
+                uint64_t nd, nk;
                 on_index += ixp != NULL;
+                plan_agrees(d[1], NULL, "r", q2, cur);
+                if (hxq__cursor_covered(cur, &nd, &nk)) {
+                    HXCHECK(!expiring);
+                    covered++;
+                    from_keys += nk;
+                    from_docs += nd;
+                    exact += nk > 0 && nd == 0;
+                }
                 HXREQUIRE(mode >= 3 && mode <= 7);
                 plans[mode]++;
                 wide[mode] += ixp && strchr(ixp, ',') != NULL;
@@ -2025,7 +2043,11 @@ HXTEST(random_aggregates_against_a_model, .timeout_ms = 300000)
                  "order, %d distinct values a run at a time", wide[3], wide[4], wide[5], wide[7]);
     hxtests_note("%d count(distinct p)", distinct);
     hxtests_note("%d with having, %d group paths named by an item", havings, named);
-    HXCHECK(queries == 3600 && multi > 450 && on_index > 100 && havings > 300 && named > 300);
+    hxtests_note("%d covered by an index (%d by its keys alone): %llu entries from their keys, "
+                 "%llu documents read; %d plans explained", covered, exact,
+                 (unsigned long long)from_keys, (unsigned long long)from_docs, plans_checked);
+    HXCHECK(covered > 500 && exact > 100 && from_keys > 5000 && from_docs > 500);
+    HXCHECK(queries == 4500 && multi > 450 && on_index > 100 && havings > 300 && named > 300);
     HXCHECK(plans[4] > 50 && plans[5] > 200 && plans[6] > 30 && plans[7] > 50);
     HXCHECK(wide[4] > 30 && wide[5] > 30 && wide[7] > 30);
     HXCHECK(distinct > 400);
@@ -2210,6 +2232,7 @@ static int lq_run(hxq_docs *d, const char *t, size_t n, int lines, int sort, cha
         return 0;
     }
     *on_index += hxq__cursor_plan(cur, &mode, NULL) != NULL;
+    plan_agrees(d, NULL, "r", q, cur);
     if (!lines)
         HXCHECK(mode <= 3); /* never an aggregate's index plan */
     while ((s = hxq_cursor_next(cur, &id, &idlen, &doc, &len)) == HXQ_OK) {

@@ -527,9 +527,10 @@ hxq_status hxq_query_offset(hxq_query *q, uint64_t offset);
  * without an order, go by the group values. A name used twice, empty or
  * not UTF-8: HXQ_E_INVALID.
  *   HXQ_AGG_COUNT  path NULL: the documents; else those where it is present
- *   HXQ_AGG_SUM    the numbers there, exactly: an integer while every one is
- *                  and the total fits int64 or uint64, else the exact total
- *                  rounded once to a double; 0 over none
+ *   HXQ_AGG_SUM    the numbers there, exactly: an integer when the exact total
+ *                  is one that fits int64 or uint64 (1 and 1.0 are the same
+ *                  here too), else that total rounded once to a double; 0
+ *                  over none
  *   HXQ_AGG_AVG    their exact mean, rounded once to a double; null over none
  *   HXQ_AGG_MIN, HXQ_AGG_MAX  the least, greatest value there of any class,
  *                  in the query order; null when none has one
@@ -676,6 +677,18 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
                           hxq_cursor **out);
 
 /*
+ * The plan q would take over the collection now, as a document (canonical
+ * CBOR, in a block for hxq_doc_free; hxq_doc_json makes it text): whether it
+ * reads the collection or an index, which, and for every index declared why
+ * it is used or not. docs/QUERY.md, "The plan of a query", has its fields;
+ * a later version may add some, and may choose other plans. Nothing is read
+ * or built. An update is explained as the search for its matches. It is
+ * refused as hxq_query_open (or hxq_query_update) would refuse q.
+ */
+hxq_status hxq_query_explain(hxq_docs *docs, const char *coll, hxq_query *q, void **doc,
+                             size_t *len);
+
+/*
  * Parse a query in the QL (docs/QUERY.md) into a new query, the same one
  * the builders would make:
  *
@@ -762,6 +775,9 @@ hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *s, const char *coll, const void *id
  */
 hxq_status hxq_dsnap_scan(hxq_dsnap *s, const char *coll, hxq_cursor **out);
 hxq_status hxq_dsnap_query_open(hxq_dsnap *s, const char *coll, hxq_query *q, hxq_cursor **out);
+/* The plan q would take there (as hxq_query_explain). */
+hxq_status hxq_dsnap_query_explain(hxq_dsnap *s, const char *coll, hxq_query *q, void **doc,
+                                   size_t *len);
 
 /*
  * A copy of the snapshot, as hxq_snap_copy_to and its steps (hxql.h),

@@ -752,15 +752,7 @@ static int m_agg(const mdoc *ms, int m)
                 hxq_status s;
                 if (v.cls != 3)
                     continue;
-                if (v.pool >= 0) { /* a document's own value: a double stays one */
-                    wbuf w;
-                    w.n = 0;
-                    w_value(&w, v.pool);
-                    memcpy(b, w.b, w.n);
-                    n = w.n;
-                } else {
-                    qv_bytes(&v, b, &n);
-                }
+                qv_bytes(&v, b, &n); /* (canonical: how it was written is nothing to it) */
                 s = hxq__xsum_add(qm_mem(), &xs[g][k], b, n);
                 HXREQUIRE(s == HXQ_OK);
             } else if (!best[g][k].cls ||
@@ -794,7 +786,7 @@ static int m_agg(const mdoc *ms, int m)
                     n.t = 'u';
                     n.u = ui;
                 } else {
-                    n.t = 'f'; /* a double, even when integral */
+                    n.t = 'f';
                 }
                 *v = qv_num(n);
             } else if (ag_kind[k] == HXQ_AGG_AVG) {

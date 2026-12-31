@@ -543,7 +543,7 @@ HXTEST(projections_and_having)
     HXCHECK_EQ_STR(rows(d, "s", "group by k select k as key, count(*) as n order by key desc"),
                    "{\"n\":2,\"key\":\"b\"};{\"n\":2,\"key\":\"a\"};{\"n\":1};");
     HXCHECK_EQ_STR(rows(d, "s", "select k, sum(v) as t group by k"),
-                   "{\"t\":0};{\"k\":\"a\",\"t\":3.5};{\"k\":\"b\",\"t\":-1.0};");
+                   "{\"t\":0};{\"k\":\"a\",\"t\":3.5};{\"k\":\"b\",\"t\":-1};");
     HXCHECK_EQ_STR(rows(d, "s", "group by k select k as key, count(*) as n having key = \"a\" "
                                 "or not exists(k)"),
                    "{\"n\":1};{\"n\":2,\"key\":\"a\"};");
@@ -553,9 +553,9 @@ HXTEST(projections_and_having)
                    "{\"k\":\"a\",\"t\":3.5};");
     HXCHECK_EQ_STR(rows(d, "s", "group by k select sum(v) as t having t != 0 order by t "
                                 "limit 1"),
-                   "{\"k\":\"b\",\"t\":-1.0};");
+                   "{\"k\":\"b\",\"t\":-1};");
     HXCHECK_EQ_STR(rows(d, "s", "group by k select sum(v) as t having t >= -1 offset 1"),
-                   "{\"k\":\"a\",\"t\":3.5};{\"k\":\"b\",\"t\":-1.0};");
+                   "{\"k\":\"a\",\"t\":3.5};{\"k\":\"b\",\"t\":-1};");
     HXCHECK_EQ_STR(rows(d, "s", "group by k having k > 1"), ""); /* (classes differ) */
     HXCHECK_EQ_STR(rows(d, "s", "group by k having k != 1"), "{};{\"k\":\"a\"};{\"k\":\"b\"};");
     HXCHECK_EQ_STR(rows(d, "s", "group by k having not exists(k)"), "{};");
