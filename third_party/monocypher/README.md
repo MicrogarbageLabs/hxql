@@ -14,4 +14,7 @@ no third-party code. Taken under its CC0 option (see `LICENCE.md`).
   else; the optional part (`src/optional`) is not used.
 
 To check: unpack the release, run `sh change-prefix.sh hxq__mc`, and
-compare `src/monocypher.c` and `src/monocypher.h` with these.
+compare `src/monocypher.c` and `src/monocypher.h` with these. (The script
+ends with an error about a file of `tests/externals`, which the release
+does not have; `src/` is renamed by then.) Last checked 2026-12-31: the
+same, byte for byte.
