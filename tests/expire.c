@@ -504,7 +504,7 @@ HXTEST(values_at_the_limit_that_expire)
     for (kind = 0; kind < 3; kind++) {
         char path[1024];
         uint8_t v[LIM + 1], got[LIM + 8];
-        hxq_crypto key;
+        hxq_crypto key = { { 0 }, NULL, NULL, { 0 } };
         hxq_options o;
         hxq_db *db = NULL, *copy = NULL;
         uint32_t n, vl;

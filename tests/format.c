@@ -1043,6 +1043,7 @@ static hxq_crypto counting_key(void)
 {
     hxq_crypto c;
     int k;
+    memset(&c, 0, sizeof c);
     for (k = 0; k < 32; k++)
         c.key[k] = (uint8_t)k;
     c.random = counting;

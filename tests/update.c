@@ -183,7 +183,7 @@ static int same_bytes(const uv *a, const uv *b)
 
 typedef struct tally
 {
-    int many, changed, refused[HXQ_STATUS_COUNT_], one, upserts, in_txn, in_txn_refused;
+    int many, changed, refused[HXQ__STATUS_COUNT], one, upserts, in_txn, in_txn_refused;
     int unchanged, compactions, reopens, rollbacks, snaps, expired;
     int conds; /* pulls by condition */
     int texts, untold; /* run from their text; with none, from the builders */

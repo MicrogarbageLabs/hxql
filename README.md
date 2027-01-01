@@ -106,7 +106,8 @@ every byte of I/O through a storage interface, so it fits embedded targets.
 The tests fail every allocation in turn, simulate thousands of power cuts,
 and run on Linux and (cross-compiled) under wine. The plan
 and API are in [docs/PLAN.md](docs/PLAN.md); the on-disk format is
-specified in [docs/FORMAT.md](docs/FORMAT.md).
+specified in [docs/FORMAT.md](docs/FORMAT.md). What stays the same from
+version 1.0 on is in [docs/STABILITY.md](docs/STABILITY.md).
 
 ```c
 #include <stdio.h>
@@ -383,7 +384,9 @@ Give a key, and a random source for the salts and nonces a writer draws
 (`hxq_random_os` where there is an OS; a read-only open needs none):
 
 ```c
-hxq_crypto key = { {0}, hxq_random_os, NULL };
+hxq_crypto key;
+memset(&key, 0, sizeof key);
+key.random = hxq_random_os;
 memcpy(key.key, my_32_byte_key, 32);   /* from a key store, or a KDF */
 hxq_options_init(&o);
 o.flags = HXQ_OPEN_CREATE;

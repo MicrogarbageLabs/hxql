@@ -20,9 +20,43 @@
 
 #include "hxq_storage.h"
 
-#define HXQL_VERSION_MAJOR 0
-#define HXQL_VERSION_MINOR 1
-#define HXQL_VERSION_PATCH 0
+/* What docs/STABILITY.md promises of this header: functions, statuses,
+ * flags and fields are only added within a major version, and every number
+ * here keeps its value. */
+#define HXQ_VERSION_MAJOR 0
+#define HXQ_VERSION_MINOR 1
+#define HXQ_VERSION_PATCH 0
+#define HXQ_VERSION (HXQ_VERSION_MAJOR * 10000 + HXQ_VERSION_MINOR * 100 + HXQ_VERSION_PATCH)
+
+/*
+ * On every public function. Nothing to set for the static library. A
+ * program that links hxql's DLL on Windows defines HXQ_SHARED; a build of
+ * the shared library defines HXQ_BUILD (and HXQ_SHARED on Windows), and
+ * hides every other name.
+ */
+#ifndef HXQ_API
+#  if defined(_WIN32) && defined(HXQ_SHARED)
+#    ifdef HXQ_BUILD
+#      define HXQ_API __declspec(dllexport)
+#    else
+#      define HXQ_API __declspec(dllimport)
+#    endif
+#  elif defined(__GNUC__) && defined(HXQ_BUILD)
+#    define HXQ_API __attribute__((visibility("default")))
+#  else
+#    define HXQ_API
+#  endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The library's own version, as HXQ_VERSION: a program compares it with the
+ * header's it was compiled with, when the two can differ (a shared library). */
+HXQ_API uint32_t hxq_version(void);
+
+/* A later version may add statuses: treat one you do not know as an error. */
 
 typedef enum hxq_status
 {
@@ -35,7 +69,8 @@ typedef enum hxq_status
     HXQ_E_TOO_LARGE, /* over a limit, or the caller's buffer is too small */
     HXQ_E_FORMAT,    /* a file of a newer, unknown format major */
     HXQ_E_READONLY,  /* a write on a handle opened read-only */
-    HXQ_E_BUSY,      /* a write while an iterator is open */
+    HXQ_E_BUSY,      /* not while something else is open or in progress (a
+                        write while an iterator is, say) */
     HXQ_E_LOCKED,    /* the file is open elsewhere (another writer, or a
                         writer while readers have it) */
     HXQ_E_SYNTAX,    /* a query that does not parse (hxq_query_parse) */
@@ -44,9 +79,8 @@ typedef enum hxq_status
                         unique index (hxq_index_create_unique) */
     HXQ_E_KEY,       /* an encrypted database's key is wrong or missing, or
                         a key was given for one that is not encrypted */
-    HXQ_E_TYPE,      /* a document's shape is not one an update can change so
+    HXQ_E_TYPE       /* a document's shape is not one an update can change so
                         (hxq_query_update, hxq_doc.h) */
-    HXQ_STATUS_COUNT_
 } hxq_status;
 
 /* Open flags. */
@@ -111,11 +145,12 @@ typedef struct hxq_crypto
     uint8_t key[32];
     int (*random)(void *ctx, void *buf, size_t n);
     void *random_ctx;
+    uint64_t reserved[4]; /* 0 (else HXQ_E_INVALID): room for later versions */
 } hxq_crypto;
 
 /* n random bytes from the operating system (/dev/urandom, or rand_s on
  * Windows): a `random` for hxq_crypto. ctx is unused. 0, or -1. */
-int hxq_random_os(void *ctx, void *buf, size_t n);
+HXQ_API int hxq_random_os(void *ctx, void *buf, size_t n);
 
 typedef struct hxq_options
 {
@@ -158,6 +193,8 @@ typedef struct hxq_options
                                      and of part of a collection; 0 (the
                                      default) = the oldest with what the
                                      other options need */
+    uint64_t reserved[8];         /* 0 (else HXQ_E_INVALID): room for later
+                                     versions */
 } hxq_options;
 
 #define HXQ_CHECKPOINT_NEVER 0xFFFFFFFFu
@@ -165,18 +202,20 @@ typedef struct hxq_options
 typedef struct hxq_db hxq_db;
 typedef struct hxq_iter hxq_iter;
 
-/* Zero every field: the defaults. */
-void hxq_options_init(hxq_options *o);
+/* Zero every field: the defaults. Always start from this (or from a struct
+ * of zeros), so that fields a later version adds are their defaults too. */
+HXQ_API void hxq_options_init(hxq_options *o);
 
 /*
  * Check options against the limits and fill in the defaults: 0 limits
- * become the defaults. HXQ_E_INVALID for a limit over its cap, or for
+ * become the defaults. HXQ_E_INVALID for a limit over its cap, a flag it
+ * does not know, a reserved field that is not 0, or for
  * HXQ_OPEN_RAM together with HXQ_OPEN_READONLY or a custom storage.
  */
-hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out);
+HXQ_API hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out);
 
 /* A short, static, English name for a status ("ok", "not found", ...). */
-const char *hxq_status_str(hxq_status s);
+HXQ_API const char *hxq_status_str(hxq_status s);
 
 /*
  * The built-in storage adapters. Each fills *out; out->close (called by
@@ -185,7 +224,7 @@ const char *hxq_status_str(hxq_status s);
  */
 
 /* A growable buffer in RAM, empty at first. Gone at close. */
-hxq_status hxq_storage_ram(const hxq_allocator *alloc, hxq_storage *out);
+HXQ_API hxq_status hxq_storage_ram(const hxq_allocator *alloc, hxq_storage *out);
 
 /*
  * Raw NOR-style flash (hxq_flash, hxq_storage.h), mounted. The flash is
@@ -203,8 +242,8 @@ hxq_status hxq_storage_ram(const hxq_allocator *alloc, hxq_storage *out);
  * a geometry under the minimums (256-byte blocks, 6 of them), HXQ_E_IO if
  * a read fails. The hxq_flash is copied: it need not outlive the call.
  */
-hxq_status hxq_storage_flash(const hxq_flash *flash, const hxq_allocator *alloc,
-                             hxq_storage *out);
+HXQ_API hxq_status hxq_storage_flash(const hxq_flash *flash, const hxq_allocator *alloc,
+                                     hxq_storage *out);
 
 /*
  * The other bank of the flash storage *cur, erased now, as an empty
@@ -224,7 +263,7 @@ hxq_status hxq_storage_flash(const hxq_flash *flash, const hxq_allocator *alloc,
  * HXQ_E_INVALID if *cur is not a flash storage; HXQ_E_IO if an erase or
  * read fails; HXQ_E_NOMEM.
  */
-hxq_status hxq_storage_flash_other(const hxq_storage *cur, hxq_storage *out);
+HXQ_API hxq_status hxq_storage_flash_other(const hxq_storage *cur, hxq_storage *out);
 
 /*
  * Which bank of the flash (0, the first half, or 1) the flash storage *st
@@ -232,8 +271,8 @@ hxq_status hxq_storage_flash_other(const hxq_storage *cur, hxq_storage *out);
  * while the database uses it, so a copy of it can be asked. HXQ_E_INVALID
  * if *st is not a flash storage.
  */
-hxq_status hxq_storage_flash_bank(const hxq_storage *st, uint32_t *bank,
-                                  uint32_t *generation);
+HXQ_API hxq_status hxq_storage_flash_bank(const hxq_storage *st, uint32_t *bank,
+                                          uint32_t *generation);
 
 /*
  * A file. flags: HXQ_OPEN_CREATE creates it if missing (otherwise a missing
@@ -246,13 +285,14 @@ hxq_status hxq_storage_flash_bank(const hxq_storage *st, uint32_t *bank,
  * one a shared lock, held until close; a conflict is HXQ_E_LOCKED. So one
  * writer, or any number of readers. (hxq_open with HXQ_OPEN_SHARED opens
  * the file with HXQ_OPEN_NOLOCK: a shared reader keeps nobody out.) A
- * process that dies lets its locks go. Linux and Windows: two opens in one process conflict too. Other POSIX
- * systems use fcntl record locks, which only keep other processes out, and
- * which a process loses when it closes any descriptor of that file: do not
- * open one database twice in one process there.
+ * process that dies lets its locks go. Linux and Windows: two opens in one
+ * process conflict too. Other POSIX systems use fcntl record locks, which
+ * only keep other processes out, and which a process loses when it closes
+ * any descriptor of that file: do not open one database twice in one
+ * process there.
  */
-hxq_status hxq_storage_file(const char *path, uint32_t flags,
-                            const hxq_allocator *alloc, hxq_storage *out);
+HXQ_API hxq_status hxq_storage_file(const char *path, uint32_t flags,
+                                    const hxq_allocator *alloc, hxq_storage *out);
 
 /* ---- the store ----------------------------------------------------------- */
 
@@ -276,13 +316,13 @@ hxq_status hxq_storage_file(const char *path, uint32_t flags,
  * or zeros, count as never synced.) A record over this handle's limits is
  * HXQ_E_TOO_LARGE; a newer format is HXQ_E_FORMAT.
  */
-hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out);
+HXQ_API hxq_status hxq_open(const char *path, const hxq_options *o, hxq_db **out);
 
 /* hxq_sync (unless read-only or failed), close the storage, free
  * everything. Returns the sync's status; the handle is gone either way.
  * NULL is HXQ_OK. While an iterator is open, or a docs handle attached, it
  * is HXQ_E_BUSY and nothing is closed: close those first. */
-hxq_status hxq_close(hxq_db *db);
+HXQ_API hxq_status hxq_close(hxq_db *db);
 
 /*
  * Writes. Keys are 1..max_key_len bytes, values 0..max_value_len (over:
@@ -309,12 +349,12 @@ hxq_status hxq_close(hxq_db *db);
  * HXQ_E_INVALID without a clock; HXQ_E_FORMAT on a database older than
  * 6.0 (a compaction with a clock converts it).
  */
-hxq_status hxq_put_expiring(hxq_db *db, const void *key, uint32_t klen, const void *val,
-                            uint32_t vlen, uint64_t expires);
+HXQ_API hxq_status hxq_put_expiring(hxq_db *db, const void *key, uint32_t klen, const void *val,
+                                    uint32_t vlen, uint64_t expires);
 
 /* The key's expiry in *at (0: none). HXQ_NOT_FOUND if it is absent or
  * has expired. */
-hxq_status hxq_expires(hxq_db *db, const void *key, uint32_t klen, uint64_t *at);
+HXQ_API hxq_status hxq_expires(hxq_db *db, const void *key, uint32_t klen, uint64_t *at);
 
 /*
  * Purge expired keys: walk the log from where the last step stopped, at
@@ -330,14 +370,14 @@ hxq_status hxq_expires(hxq_db *db, const void *key, uint32_t klen, uint64_t *at)
  * at once. Documents (keys 00 'd' ...) are left alone: with a docs
  * handle, hxq_docs_purge_step (hxq_doc.h) purges them too.
  */
-hxq_status hxq_purge_step(hxq_db *db, uint64_t budget, uint64_t *purged, int *done);
+HXQ_API hxq_status hxq_purge_step(hxq_db *db, uint64_t budget, uint64_t *purged, int *done);
 
-hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen,
-                   const void *val, uint32_t vlen);
+HXQ_API hxq_status hxq_put(hxq_db *db, const void *key, uint32_t klen, const void *val,
+                           uint32_t vlen);
 /* HXQ_NOT_FOUND if the key is absent (and nothing is written). */
-hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen);
+HXQ_API hxq_status hxq_delete(hxq_db *db, const void *key, uint32_t klen);
 /* HXQ_OK if present, HXQ_NOT_FOUND if not. */
-hxq_status hxq_exists(hxq_db *db, const void *key, uint32_t klen);
+HXQ_API hxq_status hxq_exists(hxq_db *db, const void *key, uint32_t klen);
 
 /*
  * Copy-out read into buf[0..cap). *vlen (if not NULL) is set to the value's
@@ -346,14 +386,14 @@ hxq_status hxq_exists(hxq_db *db, const void *key, uint32_t klen);
  * length. The record's CRC is checked on every read: HXQ_E_CORRUPT if it
  * fails, and buf's contents are then unspecified.
  */
-hxq_status hxq_get(hxq_db *db, const void *key, uint32_t klen, void *buf,
-                   uint32_t cap, uint32_t *vlen);
+HXQ_API hxq_status hxq_get(hxq_db *db, const void *key, uint32_t klen, void *buf, uint32_t cap,
+                           uint32_t *vlen);
 
 /* Allocating read: *val is allocated through the handle's allocator and
  * released with hxq_free(db, *val). A 0-byte value gives *val NULL. */
-hxq_status hxq_get_alloc(hxq_db *db, const void *key, uint32_t klen,
-                         void **val, uint32_t *vlen);
-void hxq_free(hxq_db *db, void *p);
+HXQ_API hxq_status hxq_get_alloc(hxq_db *db, const void *key, uint32_t klen, void **val,
+                                 uint32_t *vlen);
+HXQ_API void hxq_free(hxq_db *db, void *p);
 
 /*
  * Make every write so far durable: if anything was written since the last
@@ -366,10 +406,10 @@ void hxq_free(hxq_db *db, void *p);
  * HXQ_E_BUSY while a transaction is open: it is made durable by its
  * commit.
  */
-hxq_status hxq_sync(hxq_db *db);
+HXQ_API hxq_status hxq_sync(hxq_db *db);
 
 /* Live keys. */
-uint64_t hxq_count(const hxq_db *db);
+HXQ_API uint64_t hxq_count(const hxq_db *db);
 
 typedef struct hxq_stats
 {
@@ -377,7 +417,8 @@ typedef struct hxq_stats
     uint64_t log_bytes;       /* the log's size, header included */
     uint64_t live_bytes;      /* what the live records need, header
                                  included: about what hxq_compact leaves
-                                 (it adds a 36-byte sync marker) */
+                                 (it adds a checkpoint, and
+                                 its sync marker) */
     uint64_t recovered_bytes; /* unsynced tail dropped (or, read-only,
                                  skipped) when this handle opened */
     uint32_t format_major;    /* the file's format: 1 to 13 */
@@ -397,19 +438,21 @@ typedef struct hxq_stats
     uint32_t snapshots;       /* open snapshots ... */
     uint64_t snapshot_bytes;  /* ... and the memory their preimages take */
     uint32_t encrypted;       /* 1: the file is encrypted (11.0 to 13.0) */
+    uint64_t reserved[8];     /* 0, until a later version says more */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */
-hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
+HXQ_API hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
 
 /* ---- compaction --------------------------------------------------------------- */
 
 /*
- * Rewrite the log with only the live records (and a sync marker), and
+ * Rewrite the log with only the live records (then a checkpoint), and
  * switch to it: the log stops growing with overwrites and deletes. Nothing
  * happens unless you call it; hxq_get_stats' log_bytes against live_bytes
- * tells when it is worth it. The result is format 3.0 (an older file is
- * upgraded) and synced.
+ * tells when it is worth it. The result is synced, and of the
+ * format the options ask for, or the file's own if that is newer (an older
+ * file is upgraded: docs/FORMAT.md, "Compaction").
  *
  * File databases: the new log is written to <path>.compact, synced, and
  * renamed over <path> (POSIX: the directory is synced too), so a crash
@@ -426,7 +469,7 @@ hxq_status hxq_get_stats(const hxq_db *db, hxq_stats *out);
  * a shared reader has the file open, which keeps Windows from renaming over
  * it; HXQ_E_READONLY on a read-only handle.
  */
-hxq_status hxq_compact(hxq_db *db);
+HXQ_API hxq_status hxq_compact(hxq_db *db);
 
 /*
  * The next compaction (whole or in steps, onto the database's own storage
@@ -435,7 +478,7 @@ hxq_status hxq_compact(hxq_db *db);
  * rekeys the database, which then goes on so (and needs `to` to be opened
  * from then on). Copied now. HXQ_E_BUSY while a compaction is in progress.
  */
-hxq_status hxq_compact_crypto(hxq_db *db, const hxq_crypto *to);
+HXQ_API hxq_status hxq_compact_crypto(hxq_db *db, const hxq_crypto *to);
 
 /*
  * The same, into `dst`, an empty storage of yours (HXQ_E_INVALID if it is
@@ -444,7 +487,7 @@ hxq_status hxq_compact_crypto(hxq_db *db, const hxq_crypto *to);
  * to empty (if its truncate works). For custom storages: say, the other
  * bank of a two-bank flash.
  */
-hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
+HXQ_API hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
 
 /*
  * Incremental compaction: the same compaction, in steps of bounded work,
@@ -476,10 +519,10 @@ hxq_status hxq_compact_to(hxq_db *db, const hxq_storage *dst);
  * the caller's again); hxq_close does too. A crash before the switch
  * leaves the old database, as with hxq_compact.
  */
-hxq_status hxq_compact_begin(hxq_db *db);
-hxq_status hxq_compact_begin_to(hxq_db *db, const hxq_storage *dst);
-hxq_status hxq_compact_step(hxq_db *db, uint64_t budget, int *done);
-hxq_status hxq_compact_abort(hxq_db *db);
+HXQ_API hxq_status hxq_compact_begin(hxq_db *db);
+HXQ_API hxq_status hxq_compact_begin_to(hxq_db *db, const hxq_storage *dst);
+HXQ_API hxq_status hxq_compact_step(hxq_db *db, uint64_t budget, int *done);
+HXQ_API hxq_status hxq_compact_abort(hxq_db *db);
 
 /*
  * Automatic steps (hxq_options.compact_step_bytes): while a compaction is
@@ -531,9 +574,9 @@ hxq_status hxq_compact_abort(hxq_db *db);
  * iterator is open. Both are HXQ_E_INVALID with no transaction open.
  * Memory: 24 bytes for each write in the transaction, until it ends.
  */
-hxq_status hxq_begin(hxq_db *db);
-hxq_status hxq_commit(hxq_db *db);
-hxq_status hxq_rollback(hxq_db *db);
+HXQ_API hxq_status hxq_begin(hxq_db *db);
+HXQ_API hxq_status hxq_commit(hxq_db *db);
+HXQ_API hxq_status hxq_rollback(hxq_db *db);
 
 /* ---- checkpoints ----------------------------------------------------------------- */
 
@@ -553,7 +596,7 @@ hxq_status hxq_rollback(hxq_db *db);
  * with an iterator open; HXQ_E_READONLY; HXQ_E_NOMEM, HXQ_E_IO from the
  * storage (nothing is left of it; a failed sync fails the handle).
  */
-hxq_status hxq_checkpoint(hxq_db *db);
+HXQ_API hxq_status hxq_checkpoint(hxq_db *db);
 
 /* ---- shared readers ----------------------------------------------------------- */
 
@@ -584,7 +627,7 @@ hxq_status hxq_checkpoint(hxq_db *db);
  * process may each be used from their own thread (one thread at a time
  * per handle).
  */
-hxq_status hxq_refresh(hxq_db *db);
+HXQ_API hxq_status hxq_refresh(hxq_db *db);
 
 /* ---- iteration ---------------------------------------------------------------- */
 
@@ -602,7 +645,7 @@ hxq_status hxq_refresh(hxq_db *db);
  *         hxq_iter_close(it);
  *     }
  */
-hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out);
+HXQ_API hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out);
 
 /*
  * Step to the next entry: *key points at its klen bytes, valid until the
@@ -611,16 +654,16 @@ hxq_status hxq_iter_open(hxq_db *db, hxq_iter **out);
  * HXQ_NOT_FOUND at the end; after the end or an error, every later call
  * returns the same status.
  */
-hxq_status hxq_iter_next(hxq_iter *it, const void **key, uint32_t *klen,
-                         uint32_t *vlen);
+HXQ_API hxq_status hxq_iter_next(hxq_iter *it, const void **key, uint32_t *klen,
+                                 uint32_t *vlen);
 
 /* The current entry's value, as hxq_get copies it out (TOO_LARGE with *vlen
  * set if cap is too small; the CRC is checked again). HXQ_E_INVALID if there
  * is no current entry: before the first next, or after the end or an error. */
-hxq_status hxq_iter_value(hxq_iter *it, void *buf, uint32_t cap, uint32_t *vlen);
+HXQ_API hxq_status hxq_iter_value(hxq_iter *it, void *buf, uint32_t cap, uint32_t *vlen);
 
 /* Free the iterator. NULL is fine. */
-void hxq_iter_close(hxq_iter *it);
+HXQ_API void hxq_iter_close(hxq_iter *it);
 
 /*
  * Ordered iteration. Keys order bytewise: memcmp over the shorter length,
@@ -645,13 +688,13 @@ void hxq_iter_close(hxq_iter *it);
  * HXQ_E_NOMEM if the ordered index does not fit; HXQ_E_IO, HXQ_E_CORRUPT
  * if a key cannot be read while building it. HXQ_E_INVALID for unknown
  * flags, or a length without its key. */
-hxq_status hxq_iter_open_range(hxq_db *db, const void *lo, uint32_t lolen,
-                               const void *hi, uint32_t hilen, uint32_t flags,
-                               hxq_iter **out);
+HXQ_API hxq_status hxq_iter_open_range(hxq_db *db, const void *lo, uint32_t lolen,
+                                       const void *hi, uint32_t hilen, uint32_t flags,
+                                       hxq_iter **out);
 
 /* The keys that start with prefix[0..plen), in order (plen 0: every key). */
-hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
-                                uint32_t flags, hxq_iter **out);
+HXQ_API hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
+                                        uint32_t flags, hxq_iter **out);
 
 /*
  * Go to key: the next hxq_iter_next gives the first key >= key in the
@@ -659,7 +702,7 @@ hxq_status hxq_iter_open_prefix(hxq_db *db, const void *prefix, uint32_t plen,
  * as forward, and after the end. HXQ_E_INVALID on an iterator from
  * hxq_iter_open; an error the iterator met before stays.
  */
-hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
+HXQ_API hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
 
 /* ---- namespaces ---------------------------------------------------------------- */
 
@@ -679,39 +722,40 @@ hxq_status hxq_iter_seek(hxq_iter *it, const void *key, uint32_t klen);
  * hxq_... namesake (status codes, busy rules, expiry).
  */
 typedef struct hxq_ns hxq_ns;
-hxq_status hxq_ns_open(hxq_db *db, const char *name, hxq_ns **out);
-void hxq_ns_close(hxq_ns *ns);
-hxq_status hxq_ns_put(hxq_ns *ns, const void *key, uint32_t klen, const void *val,
-                      uint32_t vlen);
-hxq_status hxq_ns_put_expiring(hxq_ns *ns, const void *key, uint32_t klen, const void *val,
-                               uint32_t vlen, uint64_t expires);
-hxq_status hxq_ns_get(hxq_ns *ns, const void *key, uint32_t klen, void *buf, uint32_t cap,
-                      uint32_t *vlen);
-hxq_status hxq_ns_get_alloc(hxq_ns *ns, const void *key, uint32_t klen, void **val,
-                            uint32_t *vlen);
-hxq_status hxq_ns_exists(hxq_ns *ns, const void *key, uint32_t klen);
-hxq_status hxq_ns_expires(hxq_ns *ns, const void *key, uint32_t klen, uint64_t *at);
-hxq_status hxq_ns_delete(hxq_ns *ns, const void *key, uint32_t klen);
+HXQ_API hxq_status hxq_ns_open(hxq_db *db, const char *name, hxq_ns **out);
+HXQ_API void hxq_ns_close(hxq_ns *ns);
+HXQ_API hxq_status hxq_ns_put(hxq_ns *ns, const void *key, uint32_t klen, const void *val,
+                              uint32_t vlen);
+HXQ_API hxq_status hxq_ns_put_expiring(hxq_ns *ns, const void *key, uint32_t klen,
+                                       const void *val, uint32_t vlen, uint64_t expires);
+HXQ_API hxq_status hxq_ns_get(hxq_ns *ns, const void *key, uint32_t klen, void *buf,
+                              uint32_t cap, uint32_t *vlen);
+HXQ_API hxq_status hxq_ns_get_alloc(hxq_ns *ns, const void *key, uint32_t klen, void **val,
+                                    uint32_t *vlen);
+HXQ_API hxq_status hxq_ns_exists(hxq_ns *ns, const void *key, uint32_t klen);
+HXQ_API hxq_status hxq_ns_expires(hxq_ns *ns, const void *key, uint32_t klen, uint64_t *at);
+HXQ_API hxq_status hxq_ns_delete(hxq_ns *ns, const void *key, uint32_t klen);
 
 /* Its keys (expired ones still there too, as hxq_count), counted in the
  * ordered index (built if it is not); kept until the next write. */
-hxq_status hxq_ns_count(hxq_ns *ns, uint64_t *count);
+HXQ_API hxq_status hxq_ns_count(hxq_ns *ns, uint64_t *count);
 
 /* Its keys in key order, as hxq_iter_open_range and _prefix within it:
  * keys are given (and hxq_iter_seek takes them) without the prefix. */
-hxq_status hxq_ns_iter_open_range(hxq_ns *ns, const void *lo, uint32_t lolen, const void *hi,
-                                  uint32_t hilen, uint32_t flags, hxq_iter **out);
-hxq_status hxq_ns_iter_open_prefix(hxq_ns *ns, const void *prefix, uint32_t plen,
-                                   uint32_t flags, hxq_iter **out);
+HXQ_API hxq_status hxq_ns_iter_open_range(hxq_ns *ns, const void *lo, uint32_t lolen,
+                                          const void *hi, uint32_t hilen, uint32_t flags,
+                                          hxq_iter **out);
+HXQ_API hxq_status hxq_ns_iter_open_prefix(hxq_ns *ns, const void *prefix, uint32_t plen,
+                                           uint32_t flags, hxq_iter **out);
 
 /* Delete every key of the namespace: in one transaction of its own, or as
  * part of the one open. */
-hxq_status hxq_ns_drop(hxq_ns *ns);
+HXQ_API hxq_status hxq_ns_drop(hxq_ns *ns);
 
 /* The i-th namespace in name order (bytewise): its name into name[0..cap)
  * (NUL-terminated; HXQ_E_TOO_LARGE if it does not fit) and its count.
  * HXQ_NOT_FOUND past the last. */
-hxq_status hxq_ns_at(hxq_db *db, uint32_t i, char *name, uint32_t cap, uint64_t *count);
+HXQ_API hxq_status hxq_ns_at(hxq_db *db, uint32_t i, char *name, uint32_t cap, uint64_t *count);
 
 /* ---- snapshots ----------------------------------------------------------------- */
 
@@ -742,16 +786,16 @@ typedef struct hxq_pos
  */
 typedef struct hxq_snap hxq_snap;
 
-hxq_status hxq_snapshot(hxq_db *db, hxq_snap **out);
-hxq_status hxq_snap_get(hxq_snap *s, const void *key, uint32_t klen, void *buf, uint32_t cap,
-                        uint32_t *vlen);
-hxq_status hxq_snap_get_alloc(hxq_snap *s, const void *key, uint32_t klen, void **val,
-                              uint32_t *vlen);
-hxq_status hxq_snap_exists(hxq_snap *s, const void *key, uint32_t klen);
-uint64_t hxq_snap_count(const hxq_snap *s);
+HXQ_API hxq_status hxq_snapshot(hxq_db *db, hxq_snap **out);
+HXQ_API hxq_status hxq_snap_get(hxq_snap *s, const void *key, uint32_t klen, void *buf,
+                                uint32_t cap, uint32_t *vlen);
+HXQ_API hxq_status hxq_snap_get_alloc(hxq_snap *s, const void *key, uint32_t klen, void **val,
+                                      uint32_t *vlen);
+HXQ_API hxq_status hxq_snap_exists(hxq_snap *s, const void *key, uint32_t klen);
+HXQ_API uint64_t hxq_snap_count(const hxq_snap *s);
 /* An iterator over the snapshot's keys, as hxq_iter_open's (then
  * hxq_iter_next, hxq_iter_value, hxq_iter_close). */
-hxq_status hxq_snap_iter_open(hxq_snap *s, hxq_iter **out);
+HXQ_API hxq_status hxq_snap_iter_open(hxq_snap *s, hxq_iter **out);
 /*
  * The snapshot's keys in key order, as hxq_iter_open_range and
  * hxq_iter_open_prefix give the database's (HXQ_ITER_REVERSE too; no
@@ -761,21 +805,22 @@ hxq_status hxq_snap_iter_open(hxq_snap *s, hxq_iter **out);
  * key). Each step seeks both again from the last key given, so writes
  * between steps are fine.
  */
-hxq_status hxq_snap_iter_open_range(hxq_snap *s, const void *lo, uint32_t lolen, const void *hi,
-                                    uint32_t hilen, uint32_t flags, hxq_iter **out);
-hxq_status hxq_snap_iter_open_prefix(hxq_snap *s, const void *prefix, uint32_t plen,
-                                     uint32_t flags, hxq_iter **out);
+HXQ_API hxq_status hxq_snap_iter_open_range(hxq_snap *s, const void *lo, uint32_t lolen,
+                                            const void *hi, uint32_t hilen, uint32_t flags,
+                                            hxq_iter **out);
+HXQ_API hxq_status hxq_snap_iter_open_prefix(hxq_snap *s, const void *prefix, uint32_t plen,
+                                             uint32_t flags, hxq_iter **out);
 
 /* HXQ_E_BUSY (nothing done) while one of its iterators is open; a copy of
  * it in progress is dropped. NULL is HXQ_OK. */
-hxq_status hxq_snap_close(hxq_snap *s);
+HXQ_API hxq_status hxq_snap_close(hxq_snap *s);
 
 /*
  * The position in the change feed (hxql.h, below) that the snapshot is the
  * database at: its end, if the log was synced to there when it was taken
  * (hxq_sync, then hxq_snapshot). HXQ_NOT_FOUND if it was not.
  */
-hxq_status hxq_snap_pos(const hxq_snap *s, hxq_pos *pos);
+HXQ_API hxq_status hxq_snap_pos(const hxq_snap *s, hxq_pos *pos);
 
 /*
  * A copy of the snapshot: a compacted database of its keys into dst (an
@@ -793,26 +838,26 @@ hxq_status hxq_snap_pos(const hxq_snap *s, hxq_pos *pos);
  * is begin and one step to the end. HXQ_E_BUSY for a second copy of the
  * same snapshot at once; HXQ_E_INVALID for a dst that is not empty.
  */
-hxq_status hxq_snap_copy_to(hxq_snap *s, const hxq_storage *dst);
-hxq_status hxq_snap_copy_begin(hxq_snap *s, const hxq_storage *dst);
-hxq_status hxq_snap_copy_step(hxq_snap *s, uint64_t budget, int *done);
-hxq_status hxq_snap_copy_abort(hxq_snap *s);
+HXQ_API hxq_status hxq_snap_copy_to(hxq_snap *s, const hxq_storage *dst);
+HXQ_API hxq_status hxq_snap_copy_begin(hxq_snap *s, const hxq_storage *dst);
+HXQ_API hxq_status hxq_snap_copy_step(hxq_snap *s, uint64_t budget, int *done);
+HXQ_API hxq_status hxq_snap_copy_abort(hxq_snap *s);
 
 /*
  * A namespace in a snapshot: as hxq_snap_get, _get_alloc, _exists and
  * _iter_open_range / _prefix, for the namespace of ns (a handle on the
  * snapshot's database), keys without its prefix.
  */
-hxq_status hxq_snap_ns_get(hxq_snap *s, hxq_ns *ns, const void *key, uint32_t klen, void *buf,
-                           uint32_t cap, uint32_t *vlen);
-hxq_status hxq_snap_ns_get_alloc(hxq_snap *s, hxq_ns *ns, const void *key, uint32_t klen,
-                                 void **val, uint32_t *vlen);
-hxq_status hxq_snap_ns_exists(hxq_snap *s, hxq_ns *ns, const void *key, uint32_t klen);
-hxq_status hxq_snap_ns_iter_open_range(hxq_snap *s, hxq_ns *ns, const void *lo, uint32_t lolen,
-                                       const void *hi, uint32_t hilen, uint32_t flags,
-                                       hxq_iter **out);
-hxq_status hxq_snap_ns_iter_open_prefix(hxq_snap *s, hxq_ns *ns, const void *prefix,
-                                        uint32_t plen, uint32_t flags, hxq_iter **out);
+HXQ_API hxq_status hxq_snap_ns_get(hxq_snap *s, hxq_ns *ns, const void *key, uint32_t klen,
+                                   void *buf, uint32_t cap, uint32_t *vlen);
+HXQ_API hxq_status hxq_snap_ns_get_alloc(hxq_snap *s, hxq_ns *ns, const void *key,
+                                         uint32_t klen, void **val, uint32_t *vlen);
+HXQ_API hxq_status hxq_snap_ns_exists(hxq_snap *s, hxq_ns *ns, const void *key, uint32_t klen);
+HXQ_API hxq_status hxq_snap_ns_iter_open_range(hxq_snap *s, hxq_ns *ns, const void *lo,
+                                               uint32_t lolen, const void *hi, uint32_t hilen,
+                                               uint32_t flags, hxq_iter **out);
+HXQ_API hxq_status hxq_snap_ns_iter_open_prefix(hxq_snap *s, hxq_ns *ns, const void *prefix,
+                                                uint32_t plen, uint32_t flags, hxq_iter **out);
 
 /* ---- the change feed ------------------------------------------------------------ */
 
@@ -850,6 +895,8 @@ typedef struct hxq_change
     int last;        /* the last change of its unit */
     uint64_t expires; /* a put's expiry (hxq_put_expiring), 0: none; a
                          replica keeps it (it must have a clock) */
+    uint64_t reserved[4]; /* 0 (else hxq_apply is HXQ_E_INVALID): start one of
+                             your own from zeros */
 } hxq_change;
 
 /*
@@ -858,23 +905,23 @@ typedef struct hxq_change
  * offset that is not a unit's end (the record there must be whole, with a
  * good CRC, and not a COMMIT; or it is the end of what is synced).
  */
-hxq_status hxq_feed_open(hxq_db *db, const hxq_pos *from, hxq_feed **out);
+HXQ_API hxq_status hxq_feed_open(hxq_db *db, const hxq_pos *from, hxq_feed **out);
 
 /*
  * The next change, in log order. HXQ_NOT_FOUND when nothing more is
  * synced: call again after a sync or refresh, and it goes on from there.
  * Each record's CRC is checked; an error stays.
  */
-hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch);
+HXQ_API hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch);
 
 /* The current change's value, as hxq_get copies it out (the CRC checked
  * again). HXQ_E_INVALID with no current change. */
-hxq_status hxq_feed_value(hxq_feed *f, void *buf, uint32_t cap, uint32_t *vlen);
+HXQ_API hxq_status hxq_feed_value(hxq_feed *f, void *buf, uint32_t cap, uint32_t *vlen);
 
 /* The position after the last whole unit given: resume from it. */
-hxq_status hxq_feed_pos(const hxq_feed *f, hxq_pos *pos);
+HXQ_API hxq_status hxq_feed_pos(const hxq_feed *f, hxq_pos *pos);
 
-void hxq_feed_close(hxq_feed *f); /* NULL is fine */
+HXQ_API void hxq_feed_close(hxq_feed *f); /* NULL is fine */
 
 /* ---- replicas ------------------------------------------------------------------- */
 
@@ -898,14 +945,14 @@ void hxq_feed_close(hxq_feed *f); /* NULL is fine */
  * after applying); HXQ_E_FORMAT before format 3; HXQ_E_INVALID for a bad
  * change or flag. Anything that fails leaves the replica as it was.
  */
-hxq_status hxq_apply(hxq_db *replica, const hxq_change *ch, size_t n, const hxq_pos *end,
-                     uint32_t flags);
+HXQ_API hxq_status hxq_apply(hxq_db *replica, const hxq_change *ch, size_t n,
+                             const hxq_pos *end, uint32_t flags);
 
 /* The position the replica has applied up to; HXQ_NOT_FOUND if none. */
-hxq_status hxq_replica_pos(hxq_db *replica, hxq_pos *pos);
+HXQ_API hxq_status hxq_replica_pos(hxq_db *replica, hxq_pos *pos);
 
 /* Empty the replica, its position too, in one transaction. */
-hxq_status hxq_replica_reset(hxq_db *replica);
+HXQ_API hxq_status hxq_replica_reset(hxq_db *replica);
 
 /*
  * Catch the replica up with the primary: a feed from the replica's
@@ -915,7 +962,11 @@ hxq_status hxq_replica_reset(hxq_db *replica);
  * gets how many. A failure stops it there: the units before it stay
  * applied, and the replica is the primary as of the last one.
  */
-hxq_status hxq_replicate(hxq_db *primary, hxq_db *replica, uint64_t max_units,
-                         uint64_t *applied);
+HXQ_API hxq_status hxq_replicate(hxq_db *primary, hxq_db *replica, uint64_t max_units,
+                                 uint64_t *applied);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* HXQL_H */

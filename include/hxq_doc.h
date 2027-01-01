@@ -32,6 +32,10 @@
 
 #ifdef HXQ_ENABLE_DOCS
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 typedef struct hxq_docs hxq_docs;
 typedef struct hxq_cursor hxq_cursor;
 
@@ -47,11 +51,11 @@ typedef struct hxq_cursor hxq_cursor;
  * database are HXQ_E_BUSY (use hxq_docs_compact, and close the docs handle
  * first). Plain key-value use of other keys goes on as before.
  */
-hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out);
+HXQ_API hxq_status hxq_docs_open(hxq_db *db, hxq_docs **out);
 
 /* Detach and free. HXQ_E_BUSY (nothing done) while a cursor or a query
  * is open. NULL is HXQ_OK. */
-hxq_status hxq_docs_close(hxq_docs *docs);
+HXQ_API hxq_status hxq_docs_close(hxq_docs *docs);
 
 /*
  * hxq_compact for a database with a docs handle attached. Records move,
@@ -62,23 +66,23 @@ hxq_status hxq_docs_close(hxq_docs *docs);
  * mapped (memory) is built again when next wanted, as every index is on
  * an older database. A compaction never fails for an index.
  */
-hxq_status hxq_docs_compact(hxq_docs *docs);
+HXQ_API hxq_status hxq_docs_compact(hxq_docs *docs);
 /* hxq_compact_to for a database with a docs handle attached (its storage
  * a custom one: flash, say). */
-hxq_status hxq_docs_compact_to(hxq_docs *docs, const hxq_storage *dst);
+HXQ_API hxq_status hxq_docs_compact_to(hxq_docs *docs, const hxq_storage *dst);
 
 /*
  * hxq_compact_begin, _begin_to, _step and _abort (hxql.h) for a database
  * with a docs handle attached: document writes go on between steps, and
  * the step that switches to the copy keeps or drops the built indexes as
- * hxq_docs_compact does. A step is HXQ_E_BUSY while a cursor or a documents transaction is
- * open. hxql.h's automatic steps do not run while a docs handle is
- * attached: call hxq_docs_compact_step after writes instead.
+ * hxq_docs_compact does. A step is HXQ_E_BUSY while a cursor or a documents
+ * transaction is open. hxql.h's automatic steps do not run while a docs
+ * handle is attached: call hxq_docs_compact_step after writes instead.
  */
-hxq_status hxq_docs_compact_begin(hxq_docs *docs);
-hxq_status hxq_docs_compact_begin_to(hxq_docs *docs, const hxq_storage *dst);
-hxq_status hxq_docs_compact_step(hxq_docs *docs, uint64_t budget, int *done);
-hxq_status hxq_docs_compact_abort(hxq_docs *docs);
+HXQ_API hxq_status hxq_docs_compact_begin(hxq_docs *docs);
+HXQ_API hxq_status hxq_docs_compact_begin_to(hxq_docs *docs, const hxq_storage *dst);
+HXQ_API hxq_status hxq_docs_compact_step(hxq_docs *docs, uint64_t budget, int *done);
+HXQ_API hxq_status hxq_docs_compact_abort(hxq_docs *docs);
 
 /*
  * Transactions: everything written through the docs handle between
@@ -103,9 +107,9 @@ hxq_status hxq_docs_compact_abort(hxq_docs *docs);
  * hxq_docs_close rolls an open one back. hxq_docs_compact is HXQ_E_BUSY
  * inside one.
  */
-hxq_status hxq_docs_begin(hxq_docs *docs);
-hxq_status hxq_docs_commit(hxq_docs *docs);
-hxq_status hxq_docs_rollback(hxq_docs *docs);
+HXQ_API hxq_status hxq_docs_begin(hxq_docs *docs);
+HXQ_API hxq_status hxq_docs_commit(hxq_docs *docs);
+HXQ_API hxq_status hxq_docs_rollback(hxq_docs *docs);
 
 /*
  * On a shared reader (HXQ_OPEN_SHARED, hxql.h), a docs handle is
@@ -116,10 +120,10 @@ hxq_status hxq_docs_rollback(hxq_docs *docs);
  * proportional to what was written. If the writer compacted, they are
  * learned as at an open: from the new file's checkpoint and what follows
  * it, with the indexes it saved (7.0: the ones the writer's compaction
- * kept, or a later checkpoint's), the rest built again when next wanted. If that cannot be done (memory), the collections are learned
- * again from the whole store. Use it,
- * not hxq_refresh, while a docs handle is attached (hxq_refresh is
- * HXQ_E_BUSY then).
+ * kept, or a later checkpoint's), the rest built again when next wanted. If
+ * that cannot be done (memory), the collections are learned again from the
+ * whole store. Use it, not hxq_refresh, while a docs handle is attached
+ * (hxq_refresh is HXQ_E_BUSY then).
  *
  * If the store moved on but learning the collections ran out of memory
  * (HXQ_E_NOMEM), the docs handle tries again at the start of every later
@@ -128,29 +132,28 @@ hxq_status hxq_docs_rollback(hxq_docs *docs);
  * open, or while another docs handle is attached to the database (it
  * would be left behind); HXQ_E_INVALID on a database that is not shared.
  */
-hxq_status hxq_docs_refresh(hxq_docs *docs);
+HXQ_API hxq_status hxq_docs_refresh(hxq_docs *docs);
 
 /* Free what hxq_doc_get / hxq_doc_get_json returned. NULL is fine. */
-void hxq_doc_free(hxq_docs *docs, void *p);
+HXQ_API void hxq_doc_free(hxq_docs *docs, void *p);
 
 /* ---- collections ----------------------------------------------------------------- */
 
 /* Make an empty collection (it stays when its last document goes). Already
  * there: HXQ_OK. HXQ_E_INVALID for a bad name. */
-hxq_status hxq_coll_create(hxq_docs *docs, const char *name);
+HXQ_API hxq_status hxq_coll_create(hxq_docs *docs, const char *name);
 
 /* Delete every document of the collection, and the collection.
  * HXQ_NOT_FOUND if there is none. Not atomic (see above). */
-hxq_status hxq_coll_drop(hxq_docs *docs, const char *name);
+HXQ_API hxq_status hxq_coll_drop(hxq_docs *docs, const char *name);
 
 /* How many documents; HXQ_NOT_FOUND if there is no such collection. */
-hxq_status hxq_coll_info(hxq_docs *docs, const char *name, uint64_t *count);
+HXQ_API hxq_status hxq_coll_info(hxq_docs *docs, const char *name, uint64_t *count);
 
 /* The i-th collection in name order (bytewise): its name (valid until the
- * next write, rollback or refresh through this handle) and document count. HXQ_NOT_FOUND past
- * the last. */
-hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
-                       uint64_t *count);
+ * next write, rollback or refresh through this handle) and document count.
+ * HXQ_NOT_FOUND past the last. */
+HXQ_API hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name, uint64_t *count);
 
 /* ---- secondary indexes ----------------------------------------------------------- */
 
@@ -183,7 +186,7 @@ hxq_status hxq_coll_at(hxq_docs *docs, uint32_t i, const char **name,
  * filter below 12.0. The collection is made
  * if it does not exist.
  */
-hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths);
+HXQ_API hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths);
 
 /*
  * The same, a unique index (format 9.0; never multikey: HXQ_E_INVALID for
@@ -202,17 +205,17 @@ hxq_status hxq_index_create(hxq_docs *docs, const char *coll, const char *paths)
  * that first). Not checked: hxq_apply (a replica copies its primary) and
  * the store's own writes of document keys.
  */
-hxq_status hxq_index_create_unique(hxq_docs *docs, const char *coll, const char *paths);
+HXQ_API hxq_status hxq_index_create_unique(hxq_docs *docs, const char *coll, const char *paths);
 
 /* Forget the index on paths (the same paths, however written: "a,b" for
  * "a, b"; and the same filter); HXQ_NOT_FOUND if there is none. */
-hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *paths);
+HXQ_API hxq_status hxq_index_drop(hxq_docs *docs, const char *coll, const char *paths);
 
 /* The i-th index of a collection, as its paths were written (one path as
  * declared, several joined by ", ", then " where " and its filter; valid
  * until the next write through this handle). HXQ_NOT_FOUND past the last. */
-hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
-                        const char **path);
+HXQ_API hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
+                                const char **path);
 
 /* hxq_index_state's flags. */
 #define HXQ_INDEX_BUILT 1u  /* built: in memory, kept up to date by writes */
@@ -223,19 +226,20 @@ hxq_status hxq_index_at(hxq_docs *docs, const char *coll, uint32_t i,
 
 /* The i-th index of a collection: *flags (0: not built now, not unique) and, built,
  * its *entries (one per document, of those its filter selects if it has
- * one; a multikey index's, one per distinct value of each). Either may be NULL. HXQ_NOT_FOUND past the last. */
-hxq_status hxq_index_state(hxq_docs *docs, const char *coll, uint32_t i, uint32_t *flags,
-                           uint64_t *entries);
+ * one; a multikey index's, one per distinct value of each). Either may be
+ * NULL. HXQ_NOT_FOUND past the last. */
+HXQ_API hxq_status hxq_index_state(hxq_docs *docs, const char *coll, uint32_t i,
+                                   uint32_t *flags, uint64_t *entries);
 
 /* Build a collection's declared indexes that are not built now, from its
  * documents, as a query does when it first wants one: before a checkpoint
  * that should save them, say. HXQ_NOT_FOUND: no such collection. */
-hxq_status hxq_index_build(hxq_docs *docs, const char *coll);
+HXQ_API hxq_status hxq_index_build(hxq_docs *docs, const char *coll);
 
 /* Check the i-th index of a collection, if it is built, against one built
  * now from the collection's documents (which reads every one of them):
  * HXQ_E_CORRUPT if an entry differs. Not built: HXQ_OK, nothing read. */
-hxq_status hxq_index_check(hxq_docs *docs, const char *coll, uint32_t i);
+HXQ_API hxq_status hxq_index_check(hxq_docs *docs, const char *coll, uint32_t i);
 
 /* ---- documents ------------------------------------------------------------------- */
 
@@ -247,23 +251,22 @@ hxq_status hxq_index_check(hxq_docs *docs, const char *coll, uint32_t i);
  * fit the database's max_key_len; the canonical document its max_value_len
  * (HXQ_E_TOO_LARGE). idlen 0 is HXQ_E_INVALID.
  */
-hxq_status hxq_doc_put(hxq_docs *docs, const char *coll, const void *id,
-                       uint32_t idlen, const void *doc, size_t len);
+HXQ_API hxq_status hxq_doc_put(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
+                               const void *doc, size_t len);
 
 /* The same from JSON text (an object). *err_at (if not NULL) gets the
  * offset of a syntax error. */
-hxq_status hxq_doc_put_json(hxq_docs *docs, const char *coll, const void *id,
-                            uint32_t idlen, const char *json, size_t len,
-                            size_t *err_at);
+HXQ_API hxq_status hxq_doc_put_json(hxq_docs *docs, const char *coll, const void *id,
+                                    uint32_t idlen, const char *json, size_t len,
+                                    size_t *err_at);
 
 /* Store doc under the next number id (one past the largest 8-byte id in
  * the collection, starting at 1; and, since the last checkpoint, never
  * one it has had before): *id (if not NULL) gets it. */
-hxq_status hxq_doc_insert(hxq_docs *docs, const char *coll, const void *doc,
-                          size_t len, uint64_t *id);
-hxq_status hxq_doc_insert_json(hxq_docs *docs, const char *coll,
-                               const char *json, size_t len, uint64_t *id,
-                               size_t *err_at);
+HXQ_API hxq_status hxq_doc_insert(hxq_docs *docs, const char *coll, const void *doc, size_t len,
+                                  uint64_t *id);
+HXQ_API hxq_status hxq_doc_insert_json(hxq_docs *docs, const char *coll, const char *json,
+                                       size_t len, uint64_t *id, size_t *err_at);
 
 /*
  * Expiring documents (format 8.0; the database needs a clock,
@@ -277,21 +280,22 @@ hxq_status hxq_doc_insert_json(hxq_docs *docs, const char *coll,
  * a delete deletes it (HXQ_OK). No clock: HXQ_E_INVALID; a database before
  * 8.0: HXQ_E_FORMAT (until a compaction with a clock converts it).
  */
-hxq_status hxq_doc_put_expiring(hxq_docs *docs, const char *coll, const void *id,
-                                uint32_t idlen, const void *doc, size_t len, uint64_t expires);
-hxq_status hxq_doc_put_json_expiring(hxq_docs *docs, const char *coll, const void *id,
-                                     uint32_t idlen, const char *json, size_t len,
-                                     uint64_t expires, size_t *err_at);
-hxq_status hxq_doc_insert_expiring(hxq_docs *docs, const char *coll, const void *doc,
-                                   size_t len, uint64_t expires, uint64_t *id);
-hxq_status hxq_doc_insert_json_expiring(hxq_docs *docs, const char *coll, const char *json,
-                                        size_t len, uint64_t expires, uint64_t *id,
-                                        size_t *err_at);
+HXQ_API hxq_status hxq_doc_put_expiring(hxq_docs *docs, const char *coll, const void *id,
+                                        uint32_t idlen, const void *doc, size_t len,
+                                        uint64_t expires);
+HXQ_API hxq_status hxq_doc_put_json_expiring(hxq_docs *docs, const char *coll, const void *id,
+                                             uint32_t idlen, const char *json, size_t len,
+                                             uint64_t expires, size_t *err_at);
+HXQ_API hxq_status hxq_doc_insert_expiring(hxq_docs *docs, const char *coll, const void *doc,
+                                           size_t len, uint64_t expires, uint64_t *id);
+HXQ_API hxq_status hxq_doc_insert_json_expiring(hxq_docs *docs, const char *coll,
+                                                const char *json, size_t len, uint64_t expires,
+                                                uint64_t *id, size_t *err_at);
 
 /* When the document expires: *at, 0 if never. HXQ_NOT_FOUND if it is
  * absent or has expired. */
-hxq_status hxq_doc_expires(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
-                           uint64_t *at);
+HXQ_API hxq_status hxq_doc_expires(hxq_docs *docs, const char *coll, const void *id,
+                                   uint32_t idlen, uint64_t *at);
 
 /*
  * Purge expired documents and keys: hxq_purge_step (hxql.h) for a
@@ -310,31 +314,33 @@ hxq_status hxq_doc_expires(hxq_docs *docs, const char *coll, const void *id, uin
  * open, in a transaction, or with another docs handle attached;
  * otherwise as hxq_purge_step.
  */
-hxq_status hxq_docs_purge_step(hxq_docs *docs, uint64_t budget, uint64_t *purged, int *done);
+HXQ_API hxq_status hxq_docs_purge_step(hxq_docs *docs, uint64_t budget, uint64_t *purged,
+                                       int *done);
 
 /* The id hxq_doc_insert used for n: 8 bytes, big-endian. */
-void hxq_doc_id(uint64_t n, uint8_t out[8]);
+HXQ_API void hxq_doc_id(uint64_t n, uint8_t out[8]);
 
 /* The document (canonical CBOR) in a block for hxq_doc_free. */
-hxq_status hxq_doc_get(hxq_docs *docs, const char *coll, const void *id,
-                       uint32_t idlen, void **doc, size_t *len);
+HXQ_API hxq_status hxq_doc_get(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
+                               void **doc, size_t *len);
 
 /* The document as compact JSON, NUL-terminated (*len without the NUL), in
  * a block for hxq_doc_free. Byte strings come out as base64url text, NaN
  * and infinities as null. */
-hxq_status hxq_doc_get_json(hxq_docs *docs, const char *coll, const void *id,
-                            uint32_t idlen, char **json, size_t *len);
+HXQ_API hxq_status hxq_doc_get_json(hxq_docs *docs, const char *coll, const void *id,
+                                    uint32_t idlen, char **json, size_t *len);
 
 /* A document in CBOR (as a cursor gives it, or an aggregate query's row)
  * as JSON, as hxq_doc_get_json writes it, NUL-terminated, in a block for
  * hxq_doc_free; *len (if not NULL) its length. HXQ_E_INVALID if doc is
  * not a document (one CBOR map of the subset). */
-hxq_status hxq_doc_json(hxq_docs *docs, const void *doc, size_t n, char **json, size_t *len);
+HXQ_API hxq_status hxq_doc_json(hxq_docs *docs, const void *doc, size_t n, char **json,
+                                size_t *len);
 
 /* HXQ_NOT_FOUND if absent. A collection made only by its documents goes
  * with its last one. */
-hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
-                          uint32_t idlen);
+HXQ_API hxq_status hxq_doc_delete(hxq_docs *docs, const char *coll, const void *id,
+                                  uint32_t idlen);
 
 /* ---- queries ----------------------------------------------------------------------- */
 
@@ -404,22 +410,22 @@ typedef struct hxq_value
     } v;
 } hxq_value;
 
-hxq_value hxq_v_null(void);
-hxq_value hxq_v_bool(int b);
-hxq_value hxq_v_int(int64_t i);
-hxq_value hxq_v_uint(uint64_t u);
-hxq_value hxq_v_float(double f);
-hxq_value hxq_v_text(const char *s);                /* NUL-terminated UTF-8 */
-hxq_value hxq_v_textn(const char *s, size_t n);     /* UTF-8, n bytes */
-hxq_value hxq_v_bytes(const void *p, size_t n);
-hxq_value hxq_v_param(uint32_t i);                  /* i >= 1 */
+HXQ_API hxq_value hxq_v_null(void);
+HXQ_API hxq_value hxq_v_bool(int b);
+HXQ_API hxq_value hxq_v_int(int64_t i);
+HXQ_API hxq_value hxq_v_uint(uint64_t u);
+HXQ_API hxq_value hxq_v_float(double f);
+HXQ_API hxq_value hxq_v_text(const char *s);                /* NUL-terminated UTF-8 */
+HXQ_API hxq_value hxq_v_textn(const char *s, size_t n);     /* UTF-8, n bytes */
+HXQ_API hxq_value hxq_v_bytes(const void *p, size_t n);
+HXQ_API hxq_value hxq_v_param(uint32_t i);                  /* i >= 1 */
 
 /* A new query: every document, in no order, no limit. Free it before
  * closing the docs handle (hxq_docs_close is HXQ_E_BUSY until then). */
-hxq_status hxq_query_new(hxq_docs *docs, hxq_query **out);
+HXQ_API hxq_status hxq_query_new(hxq_docs *docs, hxq_query **out);
 
 /* HXQ_E_BUSY (nothing done) while a cursor of it is open. NULL is OK. */
-hxq_status hxq_query_free(hxq_query *q);
+HXQ_API hxq_status hxq_query_free(hxq_query *q);
 
 /*
  * The builders return a node, or HXQ_QN_ERROR. A failure (a bad path or
@@ -428,15 +434,18 @@ hxq_status hxq_query_free(hxq_query *q);
  * hxq_query_open return it, and the query cannot be run. Nodes can be
  * used any number of times.
  */
-hxq_qn hxq_q_cmp(hxq_query *q, const char *path, hxq_op op, hxq_value v);
-/* The field equals one of v[0..n) (n 0: never). */
-hxq_qn hxq_q_in(hxq_query *q, const char *path, const hxq_value *v, uint32_t n);
-hxq_qn hxq_q_exists(hxq_query *q, const char *path);
+HXQ_API hxq_qn hxq_q_cmp(hxq_query *q, const char *path, hxq_op op, hxq_value v);
+/* The field equals one of v[0..n) (n 0: never). (hxq_q_cmp, hxq_q_in,
+ * hxq_query_order, _group, _agg and _field take a path; hxq_q_cmpx,
+ * hxq_q_inx, hxq_query_orderx, _groupx and _selectx, below, take any
+ * expression, and mean the same for a path alone.) */
+HXQ_API hxq_qn hxq_q_in(hxq_query *q, const char *path, const hxq_value *v, uint32_t n);
+HXQ_API hxq_qn hxq_q_exists(hxq_query *q, const char *path);
 /* Some element of the array at path satisfies f (any(path, f) in the QL):
  * one element, all of f. f's paths start at the element, and "@" is the
  * element itself ("@.a" is "a", "@[0]" its first): "@" is
  * HXQ_E_INVALID in a filter outside one. False when path has no array. */
-hxq_qn hxq_q_elem(hxq_query *q, const char *path, hxq_qn f);
+HXQ_API hxq_qn hxq_q_elem(hxq_query *q, const char *path, hxq_qn f);
 
 /*
  * Rows per element (docs/QUERY.md, "Rows per element"): a path with [*]
@@ -448,13 +457,13 @@ hxq_qn hxq_q_elem(hxq_query *q, const char *path, hxq_qn f);
  * the elements that satisfy f, a condition as hxq_q_elem's
  * (hxq_q_all(q, NULL, 0): every one). It needs groups, aggregates or items.
  */
-hxq_status hxq_query_each(hxq_query *q, const char *path, hxq_qn f);
-hxq_qn hxq_q_and(hxq_query *q, hxq_qn a, hxq_qn b);
-hxq_qn hxq_q_or(hxq_query *q, hxq_qn a, hxq_qn b);
-hxq_qn hxq_q_not(hxq_query *q, hxq_qn a);
+HXQ_API hxq_status hxq_query_each(hxq_query *q, const char *path, hxq_qn f);
+HXQ_API hxq_qn hxq_q_and(hxq_query *q, hxq_qn a, hxq_qn b);
+HXQ_API hxq_qn hxq_q_or(hxq_query *q, hxq_qn a, hxq_qn b);
+HXQ_API hxq_qn hxq_q_not(hxq_query *q, hxq_qn a);
 /* Every / any of k[0..n): all of none is true, any of none false. */
-hxq_qn hxq_q_all(hxq_query *q, const hxq_qn *k, uint32_t n);
-hxq_qn hxq_q_any(hxq_query *q, const hxq_qn *k, uint32_t n);
+HXQ_API hxq_qn hxq_q_all(hxq_query *q, const hxq_qn *k, uint32_t n);
+HXQ_API hxq_qn hxq_q_any(hxq_query *q, const hxq_qn *k, uint32_t n);
 
 /*
  * Expressions (docs/QUERY.md, "Expressions"): nodes too, that give a value
@@ -485,33 +494,33 @@ typedef enum hxq_fn
     HXQ_FN_LENGTH, HXQ_FN_LOWER, HXQ_FN_UPPER, HXQ_FN_COALESCE
 } hxq_fn;
 
-hxq_qn hxq_x_path(hxq_query *q, const char *path);          /* the value at a path */
-hxq_qn hxq_x_value(hxq_query *q, hxq_value v);              /* a value or parameter */
-hxq_qn hxq_x_arith(hxq_query *q, hxq_arith op, hxq_qn a, hxq_qn b);
-hxq_qn hxq_x_neg(hxq_query *q, hxq_qn a);
-hxq_qn hxq_x_fn(hxq_query *q, hxq_fn f, const hxq_qn *args, uint32_t n);
+HXQ_API hxq_qn hxq_x_path(hxq_query *q, const char *path);          /* the value at a path */
+HXQ_API hxq_qn hxq_x_value(hxq_query *q, hxq_value v);              /* a value or parameter */
+HXQ_API hxq_qn hxq_x_arith(hxq_query *q, hxq_arith op, hxq_qn a, hxq_qn b);
+HXQ_API hxq_qn hxq_x_neg(hxq_query *q, hxq_qn a);
+HXQ_API hxq_qn hxq_x_fn(hxq_query *q, hxq_fn f, const hxq_qn *args, uint32_t n);
 /* a op b, two expressions; hxq_q_cmp(q, p, op, v) is
  * hxq_q_cmpx(q, hxq_x_path(q, p), op, hxq_x_value(q, v)). */
-hxq_qn hxq_q_cmpx(hxq_query *q, hxq_qn a, hxq_op op, hxq_qn b);
+HXQ_API hxq_qn hxq_q_cmpx(hxq_query *q, hxq_qn a, hxq_op op, hxq_qn b);
 /* The expression a equals one of v[0..n). */
-hxq_qn hxq_q_inx(hxq_query *q, hxq_qn a, const hxq_value *v, uint32_t n);
+HXQ_API hxq_qn hxq_q_inx(hxq_query *q, hxq_qn a, const hxq_value *v, uint32_t n);
 
 /* HXQ_OK, or the failure a builder kept. */
-hxq_status hxq_query_status(const hxq_query *q);
+HXQ_API hxq_status hxq_query_status(const hxq_query *q);
 
 /* Run the filter rooted at node (it replaces any earlier one). */
-hxq_status hxq_query_where(hxq_query *q, hxq_qn node);
+HXQ_API hxq_status hxq_query_where(hxq_query *q, hxq_qn node);
 
 /* Then order by path (appended to the order so far); desc: descending. */
-hxq_status hxq_query_order(hxq_query *q, const char *path, int desc);
+HXQ_API hxq_status hxq_query_order(hxq_query *q, const char *path, int desc);
 /* Then order by the value of expression e (missing first, as a missing
  * path). In an aggregate query its paths name fields of the rows, as
  * order by's do (HXQ_E_INVALID at the open if one does not). */
-hxq_status hxq_query_orderx(hxq_query *q, hxq_qn e, int desc);
+HXQ_API hxq_status hxq_query_orderx(hxq_query *q, hxq_qn e, int desc);
 
 /* At most limit results, after skipping offset of them. */
-hxq_status hxq_query_limit(hxq_query *q, uint64_t limit);
-hxq_status hxq_query_offset(hxq_query *q, uint64_t offset);
+HXQ_API hxq_status hxq_query_limit(hxq_query *q, uint64_t limit);
+HXQ_API hxq_status hxq_query_offset(hxq_query *q, uint64_t offset);
 
 /*
  * Aggregates (docs/QUERY.md, "Aggregates"): a query with a group path or
@@ -547,8 +556,9 @@ typedef enum hxq_agg
     HXQ_AGG_COUNT_DISTINCT
 } hxq_agg;
 
-hxq_status hxq_query_group(hxq_query *q, const char *path);
-hxq_status hxq_query_agg(hxq_query *q, hxq_agg kind, const char *path, const char *name);
+HXQ_API hxq_status hxq_query_group(hxq_query *q, const char *path);
+HXQ_API hxq_status hxq_query_agg(hxq_query *q, hxq_agg kind, const char *path,
+                                 const char *name);
 
 /*
  * A plain item of select (docs/QUERY.md): path, named name (NULL: the
@@ -560,7 +570,7 @@ hxq_status hxq_query_agg(hxq_query *q, hxq_agg kind, const char *path, const cha
  * A name used twice, or an item that is no group path of an aggregate
  * query: HXQ_E_INVALID at the open.
  */
-hxq_status hxq_query_field(hxq_query *q, const char *path, const char *name);
+HXQ_API hxq_status hxq_query_field(hxq_query *q, const char *path, const char *name);
 
 /*
  * Expressions in rows (docs/QUERY.md, "Expressions in rows"), each named
@@ -580,16 +590,16 @@ hxq_status hxq_query_field(hxq_query *q, const char *path, const char *name);
  *                  expressions over the rows name it by
  * A path alone in hxq_query_selectx is hxq_query_field's plain item.
  */
-hxq_qn hxq_x_agg(hxq_query *q, hxq_agg kind, hxq_qn e);
-hxq_status hxq_query_selectx(hxq_query *q, hxq_qn e, const char *name);
-hxq_status hxq_query_groupx(hxq_query *q, hxq_qn e, const char *name);
+HXQ_API hxq_qn hxq_x_agg(hxq_query *q, hxq_agg kind, hxq_qn e);
+HXQ_API hxq_status hxq_query_selectx(hxq_query *q, hxq_qn e, const char *name);
+HXQ_API hxq_status hxq_query_groupx(hxq_query *q, hxq_qn e, const char *name);
 
 /* Keep only the rows of an aggregate query that satisfy the filter rooted
  * at node (built with hxq_q_*, expressions too), whose paths name fields
- * of the rows as order by's do; checked before order, offset and limit. HXQ_E_INVALID at
- * the open in a query that is not an aggregate one, or for a path that
- * names no field of the rows. */
-hxq_status hxq_query_having(hxq_query *q, hxq_qn node);
+ * of the rows as order by's do; checked before order, offset and limit.
+ * HXQ_E_INVALID at the open in a query that is not an aggregate one, or for
+ * a path that names no field of the rows. */
+HXQ_API hxq_status hxq_query_having(hxq_query *q, hxq_qn node);
 
 /*
  * Updates (docs/QUERY.md, "Updates"): a query with actions changes the
@@ -613,11 +623,11 @@ hxq_status hxq_query_having(hxq_query *q, hxq_qn node);
  * a path inside another's, is HXQ_E_INVALID; a failure other than
  * HXQ_E_BUSY (a cursor of q open) is kept, as the builders' are.
  */
-hxq_status hxq_query_set(hxq_query *q, const char *path, hxq_qn e);
-hxq_status hxq_query_unset(hxq_query *q, const char *path);
-hxq_status hxq_query_push(hxq_query *q, const char *path, hxq_qn e);
-hxq_status hxq_query_add(hxq_query *q, const char *path, hxq_qn e);
-hxq_status hxq_query_pull(hxq_query *q, const char *path, hxq_qn e);
+HXQ_API hxq_status hxq_query_set(hxq_query *q, const char *path, hxq_qn e);
+HXQ_API hxq_status hxq_query_unset(hxq_query *q, const char *path);
+HXQ_API hxq_status hxq_query_push(hxq_query *q, const char *path, hxq_qn e);
+HXQ_API hxq_status hxq_query_add(hxq_query *q, const char *path, hxq_qn e);
+HXQ_API hxq_status hxq_query_pull(hxq_query *q, const char *path, hxq_qn e);
 
 /*
  * Run q's actions on every document it matches (its filter; order, offset
@@ -646,8 +656,8 @@ hxq_status hxq_query_pull(hxq_query *q, const char *path, hxq_qn e);
  * refuses a query with actions). HXQ_NOT_FOUND: no such collection.
  * HXQ_E_BUSY while a cursor is open.
  */
-hxq_status hxq_query_update(hxq_docs *docs, const char *coll, hxq_query *q,
-                            uint64_t *matched, uint64_t *changed);
+HXQ_API hxq_status hxq_query_update(hxq_docs *docs, const char *coll, hxq_query *q,
+                                    uint64_t *matched, uint64_t *changed);
 
 /* hxq_doc_update's flag: a document that is absent (or has expired) is
  * made, the actions run on an empty map; it never expires. */
@@ -657,24 +667,25 @@ hxq_status hxq_query_update(hxq_docs *docs, const char *coll, hxq_query *q,
  * expired, unless flags has HXQ_UPDATE_UPSERT. One write, so no
  * transaction of its own. *changed (if not NULL): 1 if it was written. A
  * filter, order, limit or offset in q is HXQ_E_INVALID, not ignored. */
-hxq_status hxq_doc_update(hxq_docs *docs, const char *coll, const void *id, uint32_t idlen,
-                          hxq_query *q, uint32_t flags, int *changed);
+HXQ_API hxq_status hxq_doc_update(hxq_docs *docs, const char *coll, const void *id,
+                                  uint32_t idlen, hxq_query *q, uint32_t flags, int *changed);
 
 /* Give parameter i (as in hxq_v_param(i)) a value; HXQ_E_INVALID if no
  * node uses it, or v is itself a parameter. Rebinding is fine. */
-hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v);
+HXQ_API hxq_status hxq_query_bind(hxq_query *q, uint32_t i, hxq_value v);
 
 /*
  * Run q over the collection: a cursor over the matching documents.
  * HXQ_NOT_FOUND if there is no such collection; HXQ_E_INVALID if a
- * parameter is not bound, or q has actions (hxq_query_update runs those). With an order, every match is collected and
- * sorted here (keeping only offset + limit of them when there is a
- * limit): the ids and order fields in memory, HXQ_E_NOMEM if they do not
- * fit. While a cursor is open, document writes are HXQ_E_BUSY, and so are
- * changes to q. q NULL: every document, as hxq_doc_scan.
+ * parameter is not bound, or q has actions (hxq_query_update runs those).
+ * With an order, every match is collected and sorted here (keeping only
+ * offset + limit of them when there is a limit): the ids and order fields
+ * in memory, HXQ_E_NOMEM if they do not fit. While a cursor is open,
+ * document writes are HXQ_E_BUSY, and so are changes to q. q NULL: every
+ * document, as hxq_doc_scan.
  */
-hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
-                          hxq_cursor **out);
+HXQ_API hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
+                                  hxq_cursor **out);
 
 /*
  * The plan q would take over the collection now, as a document (canonical
@@ -685,8 +696,8 @@ hxq_status hxq_query_open(hxq_docs *docs, const char *coll, hxq_query *q,
  * or built. An update is explained as the search for its matches. It is
  * refused as hxq_query_open (or hxq_query_update) would refuse q.
  */
-hxq_status hxq_query_explain(hxq_docs *docs, const char *coll, hxq_query *q, void **doc,
-                             size_t *len);
+HXQ_API hxq_status hxq_query_explain(hxq_docs *docs, const char *coll, hxq_query *q, void **doc,
+                                     size_t *len);
 
 /*
  * Parse a query in the QL (docs/QUERY.md) into a new query, the same one
@@ -707,9 +718,8 @@ hxq_status hxq_query_explain(hxq_docs *docs, const char *coll, hxq_query *q, voi
  * not NULL) is the offset of the byte where it went wrong, and *err_msg
  * (if not NULL) a short message (static); no query is made.
  */
-hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
-                           hxq_query **out, size_t *err_at,
-                           const char **err_msg);
+HXQ_API hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
+                                   hxq_query **out, size_t *err_at, const char **err_msg);
 
 /* ---- cursors -------------------------------------------------------------------------- */
 
@@ -720,15 +730,15 @@ hxq_status hxq_query_parse(hxq_docs *docs, const char *text, size_t len,
  * reading every key). HXQ_NOT_FOUND if there is no such collection.
  * While a cursor is open, writes are HXQ_E_BUSY, as with iterators.
  */
-hxq_status hxq_doc_scan(hxq_docs *docs, const char *coll, hxq_cursor **out);
+HXQ_API hxq_status hxq_doc_scan(hxq_docs *docs, const char *coll, hxq_cursor **out);
 
 /* The next document: its id and canonical CBOR, valid until the next call
  * or the close. HXQ_NOT_FOUND at the end; HXQ_E_CORRUPT if a stored
  * document is malformed. */
-hxq_status hxq_cursor_next(hxq_cursor *cur, const void **id, uint32_t *idlen,
-                           const void **doc, size_t *len);
+HXQ_API hxq_status hxq_cursor_next(hxq_cursor *cur, const void **id, uint32_t *idlen,
+                                   const void **doc, size_t *len);
 
-void hxq_cursor_close(hxq_cursor *cur);
+HXQ_API void hxq_cursor_close(hxq_cursor *cur);
 
 /* ---- document snapshots ------------------------------------------------------------ */
 
@@ -746,24 +756,26 @@ void hxq_cursor_close(hxq_cursor *cur);
  * anything is written.
  */
 typedef struct hxq_dsnap hxq_dsnap;
-hxq_status hxq_docs_snapshot(hxq_docs *docs, hxq_dsnap **out);
-hxq_status hxq_dsnap_close(hxq_dsnap *s);
+HXQ_API hxq_status hxq_docs_snapshot(hxq_docs *docs, hxq_dsnap **out);
+HXQ_API hxq_status hxq_dsnap_close(hxq_dsnap *s);
 
 /* Its key-value snapshot: hxq_snap_pos, hxq_snap_get and the rest (not
  * hxq_snap_close: hxq_dsnap_close closes it). */
-hxq_snap *hxq_dsnap_kv(hxq_dsnap *s);
+HXQ_API hxq_snap *hxq_dsnap_kv(hxq_dsnap *s);
 
 /* As hxq_coll_info, hxq_coll_at and hxq_index_at, at the snapshot. */
-hxq_status hxq_dsnap_coll_info(hxq_dsnap *s, const char *name, uint64_t *count);
-hxq_status hxq_dsnap_coll_at(hxq_dsnap *s, uint32_t i, const char **name, uint64_t *count);
-hxq_status hxq_dsnap_index_at(hxq_dsnap *s, const char *coll, uint32_t i, const char **path);
+HXQ_API hxq_status hxq_dsnap_coll_info(hxq_dsnap *s, const char *name, uint64_t *count);
+HXQ_API hxq_status hxq_dsnap_coll_at(hxq_dsnap *s, uint32_t i, const char **name,
+                                     uint64_t *count);
+HXQ_API hxq_status hxq_dsnap_index_at(hxq_dsnap *s, const char *coll, uint32_t i,
+                                      const char **path);
 
 /* As hxq_doc_get and hxq_doc_get_json, at the snapshot (hxq_doc_free on
  * its docs handle frees what they give). */
-hxq_status hxq_dsnap_doc_get(hxq_dsnap *s, const char *coll, const void *id, uint32_t idlen,
-                             void **doc, size_t *len);
-hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *s, const char *coll, const void *id,
-                                  uint32_t idlen, char **json, size_t *len);
+HXQ_API hxq_status hxq_dsnap_doc_get(hxq_dsnap *s, const char *coll, const void *id,
+                                     uint32_t idlen, void **doc, size_t *len);
+HXQ_API hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *s, const char *coll, const void *id,
+                                          uint32_t idlen, char **json, size_t *len);
 
 /*
  * As hxq_doc_scan and hxq_query_open, at the snapshot: q is a query of
@@ -773,21 +785,26 @@ hxq_status hxq_dsnap_doc_get_json(hxq_dsnap *s, const char *coll, const void *id
  * read as they were. Such a cursor takes all its results when it opens,
  * as an ordered query does (memory for their ids and order fields).
  */
-hxq_status hxq_dsnap_scan(hxq_dsnap *s, const char *coll, hxq_cursor **out);
-hxq_status hxq_dsnap_query_open(hxq_dsnap *s, const char *coll, hxq_query *q, hxq_cursor **out);
+HXQ_API hxq_status hxq_dsnap_scan(hxq_dsnap *s, const char *coll, hxq_cursor **out);
+HXQ_API hxq_status hxq_dsnap_query_open(hxq_dsnap *s, const char *coll, hxq_query *q,
+                                        hxq_cursor **out);
 /* The plan q would take there (as hxq_query_explain). */
-hxq_status hxq_dsnap_query_explain(hxq_dsnap *s, const char *coll, hxq_query *q, void **doc,
-                                   size_t *len);
+HXQ_API hxq_status hxq_dsnap_query_explain(hxq_dsnap *s, const char *coll, hxq_query *q,
+                                           void **doc, size_t *len);
 
 /*
  * A copy of the snapshot, as hxq_snap_copy_to and its steps (hxql.h),
  * whose checkpoint carries the snapshot's collections: a docs handle on
  * the copy starts from them instead of reading every key.
  */
-hxq_status hxq_dsnap_copy_to(hxq_dsnap *s, const hxq_storage *dst);
-hxq_status hxq_dsnap_copy_begin(hxq_dsnap *s, const hxq_storage *dst);
-hxq_status hxq_dsnap_copy_step(hxq_dsnap *s, uint64_t budget, int *done);
-hxq_status hxq_dsnap_copy_abort(hxq_dsnap *s);
+HXQ_API hxq_status hxq_dsnap_copy_to(hxq_dsnap *s, const hxq_storage *dst);
+HXQ_API hxq_status hxq_dsnap_copy_begin(hxq_dsnap *s, const hxq_storage *dst);
+HXQ_API hxq_status hxq_dsnap_copy_step(hxq_dsnap *s, uint64_t budget, int *done);
+HXQ_API hxq_status hxq_dsnap_copy_abort(hxq_dsnap *s);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* HXQ_ENABLE_DOCS */
 #endif /* HXQ_DOC_H */

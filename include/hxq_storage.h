@@ -15,6 +15,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* These three structs are final: you fill them yourself, so nothing is ever
+ * added to them (docs/STABILITY.md). */
+
 /*
  * Memory. Sizes are passed back to realloc and free so allocators that keep
  * no headers (pools, arenas, embedded heaps) can use them. alloc and realloc
@@ -35,9 +42,10 @@ typedef struct hxq_allocator
  *
  * Every function returns 0 on success, or else an hxq_status: HXQ_E_NOMEM
  * when the adapter ran out of memory, HXQ_E_IO otherwise (any other
- * nonzero value is taken as HXQ_E_IO). read must fill all n bytes or fail; a read past size()
- * is a failure. append adds all n bytes at the end, or fails and adds
- * none (the file adapter cuts a partial write off, and keeps its size). close is called once, by hxq_close, and also frees whatever
+ * nonzero value is taken as HXQ_E_IO). read must fill all n bytes or fail;
+ * a read past size() is a failure. append adds all n bytes at the end, or
+ * fails and adds none (the file adapter cuts a partial write off, and keeps
+ * its size). close is called once, by hxq_close, and also frees whatever
  * the adapter itself owns.
  */
 typedef struct hxq_storage
@@ -65,8 +73,12 @@ typedef struct hxq_flash
     int (*program)(void *ctx, uint64_t addr, const void *buf, size_t n);
     int (*erase)(void *ctx, uint32_t block);
     uint32_t block_size;  /* bytes: at least 256 */
-    uint32_t block_count; /* at least 3 */
+    uint32_t block_count; /* at least 6 */
     void *ctx;
 } hxq_flash;
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* HXQ_STORAGE_H */

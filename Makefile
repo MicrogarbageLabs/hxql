@@ -11,6 +11,8 @@
 #   make lib        build/libhxql.a, -O2, no sanitizers (hxds' avlhash included)
 #   make examples   build/examples/*, linked against the library (make test builds
 #                   them too, so they keep compiling)
+#   make check-api  the headers alone in C and C++, and that a shared library exports
+#                   exactly what they declare (make test does it too)
 #   make test-win   every suite for Windows (MinGW-w64, no sanitizers), run alone under
 #                   wine from Linux; on Windows under MSYS2: make test-win WIN_CC=gcc WINE=
 #
@@ -73,12 +75,13 @@ examples: $(EXAMPLES)
 # clean (HXTEST's trailing empty initializer), so tests build without -Wpedantic.
 T           := $(B)/tests
 TWARN       := -std=c99 -Wall -Wextra -Wshadow $(if $(filter 1,$(DOCS)),-DHXQ_ENABLE_DOCS)
-TEST_SUITES := core format lz crypto encrypt compress index storage flash kv txn shared ckpt ordered feed replica compact snapshot expire ns tool nomem crash lockfcntl
+TEST_SUITES := core api format lz crypto encrypt compress index storage flash kv txn shared ckpt ordered feed replica compact snapshot expire ns tool nomem crash lockfcntl
 ifeq ($(DOCS),1)
 TEST_SUITES += cbor json docs query ql dindex doctxn docshared docckpt docsnap docexpire agg expr unique update
 endif
 
 SRC_core   := tests/core.c $(CORE)
+SRC_api    := tests/api.c $(CORE)
 SRC_format := tests/format.c $(CORE)
 SRC_lz     := tests/lz.c $(CORE)
 SRC_crypto := tests/crypto.c $(CORE)
@@ -150,11 +153,17 @@ $(B)/hxci: $(HXCI_SRC) | $(B)
 	@test -n "$(HXCI_SRC)" || { echo "hxci not found at $(HXCI): clone it there, or set HXCI=path (make test-alone runs without it)"; exit 1; }
 	$(CC) -std=c99 -O2 -I$(HXCI)/include $(HXCI_SRC) -pthread -o $@
 
-test: $(TEST_SUITES:%=$(T)/run_tests_%) $(B)/hxci $(EXAMPLES)
+test: $(TEST_SUITES:%=$(T)/run_tests_%) $(B)/hxci $(EXAMPLES) check-api
 	$(B)/hxci run $(TEST_SUITES:%=%/) $(HXCI_ARGS)
 
 test-alone: $(TEST_SUITES:%=$(T)/run_tests_%)
 	@for t in $(TEST_SUITES); do echo "== $$t"; $(T)/run_tests_$$t || exit 1; done
+
+# ---- the public names: headers, pinned lists, a shared library's exports (tests/api_check.sh) ---
+CXX ?= c++
+check-api:
+	@mkdir -p $(B)
+	@sh tests/api_check.sh "$(CC)" "$(CXX)" $(B) $(HXDS) $(DOCS) "$(CORE) $(HXDS_NAMES:%=$(HXDS)/src/%.c)"
 
 # ---- Windows: the same suites, cross-compiled, each run alone ------------------------------
 WIN_CC ?= x86_64-w64-mingw32-gcc
@@ -186,4 +195,4 @@ test-tsan: $(TS)/run_tests_threads
 clean:
 	rm -rf $(B)
 
-.PHONY: all lib examples test test-alone test-win test-tsan tool clean
+.PHONY: all lib examples check-api test test-alone test-win test-tsan tool clean

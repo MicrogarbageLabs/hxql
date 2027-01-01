@@ -20,11 +20,11 @@ HXTEST(status_names)
     HXCHECK_EQ_STR(hxq_status_str(HXQ_OK), "ok");
     HXCHECK_EQ_STR(hxq_status_str(HXQ_NOT_FOUND), "not found");
     HXCHECK_EQ_STR(hxq_status_str(HXQ_E_EXISTS), "exists (a unique index has that value)");
-    HXCHECK_EQ_STR(hxq_status_str((hxq_status)HXQ_STATUS_COUNT_), "unknown status");
+    HXCHECK_EQ_STR(hxq_status_str((hxq_status)HXQ__STATUS_COUNT), "unknown status");
     HXCHECK_EQ_STR(hxq_status_str((hxq_status)-1), "unknown status");
 
     /* every status has its own name */
-    for (s = 0; s < HXQ_STATUS_COUNT_; s++) {
+    for (s = 0; s < HXQ__STATUS_COUNT; s++) {
         HXCHECK(hxq_status_str((hxq_status)s) != NULL);
         HXCHECK(strcmp(hxq_status_str((hxq_status)s), "unknown status") != 0);
         for (t = 0; t < s; t++)

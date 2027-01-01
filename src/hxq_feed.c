@@ -203,6 +203,7 @@ hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch)
     if (s == HXQ_OK)
         s = step(f, synced, &last);
     ch->expires = 0;
+    memset(ch->reserved, 0, sizeof ch->reserved);
     if (s == HXQ_OK)
         s = f->r.op == HXQ_OP_PUT ? hxq__db_value_len(f->db, f->cur, &f->r, &f->len)
                                   : (f->len = 0, HXQ_OK);
@@ -343,6 +344,7 @@ hxq_status hxq_apply(hxq_db *replica, const hxq_change *ch, size_t n, const hxq_
         if ((ch[i].op != HXQ_CHANGE_PUT && ch[i].op != HXQ_CHANGE_DELETE) || !ch[i].key ||
             ch[i].klen == 0 || (ch[i].vlen && !ch[i].val) ||
             (ch[i].op == HXQ_CHANGE_DELETE && ch[i].vlen) ||
+            !hxq__reserved_ok(ch[i].reserved, sizeof ch[i].reserved / sizeof *ch[i].reserved) ||
             (ch[i].klen == sizeof POSKEY && memcmp(ch[i].key, POSKEY, sizeof POSKEY) == 0))
             return HXQ_E_INVALID;
     if (hxq__db_attached(replica))

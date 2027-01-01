@@ -2648,6 +2648,18 @@ Decided (2026-12-31): the last phase before 1.0.0. It adds no feature: it has th
     * `hxq_version()`; `HXQ_API` on every function, everything else hidden in a shared build.
     * `docs/STABILITY.md`, saying it holds from 1.0.0.
     * `tests/api.c`: every status, flag and enum value pinned, every reserved field refused when not zero, each struct's size and offsets pinned for 64-bit and 32-bit; the headers alone in C99 and C++11 with every warning.
+    Done. All 194 declarations read; no function was renamed or changed its arguments. Changes and findings:
+    * **The headers had no `extern "C"`**: a C++ program compiled against them and did not link. They have it now.
+    * **Renamed, with no alias**: `HXQL_VERSION_MAJOR`, `_MINOR`, `_PATCH` to `HXQ_VERSION_*` (and `HXQ_VERSION`, one number, which `hxq_version()` gives for the library). `HXQ_STATUS_COUNT_` left the header (`HXQ__STATUS_COUNT`).
+    * **Reserved fields** (`uint64_t`, so that a pointer fits one on every target): 8 in `hxq_options` and `hxq_stats`, 4 in `hxq_crypto` and `hxq_change`. `hxq_options_resolve`, `hxq_open`, `hxq_compact_crypto` and `hxq_apply` refuse one that is not 0; `hxq_get_stats` and `hxq_feed_next` write zeros.
+    * **Comments that were no longer true**: a compaction's result is not "format 3.0", nor ends with "a 36-byte sync marker"; a flash needs 6 blocks, not 3; `HXQ_E_BUSY` is not only for iterators.
+    * **The pairs of builders stay** (`hxq_q_cmp` and `hxq_q_cmpx`, ...): the comment says that the one is the other for a path alone. `HXQ_OPEN_SAVE_INDEXES` and `HXQ_OPEN_COMPOUND_INDEXES` stay, as names for formats 7 and 10.
+    * Every function that takes flags already refused unknown ones; that is tested now.
+    * `docs/STABILITY.md` keeps one exception to "a newer format only when asked": encryption, if it needs a new format to be safe (as 13.0 was).
+
+    Tests: `tests/api.c` (6), its layouts the same on Linux and Windows and checked on ARM under qemu; `tests/api_check.sh` (`make check-api`, part of `make test`): the headers alone in C99 and C++11 with warnings as errors, `tests/api.c`'s lists the headers', a shared library exporting exactly their functions, a C++ program linked with it.
+
+    Mutation checks: 10 planted bugs (a status put in between, a field moved, a reserved field let through or left unwritten, a name unmarked, unpinned or without `extern "C"`), all caught.
 69. **Packaging**:
     * `make install`, `uninstall`, `hxql.pc`, `libhxql.so.1`, `hxql.dll`, as outlined. `DOCS=0` does not install `hxq_doc.h`.
     * **The static library shows only the API**: its objects are joined (`ld -r`) and every name but the `HXQ_API` ones made local (`objcopy`), so a program may use its own hxds and Monocypher beside it.

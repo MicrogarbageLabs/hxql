@@ -46,7 +46,7 @@ static int nomem_random(void *ctx, void *buf, size_t n)
         *p++ = next += 37;
     return 0;
 }
-static hxq_crypto nomem_key = { { 1, 2, 3, 4, 5, 6, 7, 8 }, nomem_random, NULL };
+static hxq_crypto nomem_key = { { 1, 2, 3, 4, 5, 6, 7, 8 }, nomem_random, NULL, { 0 } };
 /* ON_RAM_COMPRESSED: compress_min 16 and a clock (format 8.0): the
  * encoder's table at open, each put's buffer for its compressed value,
  * and odd keys put with an expiry (one the clock never reaches). */

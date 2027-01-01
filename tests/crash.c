@@ -614,7 +614,7 @@ static void enc_trial(uint32_t seed)
     hxq_options o;
     hxq_db *db = NULL;
     static slot model[NK];
-    hxq_crypto key;
+    hxq_crypto key = { { 0 }, NULL, NULL, { 0 } };
     char k[256];
     int nw = 0, synced = 0, steps, i, j, found = -1, in_txn = 0, txn_from = 0;
     int enc_cur, enc_next = 0, readonly;

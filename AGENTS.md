@@ -38,6 +38,12 @@ its milestones in order, one commit each.
 
 - hxci's `hxtests.h` (`../hxci/include`). One binary per `tests/<suite>.c`;
   add a suite to `TEST_SUITES` and `SRC_<suite>` in the Makefile.
+- `tests/api.c` pins the public API (`docs/STABILITY.md`): every function,
+  number and struct layout. A new public function, status, flag, enum value
+  or struct is added there too, and gets `HXQ_API`; `make check-api` (part of
+  `make test`) compares both with the headers and with what a shared library
+  exports. Nothing pinned is changed from 1.0 on. A new field takes a
+  reserved one; a public struct's reserved fields must be 0.
 - `make test` runs everything through hxci, sanitized; `make test-alone`
   runs without it. A single binary: `build/tests/run_tests_core --list`, or
   pass test names.

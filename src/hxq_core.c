@@ -8,9 +8,23 @@
 #include <stdlib.h> /* the default allocator only */
 #include <string.h>
 
+uint32_t hxq_version(void)
+{
+    return HXQ_VERSION;
+}
+
+/* Are all of a struct's reserved fields 0? */
+int hxq__reserved_ok(const uint64_t *r, size_t n)
+{
+    while (n--)
+        if (r[n])
+            return 0;
+    return 1;
+}
+
 /* ---- status ------------------------------------------------------------ */
 
-static const char *const status_names[HXQ_STATUS_COUNT_] = {
+static const char *const status_names[HXQ__STATUS_COUNT] = {
     "ok",
     "not found",
     "invalid argument",
@@ -31,7 +45,7 @@ static const char *const status_names[HXQ_STATUS_COUNT_] = {
 
 const char *hxq_status_str(hxq_status s)
 {
-    if ((unsigned)s >= (unsigned)HXQ_STATUS_COUNT_)
+    if ((unsigned)s >= (unsigned)HXQ__STATUS_COUNT)
         return "unknown status";
     return status_names[s];
 }
@@ -56,6 +70,10 @@ hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out)
                     HXQ_OPEN_SYNC_WRITES | HXQ_OPEN_NOLOCK | HXQ_OPEN_SHARED |
                     HXQ_OPEN_CHECK_ALL | HXQ_OPEN_ORDERED | HXQ_OPEN_SAVE_INDEXES |
                     HXQ_OPEN_COMPOUND_INDEXES))
+        return HXQ_E_INVALID;
+    if (!hxq__reserved_ok(r.reserved, sizeof r.reserved / sizeof *r.reserved) ||
+        (r.crypto && !hxq__reserved_ok(r.crypto->reserved,
+                                       sizeof r.crypto->reserved / sizeof *r.crypto->reserved)))
         return HXQ_E_INVALID;
     if (r.flags & HXQ_OPEN_SHARED) {
         if (r.flags & HXQ_OPEN_CREATE)

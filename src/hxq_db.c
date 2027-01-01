@@ -4811,6 +4811,8 @@ hxq_status hxq_compact_crypto(hxq_db *db, const hxq_crypto *to)
         return HXQ_E_READONLY;
     if (db->cp.on)
         return HXQ_E_BUSY; /* (its copy is of the kind it began with) */
+    if (to && !hxq__reserved_ok(to->reserved, sizeof to->reserved / sizeof *to->reserved))
+        return HXQ_E_INVALID;
     hxq__wipe(&db->next_cfg, sizeof db->next_cfg);
     if (to)
         db->next_cfg = *to;

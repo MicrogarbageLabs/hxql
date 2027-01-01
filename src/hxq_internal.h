@@ -8,6 +8,11 @@
 
 #include "hxql.h"
 
+#define HXQ__STATUS_COUNT (HXQ_E_TYPE + 1) /* the last status; each has a name */
+
+/* Are r[0..n), a public struct's reserved fields, all 0? */
+int hxq__reserved_ok(const uint64_t *r, size_t n);
+
 /*
  * The allocator a handle uses, copied in at open so the caller's
  * hxq_allocator need not outlive the call. All hxql allocation goes
