@@ -86,7 +86,7 @@ void hxq__aead_tag(hxq__aead *a, uint8_t tag[16]);
 int hxq__ct_eq(const void *a, const void *b, size_t n); /* in constant time */
 void hxq__wipe(void *p, size_t n);                     /* not optimised away */
 
-#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 12 are read */
+#define HXQ_FORMAT_MAJOR 4 /* what new files are written as; 1 to 13 are read */
 #define HXQ_FORMAT_COMPRESSED 5 /* 5.0: a database that compresses values */
 #define HXQ_FORMAT_EXPIRY 6     /* 6.0: a database with a clock: keys may expire */
 #define HXQ_FORMAT_SAVED_IX 7   /* 7.0: checkpoints may save documents' indexes */
@@ -96,8 +96,10 @@ void hxq__wipe(void *p, size_t n);                     /* not optimised away */
 #define HXQ_FORMAT_ENCRYPTED 11 /* 11.0: 10.0, encrypted (header flag 1) */
 #define HXQ_FORMAT_EXPR_IX 12   /* 12.0: 10.0, encrypted or not (header flag 1), and
                                    indexes on expressions or of part of a collection */
-#define HXQ_FORMAT_MAJOR_MAX 12
-#define HXQ_HDR_ENCRYPTED 0x1u  /* header flags (11.0: always; 12.0: or not): the
+#define HXQ_FORMAT_CHAINED 13   /* 13.0: 12.0, always encrypted, every record but the
+                                   KEY sealed, each tag covering the one before */
+#define HXQ_FORMAT_MAJOR_MAX 13
+#define HXQ_HDR_ENCRYPTED 0x1u  /* header flags (11.0, 13.0: always; 12.0: or not): the
                                    records are encrypted */
 #define HXQ_REC_COMPRESSED 0x01 /* record flags (5.0): a PUT's value is compressed:
                                    u32 its length, then the stream (hxq_lz.c) */
@@ -135,7 +137,9 @@ void hxq__wipe(void *p, size_t n);                     /* not optimised away */
 /* major 4: and the offset of the newest checkpoint before it (0: none) */
 #define HXQ_SYNC4_VALUE_SIZE 24
 #define HXQ_SYNC4_SIZE (HXQ_RECORD_HEADER_SIZE + HXQ_SYNC4_VALUE_SIZE)
-#define HXQ_SYNC_MAX_SIZE HXQ_SYNC4_SIZE
+/* major 13: and a seal (a nonce, and the tag of no text) */
+#define HXQ_SYNC13_SIZE (HXQ_SYNC4_SIZE + HXQ_SEAL)
+#define HXQ_SYNC_MAX_SIZE HXQ_SYNC13_SIZE
 
 /* A checkpoint's value: "HXQLCKPT", its own offset, the entry count, the
  * live bytes, the largest transaction id, a section's length (u32), then
@@ -145,6 +149,7 @@ void hxq__wipe(void *p, size_t n);                     /* not optimised away */
 #define HXQ_CKPT_ENTRY 22
 #define HXQ_COMMIT_VALUE_SIZE 8 /* the offset of the transaction's first record */
 #define HXQ_COMMIT_SIZE (HXQ_RECORD_HEADER_SIZE + HXQ_COMMIT_VALUE_SIZE)
+#define HXQ_COMMIT_MAX_SIZE (HXQ_COMMIT_SIZE + HXQ_SEAL) /* major 13: and a seal */
 
 typedef struct hxq_header
 {
@@ -157,7 +162,7 @@ typedef struct hxq_header
 /* The header of a new file: format major.minor (the current major: 4.1;
  * an older one, for tests that need an old file: x.0), flags 0, epoch 0.
  * The _epoch form writes that epoch (4.1: a compaction's copy); both are
- * of an encrypted file when major is 11, and of one that is not for any
+ * of an encrypted file when major is 11 or 13, and of one that is not for any
  * other: the _enc form says (12.0 may be either). */
 void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major);
 void hxq__header_encode_epoch(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
@@ -177,7 +182,8 @@ typedef struct hxq_record
     uint32_t klen, vlen; /* as stored: an encrypted one's vlen counts its seal */
     uint64_t txn;
     uint32_t crc;
-    uint32_t seal;       /* 11.0: HXQ_SEAL for a PUT, a DELETE or a CHECKPOINT
+    uint32_t seal;       /* 11.0: HXQ_SEAL for a PUT, a DELETE or a CHECKPOINT,
+                            and 13.0: for a SYNC and a COMMIT too
                             (vlen - seal: the value's own length), else 0 */
 } hxq_record;
 
@@ -214,7 +220,7 @@ uint32_t hxq__flags_min_vlen(uint8_t flags);
  * past the end. HXQ_E_TOO_LARGE: a PUT or DELETE that is well-formed, but
  * over this handle's max_key / max_value. Neither check reads the payload;
  * record_verify (and for a SYNC, sync_check) does. The _enc form is told
- * whether the file is encrypted (its header's flag); without, only 11.0 is.
+ * whether the file is encrypted (its header's flag); without, only 11.0 and 13.0 are.
  */
 hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
                               uint16_t major, uint32_t max_key,
@@ -234,7 +240,8 @@ hxq_status hxq__sync_check(const uint8_t in[HXQ_SYNC_SIZE], uint64_t at);
 
 /* A file of format `major`'s marker: its size; encode one at `at` naming
  * checkpoint `ckpt` (major 4; ignored before); check one (*ckpt, if not
- * NULL, gets the checkpoint it names, 0 before major 4). */
+ * NULL, gets the checkpoint it names, 0 before major 4). Major 13: one is
+ * encoded with its seal zeros, and checked but for its tag. */
 size_t hxq__sync_size(uint16_t major);
 void hxq__sync_encode_m(uint8_t *out, uint16_t major, uint64_t at, uint64_t ckpt);
 hxq_status hxq__sync_check_m(const uint8_t *in, uint16_t major, uint64_t at,
@@ -248,6 +255,13 @@ void hxq__commit_encode(uint8_t out[HXQ_COMMIT_SIZE], uint64_t txn, uint64_t fir
  * makes, else HXQ_E_CORRUPT. */
 hxq_status hxq__commit_check(const uint8_t in[HXQ_COMMIT_SIZE], uint64_t txn,
                              uint64_t first);
+
+/* A file of format `major`'s COMMIT: its size, one to write (major 13: its
+ * seal zeros, for the store to fill and sum again), and a check (major 13:
+ * of all but what only the key can tell). */
+size_t hxq__commit_size(uint16_t major);
+void hxq__commit_encode_m(uint8_t *out, uint16_t major, uint64_t txn, uint64_t first);
+hxq_status hxq__commit_check_m(const uint8_t *in, uint16_t major, uint64_t txn, uint64_t first);
 
 /* HXQ_E_CORRUPT unless r->crc matches the header bytes + key + value. */
 hxq_status hxq__record_verify(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
@@ -323,6 +337,11 @@ typedef struct hxq_ientry
 
 #define HXQ_INDEX_CHUNK 256 /* key bytes compared per storage read */
 
+/* Is the record at off whole? And, by the same reading, *same: is its key
+ * key[0..klen) after all (key NULL: not asked)? */
+typedef hxq_status (*hxq__entry_check_fn)(void *ctx, uint64_t off, const void *key,
+                                          uint32_t klen, int *same);
+
 typedef struct hxq_index
 {
     hxds_avlhash h;
@@ -331,6 +350,9 @@ typedef struct hxq_index
     hxq__key_read_fn read;
     void *read_ctx;
     const void *probe;  /* the call's key bytes; NULL during a rehash */
+    hxq__entry_check_fn check; /* NULL, or asked about a record whose hash is the
+                                  key's but whose key is not (two keys of one
+                                  64-bit hash, or damage) */
     hxq_status err;     /* a read error inside a comparison */
     int broken;         /* an insert met a read error: rebuild the index */
     uint64_t live_bytes; /* the live records' sizes, record headers included */
@@ -481,7 +503,8 @@ hxq_status hxq__put_raw_keep(hxq_db *db, const void *key, uint32_t klen, const v
 /* The expiry of the PUT record at off (0: none). */
 hxq_status hxq__db_expiry_at(hxq_db *db, uint64_t off, uint64_t *at);
 /* A PUT's expiry at off (0: none). */
-hxq_status hxq__db_expiry(hxq_db *db, uint64_t off, const hxq_record *r, uint64_t *at);
+hxq_status hxq__db_expiry(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
+                          const hxq_record *r, uint64_t *at);
 hxq_status hxq__put_raw(hxq_db *db, const void *key, uint32_t klen,
                         const void *val, uint32_t vlen);
 hxq_status hxq__delete_raw(hxq_db *db, const void *key, uint32_t klen);
@@ -632,11 +655,11 @@ hxq_status hxq__db_copy_offset(hxq_db *db, uint64_t off, uint8_t *key, uint32_t 
                                uint64_t *noff);
 
 /* A PUT record's value: its length as put (a compressed one's stored
- * prefix), and the value itself into buf (that many bytes), its record's
- * CRC checked and a compressed one decoded. */
+ * prefix), and the value itself into buf (len: what value_len said), its
+ * record checked whole and a compressed one decoded. */
 hxq_status hxq__db_value_len(hxq_db *db, uint64_t off, const hxq_record *r, uint32_t *len);
 hxq_status hxq__db_value(hxq_db *db, uint64_t off, const uint8_t hdr[HXQ_RECORD_HEADER_SIZE],
-                         const hxq_record *r, void *buf);
+                         const hxq_record *r, void *buf, uint32_t len);
 
 /* Whether the ordered index is built (so that a prefix iterator costs only
  * the keys it gives). */

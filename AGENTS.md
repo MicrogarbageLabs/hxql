@@ -108,14 +108,18 @@ its milestones in order, one commit each.
   has the grammar, its errors, and the filters on fields named `set`,
   `push`, ..., which must go on parsing as filters. A rule
   changed there changes QUERY.md, the model and the code together.
-- Encryption at rest (format 11.0, milestones 59-60): `tests/crypto.c`
+- Encryption at rest (format 13.0; 11.0 and encrypted 12.0 still read and
+  written, never created; milestones 59-60, 67b): `tests/crypto.c`
   checks the cipher (`src/hxq_crypto.c`: RFC 8439's AEAD over Monocypher)
   against RFC 8439's vectors and tags pinned from another implementation;
   `tests/encrypt.c` runs a model on an encrypted database (no key or value
   in the file's bytes, no nonce twice), every byte of a small image
   changed (again with its CRC made right: only the tag can tell), the
+  forgeries (refused on 13.0, pinned as taken on the older two; `limit_*`
+  for what no format stops: `docs/CRYPTO.md` lists the claims and limits,
+  and changes with them), a file changed between any two reads, the
   wrong key, swapped records, compactions that encrypt, decrypt and rekey;
-  `tests/format.c` pins 11.0 bytes made apart from hxql too;
+  `tests/format.c` pins 11.0 and 13.0 bytes made apart from hxql too;
   `tests/crash.c` and `tests/nomem.c` (`ON_FILE_ENCRYPTED`) cover it.
   Everything on top runs encrypted too: `tests/test_key.h` gives a
   suite's opens `o.crypto = test_key` (NULL unless a test runs encrypted),
@@ -125,8 +129,11 @@ its milestones in order, one commit each.
   a new model test there gets one. A record's reads decrypt through
   `pay_xor`, its whole checks go through `rec_check` (CRC, then tag;
   `hxq__db_rec_check` outside `src/hxq_db.c`), and every write through
-  `write_record` (a copy's re-sealed records through `reseal`): a new read
-  or write of records uses them.
+  `write_record` (a copy's re-sealed records through `reseal`; a COMMIT's
+  and a marker's seal is `fixed_seal`'s): a new read or write of records
+  uses them. Bytes that are given out or copied are read through `rec_sum`
+  (`sum_read`), which checks the reading that is used: never check a record
+  and then read it again.
 - `tests/txn.c` covers transactions (format 3): a rollback must leave the
   store, its stats and the log's size exactly as at `hxq_begin`, and an
   unfinished transaction must vanish at the next open. `tests/doctxn.c`

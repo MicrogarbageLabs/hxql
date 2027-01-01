@@ -631,7 +631,7 @@ HXTEST(newer_format_and_smaller_limits)
     o.max_value_len = 2; /* "one" is 3 */
     HXCHECK_EQ_INT(hxq_open(p, &o, &db), HXQ_E_TOO_LARGE);
 
-    img[8] = 13; /* major 13 (5: compressed values; 6: expiry; 7: saved indexes;
+    img[8] = 14; /* major 13 (5: compressed values; 6: expiry; 7: saved indexes;
                      8: documents that expire; 9: compound indexes; 10:
                      multikey indexes; 11: encrypted; 12: indexes on
                      expressions) ... */

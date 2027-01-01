@@ -91,7 +91,7 @@ every byte of I/O through a storage interface, so it fits embedded targets.
     `end > start`, `price * qty >= 100`, `sum(price * qty)`, `group by
     floor(t / 3600) as hour`, `max(temp) - min(temp) as spread`; exact,
     rounded once ([examples/doc_hourly.c](examples/doc_hourly.c)).
-22. **Encryption at rest** (format 11.0): with a key, keys, values,
+22. **Encryption at rest** (format 13.0): with a key, keys, values,
     documents, checkpoints and saved indexes are encrypted and
     authenticated (ChaCha20-Poly1305, from Monocypher); a wrong key is
     `HXQ_E_KEY`, a changed byte `HXQ_E_CORRUPT`, never other data. A
@@ -388,17 +388,22 @@ memcpy(key.key, my_32_byte_key, 32);   /* from a key store, or a KDF */
 hxq_options_init(&o);
 o.flags = HXQ_OPEN_CREATE;
 o.crypto = &key;                       /* copied; wiped at the close */
-hxq_open("secret.db", &o, &db);        /* a new database: format 11.0 */
+hxq_open("secret.db", &o, &db);        /* a new database: format 13.0 */
 ```
 
 Every key and value (with documents, checkpoints and the indexes they
 save) is then encrypted and authenticated, each copy of the database
 under a key of its own derived from yours. Opening with another key, or
-none, is `HXQ_E_KEY`; a byte changed in the file is `HXQ_E_CORRUPT`, never
-other data. What is not hidden: the record headers (how many records,
-their sizes and kinds) and when the file was synced; and someone who can
-write the file can cut it back to an earlier synced state. A compaction
-changes the key, or encrypts or decrypts the database:
+none, is `HXQ_E_KEY`; a record changed in the file is `HXQ_E_CORRUPT` when
+it is read, never another value. What is not hidden: the record headers
+(how many records, their sizes and kinds) and when the file was synced.
+Records cannot be changed, left out, reordered or made up: each one's tag
+covers the one before it. **What is not prevented**: someone who can write
+the file can put back an older one, or cut off its newest writes, as a power
+cut would. Files encrypted before format 13.0 promise less, until they are
+compacted. [docs/CRYPTO.md](docs/CRYPTO.md) says all of this in full; no one
+outside the project has reviewed the encryption yet. A compaction changes the key, or
+encrypts or decrypts the database:
 
 ```c
 hxq_compact_crypto(db, &new_key);   /* NULL: decrypt */
@@ -471,7 +476,7 @@ hxql my.db namespaces                # the namespaces, with their counts
 hxql --shared my.db keys             # beside a running writer
 hxql my.db feed [POS]                # committed, synced changes, as JSON lines
 hxql replica.db apply < changes      # ... applied to a replica
-hxql --key-file k my.db put a b      # encrypted (11.0): k holds 32 bytes, or 64 hex digits
+hxql --key-file k my.db put a b      # encrypted (13.0): k holds 32 bytes, or 64 hex digits
 hxql --key-file k my.db info         # "encrypted yes"; a wrong key: exit 1
 hxql --key-file k plain.db encrypt   # compact into a copy under k
 hxql --key-file k --new-key-file k2 my.db rekey

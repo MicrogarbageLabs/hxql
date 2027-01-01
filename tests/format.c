@@ -9,6 +9,7 @@
 #include "hxtests.h"
 
 #include "hxq_internal.h"
+#include "test_key.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -989,38 +990,86 @@ HXTEST(format_12_headers)
         HXCHECK(d.major == 12 && d.minor == 0 && d.enc == enc);
         hxq__header_encode_enc(h, 11, 0, enc);
         HXCHECK_EQ_INT(hxq__header_decode(h, &d), enc ? HXQ_OK : HXQ_E_CORRUPT);
+        hxq__header_encode_enc(h, 13, 0, enc);
+        HXCHECK_EQ_INT(hxq__header_decode(h, &d), enc ? HXQ_OK : HXQ_E_CORRUPT);
         hxq__header_encode_enc(h, 10, 0, enc);
         HXREQUIRE_EQ_INT(hxq__header_decode(h, &d), HXQ_OK);
         HXCHECK_EQ_INT(d.enc, 0);
     }
 }
 
-HXTEST(encrypted_golden)
+/* Format 13.0, the same way: the database created, PUT "key" = "abc", a
+ * transaction of one PUT, "k2" = "de", and a sync. Its bytes are from a
+ * program apart from hxql, written from docs/FORMAT.md (HChaCha20 in
+ * Python, the AEAD of pyca/cryptography). */
+static const char golden_chained[] =
+    /* header */
+    "4858514c444200010d00000001000000000000000000000000000000fe34d55e"
+    /* KEY */
+    "060000003800000000000000000000008023195f4858514c4b45590000010203"
+    "0405060708090a0b0c0d0e0f6828258a4001cdc3eb21200d962b9d555ef65b96"
+    "81a85fcd1dc0970ea87a9ad0"
+    /* SYNC at 108 */
+    "03000000340000000000000000000000b87300b04858514c53594e436c000000"
+    "000000000000000000000000101112131415161701000000ac5f86fd641737ab"
+    "e250cd50c595538d"
+    /* PUT at 180 */
+    "010003001f000000000000000000000003d51da3fe4244cb8c65101112131415"
+    "1617020000001115d4790339ea95193716e2269c5e6b"
+    /* PUT txn 1 at 234 */
+    "010002001e0000000100000000000000fb202f381a4d74fa1011121314151617"
+    "0300000027d3ee8c679a50bb705eb31e3282ed58"
+    /* COMMIT at 286 */
+    "04000000240000000100000000000000f5058e8eea0000000000000010111213"
+    "1415161704000000f195e5f00c316b116fd41999d0ab8bbf"
+    /* SYNC at 342 */
+    "030000003400000000000000000000004efa22644858514c53594e4356010000"
+    "000000000000000000000000101112131415161705000000ebaa7706c934363a"
+    "a579a578085ed34d"
+;
+
+static size_t unhex(const char *hex, uint8_t *out)
+{
+    size_t i, n = strlen(hex) / 2;
+    for (i = 0; i < n; i++) {
+        unsigned v;
+        sscanf(hex + 2 * i, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
+    return n;
+}
+
+static hxq_crypto counting_key(void)
 {
     hxq_crypto c;
-    hxq_options o;
-    hxq_db *db = NULL;
-    hxq_storage ram;
-    uint8_t b[512], want[512], got[8];
-    uint64_t n = 0;
-    uint32_t gn = 0;
-    size_t i, wn = strlen(golden_encrypted) / 2;
     int k;
-    for (i = 0; i < wn; i++) {
-        unsigned v;
-        sscanf(golden_encrypted + 2 * i, "%2x", &v);
-        want[i] = (uint8_t)v;
-    }
     for (k = 0; k < 32; k++)
         c.key[k] = (uint8_t)k;
     c.random = counting;
     c.random_ctx = NULL;
     counting_next = 0;
+    return c;
+}
+
+/* 11.0: no longer created, still read and written as it is. */
+HXTEST(encrypted_golden)
+{
+    hxq_crypto c = counting_key();
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_storage ram;
+    uint8_t b[512], want[512], got[8], old[TK_OLD_SIZE];
+    uint64_t n = 0;
+    uint32_t gn = 0;
+    size_t wn = unhex(golden_encrypted, want);
     HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    tk_old_image(old, &c, 11);
+    HXREQUIRE_EQ_INT(ram.append(ram.ctx, old, sizeof old, &n), 0);
     hxq_options_init(&o);
     o.storage = &ram;
     o.crypto = &c;
     HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXCHECK_EQ_UINT(hxq__db_major(db), 11);
     HXREQUIRE_EQ_INT(hxq_put(db, "key", 3, "abc", 3), HXQ_OK);
     HXREQUIRE_EQ_INT(ram.size(ram.ctx, &n), 0);
     HXREQUIRE_EQ_UINT(n, wn);
@@ -1028,6 +1077,42 @@ HXTEST(encrypted_golden)
     HXCHECK(memcmp(b, want, wn) == 0);
     HXCHECK_EQ_INT(hxq_get(db, "key", 3, got, sizeof got, &gn), HXQ_OK);
     HXCHECK(gn == 3 && memcmp(got, "abc", 3) == 0);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+}
+
+HXTEST(chained_golden)
+{
+    hxq_crypto c = counting_key();
+    hxq_options o;
+    hxq_db *db = NULL;
+    hxq_storage ram;
+    uint8_t b[1024], want[1024], got[8];
+    uint64_t n = 0;
+    uint32_t gn = 0;
+    size_t wn = unhex(golden_chained, want);
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    hxq_options_init(&o);
+    o.storage = &ram;
+    o.crypto = &c;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXCHECK_EQ_UINT(hxq__db_major(db), 13);
+    HXREQUIRE_EQ_INT(hxq_put(db, "key", 3, "abc", 3), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_begin(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_put(db, "k2", 2, "de", 2), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_commit(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(hxq_sync(db), HXQ_OK);
+    HXREQUIRE_EQ_INT(ram.size(ram.ctx, &n), 0);
+    HXREQUIRE_EQ_UINT(n, wn);
+    HXREQUIRE_EQ_INT(ram.read(ram.ctx, 0, b, (size_t)n), 0);
+    HXCHECK(memcmp(b, want, wn) == 0);
+    HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
+    /* and read, every record checked */
+    HXREQUIRE_EQ_INT(hxq_storage_ram(NULL, &ram), HXQ_OK);
+    HXREQUIRE_EQ_INT(ram.append(ram.ctx, want, wn, &n), 0);
+    o.flags = HXQ_OPEN_CHECK_ALL;
+    HXREQUIRE_EQ_INT(hxq_open(NULL, &o, &db), HXQ_OK);
+    HXCHECK_EQ_INT(hxq_get(db, "k2", 2, got, sizeof got, &gn), HXQ_OK);
+    HXCHECK(gn == 2 && memcmp(got, "de", 2) == 0);
     HXCHECK_EQ_INT(hxq_close(db), HXQ_OK);
 }
 

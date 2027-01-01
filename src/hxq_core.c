@@ -67,7 +67,8 @@ hxq_status hxq_options_resolve(const hxq_options *in, hxq_options *out)
         return HXQ_E_INVALID;
 
     if (r.format && (r.format < HXQ_FORMAT_MAJOR || r.format > HXQ_FORMAT_MAJOR_MAX ||
-                     (r.format == HXQ_FORMAT_ENCRYPTED && !r.crypto)))
+                     ((r.format == HXQ_FORMAT_ENCRYPTED || r.format == HXQ_FORMAT_CHAINED) &&
+                      !r.crypto)))
         return HXQ_E_INVALID; /* no format, or an encrypted one without a key */
 
     if (r.max_key_len == 0)

@@ -353,7 +353,7 @@ static void saved_indexes_are_what_a_build_gives_body(void)
                                    every, NULL, &db, &w),
                          HXQ_OK);
         HXREQUIRE_EQ_INT(hxq_get_stats(db, &st), HXQ_OK);
-        HXCHECK_EQ_UINT(st.format_major, wide == 2 ? 12 : test_key ? 11 : wide ? 10 : 7);
+        HXCHECK_EQ_UINT(st.format_major, test_key ? 13 : wide == 2 ? 12 : wide ? 10 : 7);
         for (i = 0; i < 1200; i++) {
             step(db, w, &in_txn, &syncs);
             if (i % 20 == 7 && !in_txn)

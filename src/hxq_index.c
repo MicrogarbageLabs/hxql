@@ -80,6 +80,15 @@ static int ix_cmp(const void *pa, const void *pb, void *user)
         if (st != HXQ_OK)
             return ix_fail(ix, st);
         r = memcmp(ka, ix->chunk[1], n);
+        if (r != 0 && ix->check)
+        { /* damage never just hides a key */
+            int same = 0;
+            st = ix->check(ix->read_ctx, b->off, ix->probe, a->klen, &same);
+            if (st != HXQ_OK)
+                return ix_fail(ix, st);
+            if (same)
+                return 0;
+        }
         if (r != 0)
             return r < 0 ? -1 : 1;
     }

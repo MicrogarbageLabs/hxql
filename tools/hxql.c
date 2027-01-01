@@ -111,7 +111,7 @@
     "  replica-pos           where this replica's feed resumes\n"                     \
     "  namespaces            the namespaces, with their counts\n"                     \
     "  encrypt | decrypt     compact into a copy encrypted under --key-file's key,\n" \
-    "                        or not encrypted (format 11.0: ChaCha20-Poly1305)\n"    \
+    "                        or not encrypted (format 13.0: ChaCha20-Poly1305)\n"    \
     "  rekey                 compact into a copy under --new-key-file's key\n"
 
 #define USAGE_TAIL                                                                     \
@@ -137,7 +137,7 @@
     "--format N: a new database is created as format N at least, and compact\n"      \
     "  converts one to it (12: indexes on expressions, and of part of a collection)\n" \
     "--key-file FILE: the database's key (32 bytes, or 64 hex digits); a new\n"   \
-    "  database is created encrypted (format 11.0); a wrong key is an error\n"     \
+    "  database is created encrypted (format 13.0); a wrong key is an error\n"     \
     "--new-key-file FILE: rekey's new key\n"
 
 typedef struct image
@@ -2559,8 +2559,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
             c.compound = 1;
         else if (strcmp(argv[i], "--format") == 0) {
             uint64_t n;
-            if (i + 1 >= argc || parse_number(argv[i + 1], &n) != 0 || n < 4 || n > 12)
-                return usage(&c, "--format takes a format's number, 4 to 12");
+            if (i + 1 >= argc || parse_number(argv[i + 1], &n) != 0 || n < 4 || n > 13)
+                return usage(&c, "--format takes a format's number, 4 to 13");
             c.format = (uint32_t)n;
             i++;
         }
@@ -2628,8 +2628,8 @@ int hxql_main(int argc, char **argv, FILE *in, FILE *out, FILE *err)
     r = key_options(&c, argc - i >= 2 ? argv[i + 1] : "");
     if (r)
         return r;
-    if (c.format == 11 && !c.has_key)
-        return usage(&c, "format 11 is encrypted: it needs --key-file");
+    if ((c.format == 11 || c.format == 13) && !c.has_key)
+        return usage(&c, "formats 11 and 13 are encrypted: they need --key-file");
     if (c.readonly && c.shared)
         return usage(&c, "--readonly or --shared, not both");
     if (c.shared && c.img.block)

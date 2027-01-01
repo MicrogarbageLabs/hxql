@@ -1,4 +1,4 @@
-# hxql on-disk format, version 12.0
+# hxql on-disk format, version 13.0
 
 This is the normative description of an hxql database. A database is a single
 byte stream: a file, a RAM buffer, or whatever a storage adapter provides. Any
@@ -43,20 +43,25 @@ and of the **part of its collection** a filter selects: declarations every
 reader before 12.0 refuses, and an index a writer before it would not keep
 (Metadata, and Saved indexes, under Documents, below); 12.0 is 10.0 and
 more, and may be encrypted as 11.0 is, or not (the header's flag says).
+Version 13.0 is encrypted with every record **chained** to the one before
+it (Chained streams, below), COMMITs and SYNC markers sealed too and the
+header covered: a reader before it would take their seals for damage. 13.0
+is 12.0 and more, and every 13.0 stream is encrypted.
 Everything else is unchanged.
 hxql writes new databases as 4.1, as 5.0 when it is asked to compress
 values, as 7.0 when it is asked to save indexes, as 8.0 when it is given
 a clock (it wrote 6.0 then before 8.0 existed), as 10.0 when it is
 asked for compound indexes (it wrote 9.0 then before 10.0 existed), as
-11.0 when it is given a key, or as the format it is asked for
-(`hxq_options.format`, the only way to 12.0) when that is newer. It
+13.0 when it is given a key (it wrote 11.0, or an encrypted 12.0, then
+before 13.0 existed), or as the format it is asked for
+(`hxq_options.format`, the only way to a plain 12.0) when that is newer. It
 still reads and writes every older file as what it is: 1.0 without
 markers, only 3.0 and later with transactions, 1.0 to 3.0 without
 checkpoints or epochs, only 5.0 and later with compressed values, only
 6.0 and later with expiring keys, only 8.0 and later with expiring
 documents, only 9.0 and later with declarations of several paths, and
 only 10.0 and later with paths with `[*]` in declarations, and only 12.0
-with expressions or filters in them. Where the versions
+and later with expressions or filters in them. Where the versions
 differ, this document says so.
 
 The code that implements it is `src/hxq_format.c` (encoding) and
@@ -94,7 +99,7 @@ trailer.
 | 0 | 8 | magic | `48 58 51 4C 44 42 00 01` (`"HXQLDB\0\x01"`) |
 | 8 | 2 | format major | 4; 5 for a database that compresses values; 6 for one whose keys may expire; 7 for one whose checkpoints save indexes; 8 for one whose documents may expire too; 9 for one whose indexes may have several paths; 10 for one whose indexes may have a path with `[*]`; 11 for one that is encrypted; 12 for one whose indexes may be on expressions or of part of a collection (1, 2 or 3 for an older file) |
 | 10 | 2 | format minor | 1 for 4.1; 0 for 5.0 and later majors, and any older file |
-| 12 | 4 | flags | 0; 11.0: 1 (bit 0: encrypted); 12.0: 0 or 1 |
+| 12 | 4 | flags | 0; 11.0: 1 (bit 0: encrypted); 12.0: 0 or 1; 13.0: 1 |
 | 16 | 8 | epoch (4.1 and later) | 0 for a new database; reserved, 0, before 4.1 |
 | 24 | 4 | reserved | 0 |
 | 28 | 4 | CRC32C of bytes 0..27 | |
@@ -103,11 +108,11 @@ A reader checks the header like this:
 
 1. If the magic differs, or the CRC does not match, the stream is corrupt.
 2. If the major is 0, the stream is corrupt.
-3. If the major is anything other than 1 to 12, the format is unknown:
+3. If the major is anything other than 1 to 13, the format is unknown:
    refuse it (hxql reports `HXQ_E_FORMAT`). An older reader refuses a
    newer major this way: a 2.0 reader would otherwise apply the writes of
    transactions that never committed.
-4. 11.0: flag bit 0 must be set (else the stream is corrupt); 12.0: it is
+4. 11.0 and 13.0: flag bit 0 must be set (else the stream is corrupt); 12.0: it is
    set in an encrypted stream only. Otherwise
    accept any minor, and ignore the flags and the reserved bytes. A later
    minor version may only add things that an x.0 reader of the same major
@@ -128,7 +133,7 @@ for writing.
 | 0 | 1 | op: `1` PUT, `2` DELETE (a tombstone), `3` SYNC (2.0 and later), `4` COMMIT (3.0 and later), `5` CHECKPOINT (4.0), `6` KEY (11.0) |
 | 1 | 1 | record flags: 0; on a PUT, bit 0 (1) from 5.0: its value is compressed; bit 1 (2) from 6.0: it expires |
 | 2 | 2 | key length `klen`, 1..65535 (always 0 for a SYNC, a COMMIT or a CHECKPOINT) |
-| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; at least 44 for a CHECKPOINT; 6.0: 8 more for a PUT that expires; 11.0: 28 more for a PUT, a DELETE and a CHECKPOINT, and 56 for a KEY) |
+| 4 | 4 | value length `vlen`, 0..2^30 (always 0 for a DELETE; 16 for a SYNC, 24 in 4.0; 8 for a COMMIT; 13.0: 28 more for both; at least 44 for a CHECKPOINT; 6.0: 8 more for a PUT that expires; 11.0: 28 more for a PUT, a DELETE and a CHECKPOINT, and 56 for a KEY) |
 | 8 | 8 | transaction id: 0 for a single write; from 3.0, nonzero puts a PUT or DELETE in that transaction (1.0 and 2.0 readers ignore the field, and their writers write 0) |
 | 16 | 4 | CRC32C over header bytes 0..15, then the key, then the value |
 | 20 | `klen` | key |
@@ -270,6 +275,9 @@ CRC32C `0x4AEEEADE`):
 
 ## Encrypted streams (11.0)
 
+(13.0 seals its records the same way, but for what Chained streams, below,
+changes.)
+
 (What this document says of 11.0's encryption, here and elsewhere, is so of
 a 12.0 stream whose header has flag bit 0 set, and not of one without.)
 An 11.0 stream is encrypted with **ChaCha20-Poly1305** (RFC 8439) under
@@ -329,9 +337,11 @@ more). The entries' hashes are the plain keys', as in 4.0.
 
 **Not encrypted**: the file header, every record's header (so the stream
 shows how many records there are, of which kinds, and how long), SYNC
-markers (which a reader must find by searching bytes) and COMMITs. A
-writer that can change the stream can also cut it back to an earlier
-synced state: each record is authentic, the stream's length is not.
+markers (which a reader must find by searching bytes) and COMMITs. None
+of these has a tag, and no record's tag covers the record before it. So in
+11.0 and 12.0 each sealed record is authentic, but the stream as a whole is
+not: someone who can change it can cut it at any record, write markers over
+whole records, or make a COMMIT. 13.0 is the answer to that.
 
 For example, the stream a new database is under the master key `00 01 ..
 1f`, its random source giving `00 01 02 ...` in turn (the salt `00..0f`,
@@ -362,9 +372,87 @@ f8 29 df 65 4e 13 d4 a7 b5 88 10 11 12 13 14 15
 `tests/format.c` pins these bytes, which were also made apart from hxql
 (HChaCha20 in Python, the AEAD of pyca/cryptography).
 
+## Chained streams (13.0)
+
+A 13.0 stream is sealed as an 11.0 one is, with these differences. Every
+record then ends with a tag, and every tag covers the one before it.
+
+* **A SYNC and a COMMIT are sealed too**: their value is as in 4.0 (24 and 8
+  bytes, not encrypted), then a nonce (12) and the tag (16) of a message of
+  no bytes. So `vlen` is 52 and 36, and the records are 72 and 56 bytes. The
+  nonces are from the same sequence as the other records'.
+* **The associated data** of every record but the KEY record is:
+
+| offset | size | field |
+|---:|---:|---|
+| 0 | 16 | the record header's first 16 bytes |
+| 16 | 8 | the record's offset in the stream |
+| 24 | 16 | the 16 bytes before the record: the tag of the one before it |
+| 40 | 0, 8, 16 or 24 | what the record keeps plain: nothing for a PUT or a DELETE, a COMMIT's 8 bytes, a CHECKPOINT's first 16, a SYNC's 24 |
+
+* **The KEY record's associated data** is the file header's 32 bytes, then
+  the value's first 24. A header that was changed, its format number
+  included, fails as a wrong key does.
+* **A reader checks the tag of a marker and of a COMMIT** wherever it relies
+  on one. A marker whose CRC is right but whose tag is not is damage
+  (`HXQ_E_CORRUPT`), wherever it is: no torn write makes one. (Recovery,
+  below, still looks for markers by their CRC alone, after damage.)
+
+So a record left out, replaced, or put back from an earlier moment fails the
+record after it. What is left is the end: a stream cut short is one that a
+power cut could have left, and nothing in it can tell them apart.
+
+For example, under the key and the random source of the example above: a new
+database, `PUT "key" = "abc"`, a transaction of `PUT "k2" = "de"`, and a
+sync:
+
+```
+48 58 51 4c 44 42 00 01 0d 00 00 00 01 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 fe 34 d5 5e
+                                                 header: major 13, flags 1
+06 00 00 00 38 00 00 00 00 00 00 00 00 00 00 00
+80 23 19 5f 48 58 51 4c 4b 45 59 00 00 01 02 03
+04 05 06 07 08 09 0a 0b 0c 0d 0e 0f 68 28 25 8a
+40 01 cd c3 eb 21 20 0d 96 2b 9d 55 5e f6 5b 96
+81 a8 5f cd 1d c0 97 0e a8 7a 9a d0
+                                                 KEY: salt 00..0f, check, tag (of the header too)
+03 00 00 00 34 00 00 00 00 00 00 00 00 00 00 00
+b8 73 00 b0 48 58 51 4c 53 59 4e 43 6c 00 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 10 11 12 13
+14 15 16 17 01 00 00 00 ac 5f 86 fd 64 17 37 ab
+e2 50 cd 50 c5 95 53 8d
+                                                 SYNC at 108
+01 00 03 00 1f 00 00 00 00 00 00 00 00 00 00 00
+03 d5 1d a3 fe 42 44 cb 8c 65 10 11 12 13 14 15
+16 17 02 00 00 00 11 15 d4 79 03 39 ea 95 19 37
+16 e2 26 9c 5e 6b
+                                                 PUT at 180
+01 00 02 00 1e 00 00 00 01 00 00 00 00 00 00 00
+fb 20 2f 38 1a 4d 74 fa 10 11 12 13 14 15 16 17
+03 00 00 00 27 d3 ee 8c 67 9a 50 bb 70 5e b3 1e
+32 82 ed 58
+                                                 PUT txn 1 at 234
+04 00 00 00 24 00 00 00 01 00 00 00 00 00 00 00
+f5 05 8e 8e ea 00 00 00 00 00 00 00 10 11 12 13
+14 15 16 17 04 00 00 00 f1 95 e5 f0 0c 31 6b 11
+6f d4 19 99 d0 ab 8b bf
+                                                 COMMIT at 286
+03 00 00 00 34 00 00 00 00 00 00 00 00 00 00 00
+4e fa 22 64 48 58 51 4c 53 59 4e 43 56 01 00 00
+00 00 00 00 00 00 00 00 00 00 00 00 10 11 12 13
+14 15 16 17 05 00 00 00 eb aa 77 06 c9 34 36 3a
+a5 79 a5 78 08 5e d3 4d
+                                                 SYNC at 342
+```
+
+`tests/format.c` pins these bytes. They come from a program apart from hxql,
+written from this section (HChaCha20 in Python, the AEAD of
+pyca/cryptography).
+
 ## Sync markers (2.0 and later)
 
-A SYNC record is always exactly 36 bytes (44 in 4.0), and its value is:
+A SYNC record is always exactly 36 bytes (44 in 4.0; 72 in 13.0, with its
+seal), and its value is:
 
 | offset in the value | size | field |
 |---:|---:|---|
@@ -394,7 +482,7 @@ synced data; damage after it can only be lost, unsynced writes.
 ## Transactions (3.0)
 
 A PUT or DELETE with a nonzero transaction id belongs to that transaction.
-A COMMIT record is always exactly 28 bytes; its transaction id is the
+A COMMIT record is always exactly 28 bytes (56 in 13.0, with its seal); its transaction id is the
 transaction's, and its value is:
 
 | offset in the value | size | field |
@@ -860,9 +948,11 @@ naming it, and replaces the old stream with it. A file database does
 that by writing `<path>.compact` and renaming it over `<path>`, so a crash
 leaves one stream or the other; a leftover `<path>.compact` is not part of
 the database, and hxql deletes it on a writable open.
-An 11.0 stream's copy is 11.0 again, under a new salt (its records
+An encrypted stream's copy is 13.0, under a new salt (its records
 decrypted and sealed again under the copy's key, compressed ones as they
 were); asked to (`hxq_compact_crypto`), a compaction encrypts a stream
-(the copy 11.0, under the master key it is given), changes its master
-key, or decrypts it (the copy 10.0: what 11.0 is without encryption). A
-12.0 stream's copy is 12.0, encrypted or not.
+(the copy 13.0, under the master key it is given), changes its master
+key, or decrypts it (the copy of an 11.0 stream 10.0, of an
+encrypted 12.0 or a 13.0 one 12.0: what each is without encryption). A
+plain 12.0 stream's copy is 12.0, unless it is encrypted. (A snapshot's copy
+keeps its database's format.)

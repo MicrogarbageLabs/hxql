@@ -493,6 +493,7 @@ static void every_allocation_failing_body(void)
             }
             for (i = 0; i < 2; i++)
                 HXREQUIRE_EQ_INT(hxq_snap_close(sn[i]), HXQ_OK);
+            c.paused = 1; /* (its last marker may grow the RAM storage) */
             HXREQUIRE_EQ_INT(hxq_close(db), HXQ_OK);
             HXREQUIRE_EQ_INT(c.live, 0);
             HXREQUIRE_EQ_UINT(c.bytes, 0);
@@ -582,7 +583,7 @@ static void copies(uint32_t compress_min)
         cp = copy_in_steps(db, sn, &now_m, 1);
         snap_matches(db, sn, &snap_m[0]); /* still itself */
         db_matches(cp, &snap_m[0]);
-        HXCHECK_EQ_UINT(stats(cp).format_major, test_key ? 11u : compress_min ? 5u : 4u);
+        HXCHECK_EQ_UINT(stats(cp).format_major, test_key ? 13u : compress_min ? 5u : 4u);
         HXCHECK(stats(cp).checkpoint_at > 0);
         if (synced) { /* a replica at the snapshot's position: catch it up */
             HXREQUIRE_EQ_INT(hxq_replica_pos(cp, &rp), HXQ_OK);

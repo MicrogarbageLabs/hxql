@@ -128,7 +128,8 @@ void hxq__header_encode_enc(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
 void hxq__header_encode_epoch(uint8_t out[HXQ_HEADER_SIZE], uint16_t major,
                               uint64_t epoch)
 {
-    hxq__header_encode_enc(out, major, epoch, major == HXQ_FORMAT_ENCRYPTED);
+    hxq__header_encode_enc(out, major, epoch,
+                           major == HXQ_FORMAT_ENCRYPTED || major == HXQ_FORMAT_CHAINED);
 }
 
 void hxq__header_encode(uint8_t out[HXQ_HEADER_SIZE], uint16_t major)
@@ -152,10 +153,10 @@ hxq_status hxq__header_decode(const uint8_t in[HXQ_HEADER_SIZE], hxq_header *h)
         return HXQ_E_CORRUPT;
     if (h->major > HXQ_FORMAT_MAJOR_MAX)
         return HXQ_E_FORMAT;
-    /* 11.0 is encrypted, and says so (an older major's flags are ignored);
+    /* 11.0 and 13.0 are encrypted, and say so (an older major's flags are ignored);
      * 12.0 says whether it is */
     h->enc = h->major >= HXQ_FORMAT_ENCRYPTED && (h->flags & HXQ_HDR_ENCRYPTED);
-    if (h->major == HXQ_FORMAT_ENCRYPTED && !h->enc)
+    if ((h->major == HXQ_FORMAT_ENCRYPTED || h->major == HXQ_FORMAT_CHAINED) && !h->enc)
         return HXQ_E_CORRUPT;
     return HXQ_OK;
 }
@@ -225,8 +226,9 @@ hxq_status hxq__record_decode(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
                               uint32_t max_value, uint64_t remaining,
                               hxq_record *r)
 {
-    return hxq__record_decode_enc(in, major, major == HXQ_FORMAT_ENCRYPTED, max_key, max_value,
-                                  remaining, r);
+    return hxq__record_decode_enc(in, major,
+                                  major == HXQ_FORMAT_ENCRYPTED || major == HXQ_FORMAT_CHAINED,
+                                  max_key, max_value, remaining, r);
 }
 
 hxq_status hxq__record_decode_enc(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
@@ -246,7 +248,9 @@ hxq_status hxq__record_decode_enc(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
     /* encrypted: a PUT's, a DELETE's and a CHECKPOINT's value ends with a
      * nonce and a tag */
     r->seal = enc && (r->op == HXQ_OP_PUT || r->op == HXQ_OP_DELETE ||
-                      r->op == HXQ_OP_CHECKPOINT)
+                      r->op == HXQ_OP_CHECKPOINT ||
+                      (major >= HXQ_FORMAT_CHAINED &&
+                       (r->op == HXQ_OP_SYNC || r->op == HXQ_OP_COMMIT)))
                   ? HXQ_SEAL
                   : 0;
     if (r->vlen < r->seal)
@@ -283,8 +287,8 @@ hxq_status hxq__record_decode_enc(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
         return HXQ_OK; /* the handle's limits do not apply */
     }
     if (r->op == HXQ_OP_COMMIT) {
-        if (major < 3 || r->klen != 0 || r->vlen != HXQ_COMMIT_VALUE_SIZE ||
-            r->txn == 0 || remaining < HXQ_COMMIT_SIZE)
+        if (major < 3 || r->klen != 0 || r->vlen != HXQ_COMMIT_VALUE_SIZE + r->seal ||
+            r->txn == 0 || remaining < (uint64_t)HXQ_COMMIT_SIZE + r->seal)
             return HXQ_E_CORRUPT;
         return HXQ_OK;
     }
@@ -316,7 +320,9 @@ hxq_status hxq__record_verify(const uint8_t in[HXQ_RECORD_HEADER_SIZE],
 
 size_t hxq__sync_size(uint16_t major)
 {
-    return major >= 4 ? HXQ_SYNC4_SIZE : HXQ_SYNC_SIZE;
+    return major >= HXQ_FORMAT_CHAINED ? HXQ_SYNC13_SIZE
+           : major >= 4                ? HXQ_SYNC4_SIZE
+                                       : HXQ_SYNC_SIZE;
 }
 
 void hxq__sync_encode_m(uint8_t *out, uint16_t major, uint64_t at, uint64_t ckpt)
@@ -333,12 +339,22 @@ void hxq__sync_encode_m(uint8_t *out, uint16_t major, uint64_t at, uint64_t ckpt
     hxq__put_u32(out + 16, record_crc(out, NULL, 0, val, (uint32_t)vlen));
 }
 
+/* rec (size bytes, sealed) with in's seal, and its CRC again. */
+static void as_sealed(uint8_t *rec, const uint8_t *in, size_t size)
+{
+    memcpy(rec + size - HXQ_SEAL, in + size - HXQ_SEAL, HXQ_SEAL);
+    hxq__put_u32(rec + 16, record_crc(rec, NULL, 0, rec + HXQ_RECORD_HEADER_SIZE,
+                                      (uint32_t)(size - HXQ_RECORD_HEADER_SIZE)));
+}
+
 hxq_status hxq__sync_check_m(const uint8_t *in, uint16_t major, uint64_t at,
                              uint64_t *ckpt)
 {
     uint8_t want[HXQ_SYNC_MAX_SIZE];
     uint64_t c = major >= 4 ? hxq__get_u64(in + HXQ_RECORD_HEADER_SIZE + 16) : 0;
     hxq__sync_encode_m(want, major, at, c);
+    if (major >= HXQ_FORMAT_CHAINED)
+        as_sealed(want, in, HXQ_SYNC13_SIZE);
     if (memcmp(in, want, hxq__sync_size(major)) != 0)
         return HXQ_E_CORRUPT;
     if (ckpt)
@@ -358,21 +374,40 @@ hxq_status hxq__sync_check(const uint8_t in[HXQ_SYNC_SIZE], uint64_t at)
 
 /* ---- transaction commits (format 3) ------------------------------------------ */
 
-void hxq__commit_encode(uint8_t out[HXQ_COMMIT_SIZE], uint64_t txn, uint64_t first)
+size_t hxq__commit_size(uint16_t major)
 {
+    return major >= HXQ_FORMAT_CHAINED ? HXQ_COMMIT_MAX_SIZE : HXQ_COMMIT_SIZE;
+}
+
+void hxq__commit_encode_m(uint8_t *out, uint16_t major, uint64_t txn, uint64_t first)
+{
+    size_t size = hxq__commit_size(major);
+    uint32_t vlen = (uint32_t)(size - HXQ_RECORD_HEADER_SIZE);
     uint8_t *val = out + HXQ_RECORD_HEADER_SIZE;
-    memset(out, 0, HXQ_COMMIT_SIZE);
+    memset(out, 0, size);
     out[0] = HXQ_OP_COMMIT;
-    hxq__put_u32(out + 4, HXQ_COMMIT_VALUE_SIZE);
+    hxq__put_u32(out + 4, vlen);
     hxq__put_u64(out + 8, txn);
     hxq__put_u64(val, first);
-    hxq__put_u32(out + 16, record_crc(out, NULL, 0, val, HXQ_COMMIT_VALUE_SIZE));
+    hxq__put_u32(out + 16, record_crc(out, NULL, 0, val, vlen));
+}
+
+hxq_status hxq__commit_check_m(const uint8_t *in, uint16_t major, uint64_t txn, uint64_t first)
+{
+    uint8_t want[HXQ_COMMIT_MAX_SIZE];
+    hxq__commit_encode_m(want, major, txn, first);
+    if (major >= HXQ_FORMAT_CHAINED)
+        as_sealed(want, in, HXQ_COMMIT_MAX_SIZE);
+    return memcmp(in, want, hxq__commit_size(major)) == 0 ? HXQ_OK : HXQ_E_CORRUPT;
+}
+
+void hxq__commit_encode(uint8_t out[HXQ_COMMIT_SIZE], uint64_t txn, uint64_t first)
+{
+    hxq__commit_encode_m(out, 3, txn, first);
 }
 
 hxq_status hxq__commit_check(const uint8_t in[HXQ_COMMIT_SIZE], uint64_t txn,
                              uint64_t first)
 {
-    uint8_t want[HXQ_COMMIT_SIZE];
-    hxq__commit_encode(want, txn, first);
-    return memcmp(in, want, HXQ_COMMIT_SIZE) == 0 ? HXQ_OK : HXQ_E_CORRUPT;
+    return hxq__commit_check_m(in, 3, txn, first);
 }

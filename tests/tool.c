@@ -1156,7 +1156,7 @@ HXTEST(keys_and_encryption)
     HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "get", "card", NULL), 0);
     HXCHECK_EQ_STR(out_buf, "4111-SECRET\n");
     HXCHECK_EQ_INT(run(NULL, "--key-file", ka, DB("enc.db"), "info", NULL), 0);
-    HXCHECK(strstr(out_buf, "format 11\nencrypted yes\n") == out_buf);
+    HXCHECK(strstr(out_buf, "format 13\nencrypted yes\n") == out_buf);
     HXCHECK_EQ_INT(run(NULL, DB("enc.db"), "get", "card", NULL), 1); /* none */
     HXCHECK(strstr(err_buf, "wrong key") != NULL);
     HXCHECK_EQ_INT(run(NULL, "--key-file", kb, DB("enc.db"), "get", "card", NULL), 1);
@@ -1930,8 +1930,9 @@ HXTEST(format_12_indexes)
     HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "index-drop", "u", "lower(e)", NULL), 1);
     HXCHECK_EQ_INT(run(NULL, DB("f12.db"), "index-drop", "u", "lower( e ) where on=true", NULL), 0);
     HXCHECK_EQ_INT(run(NULL, "--format", "3", DB("f12.db"), "info", NULL), 2);
-    HXCHECK_EQ_INT(run(NULL, "--format", "13", DB("f12.db"), "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--format", "14", DB("f12.db"), "info", NULL), 2);
     HXCHECK_EQ_INT(run(NULL, "--format", "11", DB("f12.db"), "info", NULL), 2);
+    HXCHECK_EQ_INT(run(NULL, "--format", "13", DB("f12.db"), "info", NULL), 2);
     HXCHECK_EQ_INT(run(NULL, "--format", NULL), 2);
 }
 

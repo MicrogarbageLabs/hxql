@@ -83,13 +83,17 @@ typedef enum hxq_status
 #define HXQ_MAX_VALUE_CAP     (1u << 30) /* 1 GiB */
 
 /*
- * Encryption at rest (format 11.0, or 12.0 if asked for:
- * docs/FORMAT.md): with a key, a new database is created encrypted, and an encrypted one is opened (a wrong
+ * Encryption at rest (format 13.0: docs/FORMAT.md): with a key, a new
+ * database is created encrypted, and an encrypted one is opened (a wrong
  * key, or none, is HXQ_E_KEY; so is a key for a database not encrypted).
  * Keys and values, checkpoints included, are encrypted and authenticated
  * with ChaCha20-Poly1305 under a key derived from `key` for each copy of
- * the database; a changed byte is HXQ_E_CORRUPT, never other data. The
- * record headers, their sizes and the sync markers are not hidden.
+ * the database; a changed record is HXQ_E_CORRUPT when it is read, never
+ * another value. The record headers, their sizes and the sync markers are
+ * not hidden. No record can be changed, left out, moved or made up; but
+ * someone who can write the file can put back an older one, or cut off its
+ * newest writes. A file encrypted before 13.0 (11.0, 12.0) promises less,
+ * until a compaction makes it 13.0: docs/CRYPTO.md.
  * `random` fills buf with n random bytes (0: done), for the salts and
  * nonces a writer draws (hxq_random_os, below, where there is an OS); a
  * read-only open needs none, and one that fails is HXQ_E_IO with nothing
@@ -144,11 +148,11 @@ typedef struct hxq_options
                                      (hxq_purge_step; with documents,
                                      hxq_docs_purge_step); 0 (the
                                      default) = none */
-    const hxq_crypto *crypto;     /* encrypted (format 11.0, above); NULL =
+    const hxq_crypto *crypto;     /* encrypted (format 13.0, above); NULL =
                                      not */
     uint32_t format;              /* the least format (docs/FORMAT.md) a new
                                      database is created as, and a compaction
-                                     converts one to: 4 to 12 (11 only with
+                                     converts one to: 4 to 13 (11 and 13 only with
                                      crypto; HXQ_E_INVALID otherwise). 12.0
                                      is wanted for indexes on expressions
                                      and of part of a collection; 0 (the
@@ -376,7 +380,7 @@ typedef struct hxq_stats
                                  (it adds a 36-byte sync marker) */
     uint64_t recovered_bytes; /* unsynced tail dropped (or, read-only,
                                  skipped) when this handle opened */
-    uint32_t format_major;    /* the file's format: 1 to 12 */
+    uint32_t format_major;    /* the file's format: 1 to 13 */
     uint64_t checkpoint_at;   /* the newest checkpoint's offset, 0: none */
     uint64_t ordered_bytes;   /* the ordered index's memory, 0: not built */
     uint64_t epoch;           /* the log's epoch: one more at each compaction
@@ -392,7 +396,7 @@ typedef struct hxq_stats
                                  by purging */
     uint32_t snapshots;       /* open snapshots ... */
     uint64_t snapshot_bytes;  /* ... and the memory their preimages take */
-    uint32_t encrypted;       /* 1: the file is encrypted (11.0, or 12.0) */
+    uint32_t encrypted;       /* 1: the file is encrypted (11.0 to 13.0) */
 } hxq_stats;
 
 /* Fill *out. HXQ_E_INVALID for NULL arguments. */

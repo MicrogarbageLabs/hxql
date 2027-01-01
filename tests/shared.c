@@ -241,7 +241,7 @@ static void a_reader_sees_the_writers_last_sync_body(void)
     HXCHECK_EQ_INT(hxq_refresh(rd), HXQ_OK);
     HXCHECK_EQ_STR(dump(rd), "a=1;c=1;e=1;");
     HXCHECK_EQ_INT(hxq_get_stats(rd, &st), HXQ_OK);
-    HXCHECK_EQ_UINT(st.format_major, test_key ? 11 : 4);
+    HXCHECK_EQ_UINT(st.format_major, test_key ? 13 : 4);
     HXCHECK_EQ_UINT(st.keys, 3);
 
     /* The writer's close syncs: seen. A writer opens beside a reader. */

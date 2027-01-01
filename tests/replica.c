@@ -286,7 +286,7 @@ HXTEST(replicas_under_other_keys)
     for (i = 0; i < 4; i++) {
         hxq_stats st;
         HXCHECK_EQ_INT(hxq_get_stats(db[i], &st), HXQ_OK);
-        HXCHECK_EQ_UINT(st.format_major, keys[i] ? 11u : 4u);
+        HXCHECK_EQ_UINT(st.format_major, keys[i] ? 13u : 4u);
         hxq_close(db[i]);
     }
 }

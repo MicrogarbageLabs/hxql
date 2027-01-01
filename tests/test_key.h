@@ -55,13 +55,42 @@ static hxq_crypto tk_make(uint8_t seed)
 static uint64_t tk_first(void)
 {
     return HXQ_HEADER_SIZE +
-           (test_key ? HXQ_KEY_SIZE + hxq__sync_size(HXQ_FORMAT_ENCRYPTED) : 0);
+           (test_key ? HXQ_KEY_SIZE + hxq__sync_size(HXQ_FORMAT_CHAINED) : 0);
 }
 #define TK_SEAL ((uint32_t)(test_key ? HXQ_SEAL : 0))
 
+static void tk_run(void (*body)(void));
+
+/* A new, empty encrypted database as hxql wrote it before 13.0 (major 11, or
+ * 12): its header, KEY record and marker, for tests that open an old file
+ * (hxql creates only 13.0 now). Its size: TK_OLD_SIZE. */
+#define TK_OLD_SIZE (HXQ_HEADER_SIZE + HXQ_KEY_SIZE + HXQ_SYNC4_SIZE)
+static void tk_old_image(uint8_t out[TK_OLD_SIZE], const hxq_crypto *c, uint16_t major)
+{
+    static const uint8_t zero[HXQ_NONCE_SIZE];
+    uint8_t *rec = out + HXQ_HEADER_SIZE, *v = rec + HXQ_RECORD_HEADER_SIZE, key[32];
+    hxq__aead a;
+    (void)tk_run; /* (for the suites that use only this) */
+    memset(out, 0, TK_OLD_SIZE);
+    hxq__header_encode_enc(out, major, 0, 1);
+    rec[0] = HXQ_OP_KEY;
+    hxq__put_u32(rec + 4, HXQ_KEY_VALUE_SIZE);
+    memcpy(v, "HXQLKEY", 8);
+    c->random(c->random_ctx, v + 8, HXQ_SALT_SIZE);
+    hxq__hchacha20(c->key, v + 8, key);
+    hxq__chacha20_xor(key, zero, 0, v + 24, 16);
+    hxq__aead_init(&a, key, zero, v, 24);
+    hxq__aead_ct(&a, v + 24, 16);
+    hxq__aead_tag(&a, v + 40);
+    hxq__put_u32(rec + 16, hxq__crc32c(hxq__crc32c(0, rec, 16), v, HXQ_KEY_VALUE_SIZE));
+    hxq__sync_encode_m(out + HXQ_HEADER_SIZE + HXQ_KEY_SIZE, major,
+                       HXQ_HEADER_SIZE + HXQ_KEY_SIZE, 0);
+}
+
 static void tk_run(void (*body)(void))
 {
-    (void)tk_first; /* (for the suites that use it) */
+    (void)tk_first; /* (for the suites that use them) */
+    (void)tk_old_image;
     tk_key = tk_make(0);
     test_key = &tk_key;
     body();

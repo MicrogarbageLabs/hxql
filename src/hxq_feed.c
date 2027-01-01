@@ -207,7 +207,7 @@ hxq_status hxq_feed_next(hxq_feed *f, hxq_change *ch)
         s = f->r.op == HXQ_OP_PUT ? hxq__db_value_len(f->db, f->cur, &f->r, &f->len)
                                   : (f->len = 0, HXQ_OK);
     if (s == HXQ_OK && f->r.op == HXQ_OP_PUT)
-        s = hxq__db_expiry(f->db, f->cur, &f->r, &ch->expires);
+        s = hxq__db_expiry(f->db, f->cur, f->hdr, &f->r, &ch->expires);
     if (s == HXQ_NOT_FOUND)
         return s; /* until more is synced */
     if (s != HXQ_OK) {
@@ -234,7 +234,7 @@ hxq_status hxq_feed_value(hxq_feed *f, void *buf, uint32_t cap, uint32_t *vlen)
         return HXQ_E_TOO_LARGE;
     /* read again, the record's CRC checked again (and a compressed value
      * decoded) */
-    return hxq__db_value(f->db, f->cur, f->hdr, &f->r, buf);
+    return hxq__db_value(f->db, f->cur, f->hdr, &f->r, buf, f->len);
 }
 
 hxq_status hxq_feed_pos(const hxq_feed *f, hxq_pos *pos)
